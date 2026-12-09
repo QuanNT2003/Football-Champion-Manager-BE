@@ -8,6 +8,7 @@ import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '@/prisma/prisma.service';
 import { RegisterDto, LoginDto } from './dto/auth.dto';
 import * as bcrypt from 'bcrypt';
+import { users } from '@prisma/client';
 
 @Injectable()
 export class AuthService {
@@ -69,9 +70,17 @@ export class AuthService {
       throw new UnauthorizedException('Tên đăng nhập hoặc mật khẩu không chính xác');
     }
 
-    const isMatch = await bcrypt.compare(dto.password, user.password_hash);
+    const isMatch = user.password_hash && await bcrypt.compare(dto.password, user.password_hash);
     if (!isMatch) {
       throw new UnauthorizedException('Tên đăng nhập hoặc mật khẩu không chính xác');
+    }
+
+    return this.createSession(user);
+  }
+
+  async createSession(user: users) {
+    if (user.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Tài khoản hiện không hoạt động');
     }
 
     const club = await this.prisma.clubs.findFirst({
@@ -89,6 +98,7 @@ export class AuthService {
         username: user.username,
         email: user.email,
         avatar_url: user.avatar_url,
+        display_name: user.display_name,
         club: club ? {
           id: club.id.toString(),
           name: club.name,
@@ -106,6 +116,7 @@ export class AuthService {
         username: true,
         email: true,
         avatar_url: true,
+        display_name: true,
         status: true,
         created_at: true,
       },

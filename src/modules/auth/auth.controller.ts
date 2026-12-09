@@ -2,19 +2,30 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Post,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthService } from './auth.service';
-import { RegisterDto, LoginDto } from './dto/auth.dto';
+import { RegisterDto, LoginDto, GoogleLoginDto } from './dto/auth.dto';
+import { GoogleAuthService } from './google-auth.service';
 import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
 import { CurrentUser, AuthUser } from '@/common/decorators/current-user.decorator';
 
 @ApiTags('Auth & HLV')
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(private readonly authService: AuthService, private readonly googleAuth: GoogleAuthService) {}
+
+  @Get('google/config')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Client ID công khai và nonce ngắn hạn cho nút Google' })
+  googleConfig() { return this.googleAuth.getConfig(); }
+
+  @Post('google')
+  @ApiOperation({ summary: 'Đăng nhập, đăng ký hoặc liên kết tài khoản bằng Google ID token' })
+  googleLogin(@Body() dto: GoogleLoginDto) { return this.googleAuth.login(dto); }
 
   @Post('register')
   @ApiOperation({ summary: 'Đăng ký tài khoản Huấn Luyện Viên mới' })

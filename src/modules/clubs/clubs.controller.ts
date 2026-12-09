@@ -84,14 +84,24 @@ export class ClubsController {
   @ApiQuery({ name: 'limit', required: false, example: 20 })
   @ApiQuery({ name: 'newsType', required: false, example: 'TRANSFER' })
   @ApiQuery({ name: 'search', required: false })
+  @ApiQuery({ name: 'readStatus', required: false, enum: ['all', 'read', 'unread'] })
   async getClubNews(
     @Param('id') id: string,
     @Query('page') page: number = 1,
     @Query('limit') limit: number = 20,
     @Query('newsType') newsType?: string,
     @Query('search') search?: string,
+    @Query('readStatus') readStatus: string = 'all',
   ) {
-    return this.clubsService.getClubNews(BigInt(id), Number(page), Number(limit), newsType, search);
+    return this.clubsService.getClubNews(BigInt(id), Number(page), Number(limit), newsType, search, readStatus);
+  }
+
+  @Post(':id/news/:newsId/read')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Đánh dấu thông báo CLB đã đọc' })
+  async markClubNewsRead(@CurrentUser() user: AuthUser, @Param('id') id: string, @Param('newsId') newsId: string) {
+    return this.clubsService.markClubNewsRead(BigInt(user.id), BigInt(id), BigInt(newsId));
   }
 
   @Get(':id/squad-groups')

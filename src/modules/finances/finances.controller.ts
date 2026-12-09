@@ -38,8 +38,16 @@ export class FinancesController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Lấy số dư tài khoản CLB (Tiền CASH và Vàng GOLD)' })
-  async getClubBalance(@Param('clubId') clubId: string) {
-    return this.financesService.getClubBalance(BigInt(clubId));
+  async getClubBalance(@CurrentUser() user: AuthUser, @Param('clubId') clubId: string) {
+    return this.financesService.getClubBalance(BigInt(clubId), BigInt(user.id));
+  }
+
+  @Get('club/:clubId/season-report')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Tổng quan tài chính và thu chi theo từng tuần của mùa hiện tại' })
+  getSeasonReport(@CurrentUser() user: AuthUser, @Param('clubId') clubId: string) {
+    return this.financesService.getSeasonReport(BigInt(user.id), BigInt(clubId));
   }
 
   @Get('club/:clubId/transactions')
@@ -48,10 +56,11 @@ export class FinancesController {
   @ApiOperation({ summary: 'Xem lịch sử sổ cái giao dịch tài chính của CLB' })
   @ApiQuery({ name: 'limit', required: false, example: 50 })
   async getTransactions(
+    @CurrentUser() user: AuthUser,
     @Param('clubId') clubId: string,
     @Query('limit') limit?: number,
   ) {
-    return this.financesService.getTransactions(BigInt(clubId), limit ? Number(limit) : 50);
+    return this.financesService.getTransactions(BigInt(clubId), limit ? Number(limit) : 50, BigInt(user.id));
   }
 
   @Get('gold-shop')
@@ -65,9 +74,10 @@ export class FinancesController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Thực hiện quy đổi Vàng sang Tiền qua gói quy đổi' })
   async exchangeGold(
+    @CurrentUser() user: AuthUser,
     @Param('clubId') clubId: string,
     @Param('packageId') packageId: string,
   ) {
-    return this.financesService.exchangeGold(BigInt(clubId), BigInt(packageId));
+    return this.financesService.exchangeGold(BigInt(clubId), BigInt(packageId), BigInt(user.id));
   }
 }

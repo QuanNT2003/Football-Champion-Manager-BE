@@ -4,6 +4,13 @@
 
 ---
 
+## Đăng ký và đăng nhập bằng Google (v1 và v2)
+
+Đã tích hợp Google Identity Services, xác minh ID token tại backend, tự tạo tài khoản
+và liên kết email đã có tài khoản sau khi xác minh mật khẩu game. Tài khoản Google
+mới không cần mật khẩu riêng; ứng dụng không nhận mật khẩu Google. Cần cấu hình
+`GOOGLE_CLIENT_ID` để bật nút đăng nhập. Xem [hướng dẫn cấu hình](GOOGLE_AUTH_SETUP.md).
+
 ## 🚀 Công Nghệ Sử Dụng
 
 - **Framework**: [NestJS](https://nestjs.com/) v10 (TypeScript)
@@ -138,6 +145,77 @@ npm run build
 # Chạy bản build sản xuất
 npm run start:prod
 ```
+
+## Tài chính theo mùa, phí hằng tuần và cổng Tiền & Gold
+
+- `/finances` có hai tab: Tổng quan (số dư, tài trợ, chi phí tuần) và Thu chi mùa
+  giải (hai danh sách vào/ra theo tuần, tính riêng CASH và GOLD, có đối chiếu số dư).
+- `/wallet` mở từ dấu **+** cạnh cụm tiền/Gold. Hiện chỉ đổi Gold sang CASH;
+  các nút nạp tiền/Gold bị vô hiệu hóa và chưa nối cổng thanh toán.
+- `GET /finances/club/:clubId/season-report` chỉ trả sổ của mùa ACTIVE thuộc đúng
+  thế giới và chủ CLB. Thu/chi nhóm theo `transaction_date` thực tế, từ thứ Hai
+  đến Chủ nhật, múi giờ `Asia/Ho_Chi_Minh`; không nhóm theo `season_day`.
+- Lương cầu thủ đang thi đấu tại CLB và HLV/nhân sự có hợp đồng CASH ACTIVE được
+  cộng vào phí tuần. Hợp đồng gốc của cầu thủ đang cho CLB khác mượn không bị
+  tính thêm; hợp đồng mượn tại CLB hiện tại được tính theo mức lương đã thỏa thuận.
+- Bảo trì từng cơ sở đang ACTIVE/OPERATIONAL/UPGRADING là **cấp hiện tại × 50.000
+  CASH/tuần**, dùng cấp đã sở hữu trong lúc nâng cấp. Phí trừ lúc **00:00 thứ Hai
+  thực tế, giờ Việt Nam**, độc lập với ngày game và chuyển mùa. Số dư CASH được phép
+  âm khi phải thanh toán phí định kỳ, không âm thầm bỏ qua khoản phải trả.
+- Bảo trì sân vận động là **sức chứa hiện có × 10 CASH/tuần**, cộng vào tổng phí và
+  ghi khoản `STADIUM_MAINTENANCE` riêng khi thanh toán tuần thực tế. Sân đang mở
+  rộng chỉ tính phần sức chứa đã hoàn thành, sân không có ghế không thu phí này.
+- `WeeklyFinanceScheduler` kiểm tra mỗi phút và khi khởi động. Lần đầu cài đặt
+  chỉ đánh dấu tuần hiện tại, bắt đầu thu từ thứ Hai tiếp theo. Nếu server ngừng
+  qua đầu tuần, khi chạy lại thu một lần cho tuần thực tế hiện tại, không truy thu
+  các tuần đã bỏ lỡ theo mức lương hiện tại.
+- Khóa thế giới, dấu mốc `FINANCE_REAL_WEEK` trong `game_events` và khóa chống ghi
+  trùng bảo đảm retry, nhiều worker và chuyển mùa không thu hai lần cùng tuần.
+  Phí, số dư, ghi sổ và cập nhật dấu mốc chung transaction. Dấu mốc không bị xóa
+  khi dọn sổ mùa cũ. Chuyển ngày game chỉ cấp trợ cấp 25.000 CASH/ngày như trước.
+- Sau khi chuyển mùa và trả thưởng xong, xóa `financial_transactions` của các
+  mùa trước và các dòng cũ chưa gắn mùa, chỉ trong thế giới đang chuyển. Giữ số
+  dư, dữ liệu nghiệp vụ và biên nhận thưởng trong `club_bonuses` để không cộng
+  tiền thưởng lần nữa nếu yêu cầu bị gửi lại.
+- Các giao dịch mới (vé trận đấu, chỉnh sửa cầu thủ, đổi Gold, trợ cấp, phí tuần)
+  đều gắn mùa/ngày. Giao dịch cũ thiếu `season_id` không bị đoán lại mùa; phần
+  chênh lệch đối chiếu nằm trong số dư chuyển vào. Báo cáo không trộn Gold với CASH.
+- Không thêm cấu trúc DB cho thay đổi này. Mọi thay đổi cấu trúc DB về sau vẫn
+  phải lưu trong `qkaito_football_champion_schema.sql`, không dùng migration riêng.
+- Kiểm thử: backend `npm run test:finances`, frontend v1/v2 `npm run test:finances`.
+
+## Chỉnh sửa cầu thủ (v1 và v2)
+
+- `GET /players/:id/edit-options` và `PUT /players/:id/profile` cần JWT và xác minh
+  người dùng sở hữu CLB hiện tại của cầu thủ tại backend.
+- Số áo 1–99 miễn phí; nếu số đã có chủ thì đổi giữa hai cầu thủ cùng đội.
+  Đội một tách riêng, U19/U21 dùng chung nhóm Đội trẻ; Đội dự bị tách riêng.
+- Chân thuận (`LEFT`, `RIGHT`, `BOTH`), chiều cao (cm), cân nặng (kg):
+  **50 Gold cho từng mục thực sự thay đổi**; đổi cả ba là 150 Gold.
+- Đổi áo, cập nhật hồ sơ, trừ Gold và ghi giao dịch Gold thực hiện trong cùng
+  transaction. Gửi lại đúng giá trị đã lưu không bị trừ phí lần nữa.
+- Dùng các cột hiện có trong `qkaito_football_champion_schema.sql`; không thêm
+  migration hay tự cập nhật cấu trúc DB. Kiểm thử: `npm run test:player-edit`.
+
+## Trạng thái đọc thông báo (v1 và v2)
+
+Mọi thay đổi cấu trúc database được lưu tập trung trong
+[`qkaito_football_champion_schema.sql`](../qkaito_football_champion_schema.sql),
+bao gồm cột `club_news.read_at` và index `idx_club_news_read_at`.
+Người dùng tự import file schema; backend không tự thay đổi cấu trúc database.
+Prisma schema được giữ tương thích với file SQL, không dùng migration riêng.
+
+Sau khi import, sinh lại Prisma Client. Trên Windows, dừng tiến trình backend
+trước để tránh khóa DLL:
+
+```bash
+npx prisma generate
+```
+
+`club_news.read_at` lưu trạng thái đọc của hộp thư CLB, dùng chung cho v1/v2.
+Tin cũ và tin mới mặc định chưa đọc. Chỉ HLV sở hữu CLB được đánh dấu đã đọc.
+API danh sách hỗ trợ `readStatus=all|read|unread` cùng `page`, `limit` và trả
+`unreadTotal` cho toàn hộp thư. Kiểm thử: `npm run test:news`.
 
 ## Giờ thi đấu
 

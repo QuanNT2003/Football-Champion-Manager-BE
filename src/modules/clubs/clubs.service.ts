@@ -2,6 +2,7 @@ import { matchScorers, scorerEventsQuery } from '../matches/match-report';
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -771,12 +772,16 @@ export class ClubsService {
     }));
   }
 
-  async getClubNews(clubId: bigint, page: number = 1, limit: number = 20, newsType?: string, search?: string) {
-    const p = Math.max(1, Number(page) || 1);
-    const l = Math.max(1, Math.min(100, Number(limit) || 20));
-    const skip = (p - 1) * l;
+  async getClubNews(clubId: bigint, page: number = 1, limit: number = 20, newsType?: string, search?: string, readStatus: string = 'all') {
+    const requestedPage = Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
+    const l = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.floor(limit))) : 20;
+    if (!['all', 'read', 'unread'].includes(readStatus)) {
+      throw new BadRequestException('readStatus must be all, read or unread');
+    }
 
     const where: any = { club_id: clubId };
+    if (readStatus === 'read') where.read_at = { not: null };
+    if (readStatus === 'unread') where.read_at = null;
     if (newsType && newsType.trim()) {
       where.news_type = newsType.trim();
     }
@@ -787,21 +792,25 @@ export class ClubsService {
       ];
     }
 
-    const [total, news] = await Promise.all([
+    const [total, unreadTotal] = await Promise.all([
       this.prisma.club_news.count({ where }),
-      this.prisma.club_news.findMany({
-        where,
-        skip,
-        take: l,
-        orderBy: { published_at: 'desc' },
-      }),
+      this.prisma.club_news.count({ where: { club_id: clubId, read_at: null } }),
     ]);
+    const totalPages = Math.ceil(total / l);
+    const p = Math.min(requestedPage, Math.max(1, totalPages));
+    const news = await this.prisma.club_news.findMany({
+      where,
+      skip: (p - 1) * l,
+      take: l,
+      orderBy: [{ published_at: 'desc' }, { id: 'desc' }],
+    });
 
     return {
       total,
+      unreadTotal,
       page: p,
       limit: l,
-      totalPages: Math.ceil(total / l),
+      totalPages,
       items: news.map((n) => ({
         id: n.id.toString(),
         club_id: n.club_id.toString(),
@@ -811,8 +820,27 @@ export class ClubsService {
         thumbnail_url: n.thumbnail_url,
         content: n.content,
         published_at: n.published_at,
+        read_at: n.read_at,
+        is_read: n.read_at !== null,
       })),
     };
+  }
+
+  async markClubNewsRead(userId: bigint, clubId: bigint, newsId: bigint) {
+    const club = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { owner_user_id: true } });
+    if (!club) throw new NotFoundException('Không tìm thấy CLB');
+    if (club.owner_user_id !== userId) throw new ForbiddenException('Bạn không có quyền quản lý CLB này');
+    const news = await this.prisma.club_news.findFirst({ where: { id: newsId, club_id: clubId } });
+    if (!news) throw new NotFoundException('Không tìm thấy thông báo');
+    // Preserve the first read time when requests are repeated or overlap.
+    await this.prisma.club_news.updateMany({
+      where: { id: newsId, club_id: clubId, read_at: null },
+      data: { read_at: new Date() },
+    });
+    const updated = await this.prisma.club_news.findFirst({ where: { id: newsId, club_id: clubId } });
+    if (!updated) throw new NotFoundException('Không tìm thấy thông báo');
+    const unreadTotal = await this.prisma.club_news.count({ where: { club_id: clubId, read_at: null } });
+    return { id: newsId.toString(), is_read: true, read_at: updated.read_at, unreadTotal };
   }
 
   /**

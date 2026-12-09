@@ -135,10 +135,12 @@ model club_news {
   thumbnail_url String?   @db.VarChar(255)
   content       String?   @db.Text
   published_at  DateTime? @db.DateTime(0)
+  read_at       DateTime? @db.DateTime(0)
   clubs         clubs     @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_club_news_club_id")
   seasons       seasons?  @relation(fields: [season_id], references: [id], onDelete: Cascade, map: "fk_club_news_season_id")
 
   @@index([club_id], map: "idx_club_news_club_id")
+  @@index([club_id, read_at], map: "idx_club_news_read_at")
   @@index([season_id], map: "idx_club_news_season_id")
 }
 
@@ -1841,7 +1843,9 @@ model users {
   id            BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
   username      String   @unique(map: "uq_users_username") @default("") @db.VarChar(100)
   email         String   @unique(map: "uq_users_email") @default("") @db.VarChar(255)
-  password_hash String   @default("") @db.VarChar(255)
+  password_hash String?  @db.VarChar(255)
+  google_sub    String?  @unique(map: "uq_users_google_sub") @db.VarChar(255)
+  display_name  String?  @db.VarChar(255)
   avatar_url    String?  @db.VarChar(255)
   status        String   @default("") @db.VarChar(50)
   created_at    DateTime @default(now()) @db.DateTime(0)

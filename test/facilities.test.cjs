@@ -35,7 +35,11 @@ function fixture() {
         && (!where.stadiums.clubs?.world_id || (stadium.world_id ?? state.club.world_id) === where.stadiums.clubs.world_id));
   };
   const tx = {
-    $queryRaw: async (strings) => { locks.push(strings.join('?')); return [{ id: 1n }]; },
+    $queryRaw: async (query) => {
+      const sql = Array.isArray(query) ? query.join('?') : query.sql;
+      locks.push(sql);
+      return sql.includes('FROM financial_accounts') ? [] : [{ id: 1n }];
+    },
     $executeRaw: async () => 1,
     clubs: { findUnique: async ({ where }) => where.id === state.club.id ? { ...state.club, financial_accounts: [{ id: 20n, balance_cash: state.cash }] } : null },
     stadiums: {
@@ -48,6 +52,7 @@ function fixture() {
       },
     },
     seasons: {
+      findUnique: async ({ where }) => structuredClone(state.seasons.find(s => s.id === where.id)),
       findFirst: async ({ where }) => structuredClone(state.seasons.find(s => s.world_id === where.world_id && s.status === where.status)),
       findMany: async ({ where }) => state.seasons.filter(s => s.world_id === where.world_id),
       updateMany: async ({ where, data }) => {

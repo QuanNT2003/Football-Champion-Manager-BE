@@ -1,3 +1,4 @@
+import { paySeasonPrize } from '../finances/season-finances';
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 
@@ -387,45 +388,15 @@ export class ContinentalCoefficientService {
           else prize = cfg.groupWin;
 
           if (prize > 0 && s.club_id) {
-            let account = await this.prisma.financial_accounts.findFirst({
-              where: { club_id: s.club_id },
+            const currency = await this.prisma.currencies.findUnique({ where: { code: 'CASH' } });
+            if (!currency) throw new Error('CASH currency is not configured');
+            const paid = await paySeasonPrize(this.prisma, {
+              clubId: s.club_id, seasonId: completedSeason.id, seasonDay: completedSeason.total_days || 36,
+              competitionSeasonId: cs.id, amount: prize, rank, currencyId: currency.id, category: 'CONTINENTAL_CUP_PRIZE',
+              description: `Tiền thưởng ${cs.name} (Hạng ${rank}) - Mùa ${completedSeason.season_number}`,
             });
-            if (!account) {
-              account = await this.prisma.financial_accounts.create({
-                data: { club_id: s.club_id, balance_cash: 0, balance_gold: 0, status: 'ACTIVE' },
-              });
-            }
+            if (paid) { totalContinentalPrizes += prize; clubsRewardedCount++; }
 
-            await this.prisma.financial_accounts.update({
-              where: { id: account.id },
-              data: { balance_cash: { increment: prize } },
-            });
-
-            const idempotencyKey = `CONT_PRIZE_${account.id}_${completedSeason.id}_${cs.id}_${s.club_id}`;
-            try {
-              await this.prisma.financial_transactions.create({
-                data: {
-                  club_id: s.club_id,
-                  financial_account_id: account.id,
-                  type: 'PRIZE_MONEY',
-                  category: 'CONTINENTAL_CUP_PRIZE',
-                  amount: prize,
-                  currency_type: 'CASH',
-                  reference_type: 'COMPETITION_SEASON',
-                  reference_id: cs.id,
-                  season_id: completedSeason.id,
-                  season_day: completedSeason.total_days || 40,
-                  description: `Tiền thưởng Cố Định ${cs.name} (Hạng ${rank}) - Mùa ${completedSeason.season_number}`,
-                  transaction_date: new Date(),
-                  idempotency_key: idempotencyKey,
-                },
-              });
-            } catch (e) {
-              // Bỏ qua nếu trùng key
-            }
-
-            totalContinentalPrizes += prize;
-            clubsRewardedCount++;
           }
         }
       }

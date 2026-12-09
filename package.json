@@ -6,6 +6,10 @@
   "private": true,
   "license": "UNLICENSED",
   "scripts": {
+    "test:auth": "npm run build && node --test test/google-auth.test.cjs",
+    "test:finances": "npm run build && node --test test/finance-report.test.cjs test/finances.test.cjs test/operating-costs.test.cjs test/season-finances.test.cjs test/sponsorships.test.cjs",
+    "test:player-edit": "npm run build && node --test test/player-edit.test.cjs",
+    "test:news": "npm run build && node --test test/club-news.test.cjs",
     "test:availability": "npm run build && node --test test/player-availability.test.cjs test/discipline-scope.test.cjs test/match-results.test.cjs test/match-lineup.test.cjs",
     "test:rankings": "npm run build && node --test test/match-ranking.test.cjs test/club-rankings.test.cjs",
     "test:engine": "npm run build && node --test test/match-engine.test.cjs test/match-engine-contextual.test.cjs test/match-engine-contextual-v2.test.cjs test/tactical-dominance.test.cjs test/tactical-matchups.test.cjs test/tactics-instructions.test.cjs test/match-results.test.cjs test/discipline-scope.test.cjs test/match-lineup.test.cjs test/match-ranking.test.cjs test/club-rankings.test.cjs",
@@ -44,6 +48,7 @@
     "bcrypt": "^5.1.1",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
+    "google-auth-library": "^10.9.1",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
     "reflect-metadata": "^0.2.2",

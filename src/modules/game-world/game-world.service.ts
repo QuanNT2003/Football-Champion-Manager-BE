@@ -3,6 +3,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '@/prisma/prisma.service';
 import { CompetitionsService } from '../competitions/competitions.service';
 import { GAME_TIME_ZONE } from '@/common/match-schedule';
+import { settleDailyFinances } from '../finances/operating-costs';
 
 @Injectable()
 export class GameWorldService implements OnApplicationBootstrap {
@@ -162,6 +163,8 @@ export class GameWorldService implements OnApplicationBootstrap {
       });
 
       newSeasonData = transitionResult.nextSeason;
+      const nextSeason = await this.prisma.seasons.findFirst({ where: { world_id: worldId, status: 'ACTIVE' }, orderBy: { season_number: 'desc' } });
+      if (nextSeason) await this.prisma.$transaction(tx => settleDailyFinances(tx, worldId, nextSeason.id, nextSeason.current_day), { timeout: 120000, isolationLevel: 'ReadCommitted' });
       this.logger.log(`🎉 [CHUYỂN GIAO MÙA THÀNH CÔNG] ${transitionResult.summary}`);
     } else {
       // Xác định thị trường chuyển nhượng: Mở vào Day 1 - 2 (đầu mùa) và Day 18 - 19 (giữa mùa)
@@ -186,7 +189,8 @@ export class GameWorldService implements OnApplicationBootstrap {
             updated_at = NOW()
         WHERE world_id = ${worldId}
         `;
-      }, { timeout: 20000 });
+        await settleDailyFinances(tx, worldId, season.id, nextDay);
+      }, { timeout: 120000, isolationLevel: 'ReadCommitted' });
 
       // Ở các ngày sau kỳ chuyển nhượng: Tự động hủy các offer chưa có kết quả (PENDING -> CANCELLED)
       if (!isTransferWindowOpen) {
@@ -245,13 +249,6 @@ export class GameWorldService implements OnApplicationBootstrap {
       SET condition = LEAST(100, condition + 10),
           fitness = LEAST(100, fitness + 5)
       WHERE is_injured = 0
-    `;
-
-    await this.prisma.$executeRaw`
-      UPDATE financial_accounts fa
-      JOIN clubs c ON c.id = fa.club_id
-      SET fa.balance_cash = fa.balance_cash + 25000
-      WHERE c.world_id = ${worldId}
     `;
 
     return {

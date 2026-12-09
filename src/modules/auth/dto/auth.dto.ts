@@ -1,5 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsEmail, IsNotEmpty, IsString, MinLength } from 'class-validator';
+import { IsEmail, IsNotEmpty, IsString, MinLength, MaxLength, IsOptional } from 'class-validator';
 
 export class RegisterDto {
   @ApiProperty({ example: 'manager_quan', description: 'Tên đăng nhập của HLV' })
@@ -30,4 +30,24 @@ export class LoginDto {
   @IsString()
   @IsNotEmpty()
   password: string;
+}
+
+export class GoogleLoginDto {
+  @ApiProperty({ description: 'Google ID token từ Google Identity Services' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(12000)
+  credential: string;
+
+  @ApiProperty({ description: 'Nonce nhận từ GET /auth/google/config' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(2000)
+  nonce: string;
+
+  @ApiProperty({ required: false, description: 'Mật khẩu tài khoản game hiện tại khi liên kết email đã đăng ký' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  localPassword?: string;
 }

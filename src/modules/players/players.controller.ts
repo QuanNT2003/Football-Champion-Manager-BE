@@ -11,13 +11,32 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { PlayersService } from './players.service';
 import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
+import { CurrentUser, AuthUser } from '@/common/decorators/current-user.decorator';
+import { PlayerEditService } from './player-edit.service';
+import { EditPlayerDto } from './dto/edit-player.dto';
 
 import { UpdateListingDto, QueryPlayerDto, MoveSquadDto } from './dto';
 
 @ApiTags('Cầu Thủ & Đội Hình')
 @Controller('players')
 export class PlayersController {
-  constructor(private readonly playersService: PlayersService) {}
+  constructor(private readonly playersService: PlayersService, private readonly playerEditService: PlayerEditService) {}
+
+  @Get(':id/edit-options')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Lấy thông tin chỉnh sửa cầu thủ và số áo trong cùng đội' })
+  getEditOptions(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.playerEditService.getOptions(BigInt(user.id), BigInt(id));
+  }
+
+  @Put(':id/profile')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Đổi số áo miễn phí, chân thuận/chiều cao/cân nặng 50 Gold mỗi mục' })
+  editProfile(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() body: EditPlayerDto) {
+    return this.playerEditService.update(BigInt(user.id), BigInt(id), body);
+  }
 
   @Get()
   @ApiOperation({ summary: 'Tìm kiếm cầu thủ với phân trang và bộ lọc' })

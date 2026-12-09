@@ -18,6 +18,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: any) {
+    if (payload.purpose || typeof payload.sub !== 'string' || !/^\d+$/.test(payload.sub)) {
+      throw new UnauthorizedException('Phiên đăng nhập không hợp lệ');
+    }
     const userId = BigInt(payload.sub);
     const user = await this.prisma.users.findUnique({
       where: { id: userId },
@@ -30,7 +33,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       },
     });
 
-    if (!user) {
+    if (!user || user.status !== 'ACTIVE') {
       throw new UnauthorizedException('Tài khoản không tồn tại hoặc phiên đăng nhập đã hết hạn');
     }
 

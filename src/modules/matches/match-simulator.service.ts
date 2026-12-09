@@ -4,7 +4,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { MatchLineupService } from './match-lineup.service';
 import { MatchResultService } from './match-result.service';
-import { ATTRIBUTE_KEYS, coachingEffects, EngineInput, EnginePlayer, EngineTeam, simulateMatchEngine } from './match-engine';
+import { ATTRIBUTE_KEYS, coachingEffects, EngineInput, EnginePlayer, EngineTeam, MATCH_CARD_RATE, simulateMatchEngine } from './match-engine';
 import { normalizeTeam } from './tactic-normalizer';
 import { TACTICAL_RULEBOOK_V2 as TACTICAL_RULEBOOK } from './tactical-rulebook-v2';
 import { isFinishedMatch, resolveEngineRules } from './match-result.rules';
@@ -96,7 +96,8 @@ export class MatchSimulatorService {
       team.tacticalStyle = String(snapshot.tactical_style || staff.find(c => c.staff_id.toString() === headId)?.staff.tactical_style || 'BALANCED');
     }
     const input: EngineInput = { seed: randomInt(0, 0x100000000), home: normalizeTeam(teams[0]), away: normalizeTeam(teams[1]), rules,
-      config: { tacticalModel: 'contextual_v2', rulesetVersion: TACTICAL_RULEBOOK.version, rulesetHash: TACTICAL_RULEBOOK.hash } };
+      config: { tacticalModel: 'contextual_v2', rulesetVersion: TACTICAL_RULEBOOK.version, rulesetHash: TACTICAL_RULEBOOK.hash,
+        cardRate: MATCH_CARD_RATE } };
     const result = simulateMatchEngine(input);
     const ranking = ranked ? await updateMatchRankingPoints(tx, homeClub.world_id, input.home.id, input.away.id, result) : null;
     await this.results.persist(tx, match, input, result, prepared, ranking);
@@ -125,7 +126,8 @@ export class MatchSimulatorService {
         club_id: homeClub.id, financial_account_id: account.id, type: 'MATCHDAY_TICKET_INCOME', category: 'MATCHDAY',
         amount: ticketRevenue, currency_type: 'CASH', reference_type: 'MATCH', reference_id: matchId,
         description: `Doanh thu bán vé trận đấu (${attendance.toLocaleString()} khán giả)`,
-        transaction_date: match.match_date, idempotency_key: `MATCH_TICKET_${matchId}`,
+        season_id: match.season_id, season_day: match.season_day ?? 1,
+        transaction_date: new Date(), idempotency_key: `MATCH_TICKET_${matchId}`,
       } });
       await tx.club_news.create({ data: {
         club_id: homeClub.id, season_id: match.season_id, news_type: 'FINANCE',

@@ -8,6 +8,7 @@ import { tacticalLeverage } from './tactical-dominance';
 import { playerAdjustment, tacticalAdvice } from './coaching-adaptation';
 /** Pure, seeded match simulation. Coefficients are game balance defaults, not real-world forecasts. */
 export const MATCH_ENGINE_VERSION = '2.3.0';
+export const MATCH_CARD_RATE = 2 / 3;
 export const USER_CLUB_ATTRIBUTE_BONUS = 14;
 // Strictly below 24 points, including extra time and integer persistence.
 export const MAX_MATCH_FITNESS_LOSS = 23;
@@ -46,6 +47,7 @@ export interface EngineRules {
 export interface EngineInput {
   seed: number; home: EngineTeam; away: EngineTeam; rules: EngineRules;
   config?: { userAttributeBonus?: number; injuryRate?: number; homeAdvantage?: number;
+    cardRate?: number; // Omitted in old snapshots: preserve their original card probability.
     tacticalModel?: 'legacy' | 'contextual_v1' | 'contextual_v2'; rulesetVersion?: string; rulesetHash?: string };
 }
 export type MatchPhase = 'FIRST_HALF' | 'SECOND_HALF' | 'EXTRA_FIRST' | 'EXTRA_SECOND' | 'SHOOTOUT';
@@ -465,7 +467,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const aggression = (has(player, 'dives_into_tackles') ? .08 : 0) + (has(player, 'tight_marking') ? .015 : 0) +
       defensivePolicy(defensiveInstructions).aggression;
     const cardChance = clamp(.24 + aggression + (50 - value(player.player.mentality, 'temperament')) / 500 - (team.coaching.discipline - 50) / 700, .08, .5);
-    if (rng() < cardChance) {
+    if (rng() < cardChance * clamp(input.config?.cardRate ?? 1, 0, 1)) {
       if (rng() < .035 + aggression / 5) {
         player.stats.redCards = 1; team.statistics.redCards++; remove(player); emit('RED_CARD', team, player);
       } else {

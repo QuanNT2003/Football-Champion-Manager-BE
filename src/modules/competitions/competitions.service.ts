@@ -1,3 +1,4 @@
+import { paySeasonPrize, purgePreviousSeasonFinances } from '../finances/season-finances';
 import { competitionPlayerStatistics } from './competition-player-statistics';
 import { consolidatePlayerStatistics } from '../players/player-statistics';
 import { isFinishedMatch, singleMatchWinner, twoLegWinner } from '../matches/match-result.rules';
@@ -2860,64 +2861,13 @@ export class CompetitionsService implements OnModuleInit {
         const prizeAmount = Math.round(basePrize * countryMultiplier);
 
         if (prizeAmount > 0 && s.club_id) {
-          // 1. Đảm bảo financial_accounts cho CLB
-          let account = await this.prisma.financial_accounts.findFirst({
-            where: { club_id: s.club_id },
+          const paid = await paySeasonPrize(this.prisma, {
+            clubId: s.club_id, seasonId: completedSeason.id, seasonDay: completedSeason.total_days || 36,
+            competitionSeasonId: cs.id, amount: prizeAmount, rank, currencyId, category: 'SEASON_REWARDS',
+            description: `Tiền thưởng Hạng ${rank} giải ${cs.name} - Mùa ${completedSeason.season_number}`,
           });
-          if (!account) {
-            account = await this.prisma.financial_accounts.create({
-              data: {
-                club_id: s.club_id,
-                balance_cash: 0,
-                balance_gold: 0,
-                status: 'ACTIVE',
-              },
-            });
-          }
+          if (paid) { totalPrizesDistributed += prizeAmount; clubsRewardedCount++; }
 
-          // 2. Cộng tiền thưởng và ghi transaction
-          await this.prisma.financial_accounts.update({
-            where: { id: account.id },
-            data: { balance_cash: { increment: prizeAmount } },
-          });
-
-          const idempotencyKey = `PRIZE_${account.id}_${completedSeason.id}_${cs.id}_${rank}`;
-          try {
-            await this.prisma.financial_transactions.create({
-              data: {
-                club_id: s.club_id,
-                financial_account_id: account.id,
-                type: 'PRIZE_MONEY',
-                category: 'SEASON_REWARDS',
-                amount: prizeAmount,
-                currency_type: 'CASH',
-                reference_type: 'COMPETITION_SEASON',
-                reference_id: cs.id,
-                season_id: completedSeason.id,
-                season_day: completedSeason.total_days || 40,
-                description: `Tiền thưởng Hạng ${rank} giải ${cs.name} (Hệ số QG x${countryMultiplier}) - Mùa ${completedSeason.season_number}`,
-                transaction_date: new Date(),
-                idempotency_key: idempotencyKey,
-              },
-            });
-
-            await this.prisma.club_bonuses.create({
-              data: {
-                club_id: s.club_id,
-                season_id: completedSeason.id,
-                bonus_type: 'SEASON_RANK_PRIZE',
-                condition_value: rank,
-                amount: prizeAmount,
-                currency_id: currencyId,
-                status: 'PAID',
-              },
-            });
-          } catch (e) {
-            // Bỏ qua nếu trùng idempotency key
-          }
-
-          totalPrizesDistributed += prizeAmount;
-          clubsRewardedCount++;
         }
 
         // 3. Đánh giá và khởi tạo mục tiêu CLB (club_objectives)
@@ -3316,6 +3266,9 @@ export class CompetitionsService implements OnModuleInit {
       );
     }
 
+    const financeHistoryCleanup = newSeasonResult?.season?.id
+      ? await purgePreviousSeasonFinances(this.prisma, worldId, BigInt(newSeasonResult.season.id)) : { count: 0 };
+
     return {
       success: true,
       message: `Chuyển giao thành công từ Mùa ${completedSeason.season_number} sang Mùa ${nextSeasonNumber}`,
@@ -3334,6 +3287,7 @@ export class CompetitionsService implements OnModuleInit {
       contractResult,
       suspensionResult,
       financeResult,
+      financeHistoryCleanup,
       awardResult,
       trophyAwardsResult,
       newSeasonResult,
