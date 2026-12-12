@@ -55,7 +55,7 @@ test('season report and legacy ledger endpoint include only the current season a
   assert.equal(report.weeklyCosts.total, 675000);
   assert.equal(report.weeklyCosts.facilities[0].weeklyCost, 100000);
   assert.equal(report.weeklyCosts.stadiumMaintenance, 200000);
-  assert.equal(report.weeklyCosts.nextChargeAt, '2026-12-13T17:00:00.000Z');
+  assert.equal(report.weeklyCosts.nextChargeAt, '2026-12-14T00:00:00.000Z');
   const rows = await f.service.getTransactions(1n, 100, 100n);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].amount, -100);

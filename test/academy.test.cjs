@@ -5,6 +5,7 @@ require('tsconfig-paths').register({ baseUrl: './dist', paths: { '@/*': ['*'] } 
 const { AcademyService } = require('../dist/modules/academy/academy.service');
 const { academyRules, generateCandidate } = require('../dist/modules/academy/academy.rules');
 const { TransfersService } = require('../dist/modules/transfers/transfers.service');
+const { catalog } = require('../scripts/normalize-player-play-styles.cjs').sources();
 
 function fixture() {
   let state = {
@@ -35,6 +36,7 @@ function fixture() {
     seasons: { findUnique: async () => state.season, findMany: async () => [state.season] },
     server_timeline: { findUnique: async () => ({ ...state.timeline, seasons: { ...state.season } }) },
     positions: { findMany: async () => [{ id: 1n, code: 'GK' }, { id: 2n, code: 'ST' }] },
+    play_styles: { findMany: async () => catalog },
     currencies: { findFirst: async () => state.hasCurrency ? { id: 1n } : null },
     youth_intakes: {
       findUnique: async ({ where }) => state.intakes.find(row => row.club_id === where.club_id_season_id.club_id && row.season_id === where.club_id_season_id.season_id) ?? null,
@@ -63,7 +65,10 @@ function fixture() {
         return { count: data.length };
       },
       findMany: async ({ where }) => state.candidates.filter(row => candidateMatches(row, where)).map(row => ({ ...row, countries: { id: 3n, name: 'England', code: 'ENG' }, positions: { code: 'ST', name: 'Striker' } })),
-      findFirst: async ({ where }) => state.candidates.find(row => candidateMatches(row, where)) ?? null,
+      findFirst: async ({ where }) => {
+        const row = state.candidates.find(row => candidateMatches(row, where));
+        return row ? { ...row, positions: { code: row.primary_position_id === 1n ? 'GK' : 'ST' } } : null;
+      },
       updateMany: async ({ where, data }) => {
         const rows = state.candidates.filter(row => candidateMatches(row, where));
         rows.forEach(row => Object.assign(row, data));
@@ -123,13 +128,13 @@ test('generated players stay 14-16, OVR <= potential, with fixed full profiles a
   for (let level = 1; level <= 10; level++) {
     let elite = 0;
     for (let i = 0; i < 2000; i++) {
-      const candidate = generateCandidate(level, 3n, 1, { id: 1n, code: 'GK' }, random);
+      const candidate = generateCandidate(level, 3n, 1, { id: 1n, code: 'GK' }, catalog, random);
       assert.ok(candidate.age >= 14 && candidate.age <= 16);
       assert.ok(candidate.ovr <= candidate.potential && candidate.potential <= 99);
       const profile = candidate.profile_data;
       assert.equal(Object.values(profile.attributes).reduce((a, b) => a + b, 0) / 28, candidate.ovr);
       assert.equal(Object.keys(profile.mentality).length, 11);
-      assert.equal(Object.keys(profile.tactics).length, 13);
+      assert.equal(Object.keys(profile.tactics).length, 14);
       elite += Number(candidate.potential >= 80);
     }
     assert.ok(Math.abs(elite / 2000 - academyRules(level).eliteProbability) < 0.03);
@@ -176,6 +181,28 @@ test('signing removes exactly one candidate and creates a complete U21 player fr
   assert.equal(f.state().intakes[0].player_count, 5);
   assert.equal(f.state().candidates[0].signed_player_id, player.id);
   assert.equal((await f.service.getRecruitment(100n, 10n)).candidates.length, 4);
+});
+
+test('signing rejects a play style ID that does not fit the candidate position and rolls back the claim', async () => {
+  const f = fixture();
+  await f.service.getRecruitment(100n, 10n);
+  const candidate = f.state().candidates[0];
+  candidate.profile_data.tactics.primary_style_id = catalog.find(s => s.code === 'TRADITIONAL_WINGER').id;
+  await assert.rejects(f.service.signCandidate(100n, 10n, candidate.id), /không phù hợp vị trí/);
+  assert.equal(f.state().players.length, 0);
+  assert.equal(f.state().candidates[0].status, 'AVAILABLE');
+});
+
+test('signing rejects numeric-string IDs and legacy text fields before writing a player', async () => {
+  for (const extra of [{ primary_style_id: '35' }, { primary_style: 'SHOT_STOPPER' }, { secondary_style: null }]) {
+    const f = fixture();
+    await f.service.getRecruitment(100n, 10n);
+    const candidate = f.state().candidates[0];
+    Object.assign(candidate.profile_data.tactics, extra);
+    await assert.rejects(f.service.signCandidate(100n, 10n, candidate.id), /phải dùng ID/);
+    assert.equal(f.state().players.length, 0);
+    assert.equal(f.state().candidates[0].status, 'AVAILABLE');
+  }
 });
 
 test('simultaneous signing requests produce one player and one conflict', async () => {

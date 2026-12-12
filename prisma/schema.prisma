@@ -235,8 +235,8 @@ model club_tactics {
   passing_style         String                  @default("") @db.VarChar(30)
   pressing_intensity    Int                     @default(0)
   defensive_line        Int                     @default(0)
-  created_at            DateTime                @default(now()) @db.DateTime(0)
-  updated_at            DateTime                @default(now()) @db.DateTime(0)
+  created_at            DateTime                @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
+  updated_at            DateTime                @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   club_tactic_positions club_tactic_positions[]
   clubs                 clubs                   @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_club_tactics_club_id")
   formations            formations              @relation(fields: [formation_id], references: [id], onDelete: Cascade, map: "fk_club_tactics_formation_id")
@@ -350,8 +350,8 @@ model competition_qualification_rules {
   action_type                                                                      competition_qualification_rules_action_type
   target_competition_id                                                            BigInt?                                     @db.UnsignedBigInt
   description                                                                      String?                                     @db.VarChar(255)
-  created_at                                                                       DateTime                                    @default(now()) @db.DateTime(0)
-  updated_at                                                                       DateTime                                    @default(now()) @db.DateTime(0)
+  created_at                                                                       DateTime                                    @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
+  updated_at                                                                       DateTime                                    @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   competitions_competition_qualification_rules_competition_idTocompetitions        competitions                                @relation("competition_qualification_rules_competition_idTocompetitions", fields: [competition_id], references: [id], onDelete: Cascade, map: "fk_comp_qual_rules_competition_id")
   competitions_competition_qualification_rules_target_competition_idTocompetitions competitions?                               @relation("competition_qualification_rules_target_competition_idTocompetitions", fields: [target_competition_id], references: [id], map: "fk_comp_qual_rules_target_competition_id")
   competition_season_qualification_rules                                           competition_season_qualification_rules[]
@@ -382,7 +382,7 @@ model competition_season_qualification_rules {
   id                              BigInt                          @id @default(autoincrement()) @db.UnsignedBigInt
   competition_season_id           BigInt                          @db.UnsignedBigInt
   rule_id                         BigInt                          @db.UnsignedBigInt
-  created_at                      DateTime                        @default(now()) @db.DateTime(0)
+  created_at                      DateTime                        @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   competition_seasons             competition_seasons             @relation(fields: [competition_season_id], references: [id], onDelete: Cascade, map: "fk_csqr_competition_season_id")
   competition_qualification_rules competition_qualification_rules @relation(fields: [rule_id], references: [id], onDelete: Cascade, map: "fk_csqr_rule_id")
 
@@ -584,7 +584,7 @@ model facilities {
   facility_type_id  BigInt              @db.UnsignedBigInt
   facility_level_id BigInt              @db.UnsignedBigInt
   status            String              @default("") @db.VarChar(30)
-  updated_at        DateTime            @default(now()) @db.DateTime(0)
+  updated_at        DateTime            @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   clubs             clubs               @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_facilities_club_id")
   facility_levels   facility_levels     @relation(fields: [facility_level_id], references: [id], onDelete: Cascade, map: "fk_facilities_facility_level_id")
   facility_types    facility_types      @relation(fields: [facility_type_id], references: [id], onDelete: Cascade, map: "fk_facilities_facility_type_id")
@@ -742,8 +742,8 @@ model game_worlds {
   name             String             @default("") @db.VarChar(150)
   current_date     DateTime           @db.Date
   status           String             @default("") @db.VarChar(30)
-  created_at       DateTime           @default(now()) @db.DateTime(0)
-  updated_at       DateTime           @default(now()) @db.DateTime(0)
+  created_at       DateTime           @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
+  updated_at       DateTime           @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   club_rankings    club_rankings[]
   clubs            clubs[]
   country_rankings country_rankings[]
@@ -887,7 +887,7 @@ model match_lineups {
   country_id       BigInt?         @db.UnsignedBigInt
   club_tactic_id   BigInt?         @db.UnsignedBigInt
   formation_id     BigInt          @db.UnsignedBigInt
-  created_at       DateTime        @default(now()) @db.DateTime(0)
+  created_at       DateTime        @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   tactics_snapshot Json?
   clubs            clubs?          @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_match_lineups_club_id")
   club_tactics     club_tactics?   @relation(fields: [club_tactic_id], references: [id], onDelete: Cascade, map: "fk_match_lineups_club_tactic_id")
@@ -1001,7 +1001,7 @@ model player_attribute_history {
   old_value    Int        @default(0)
   new_value    Int        @default(0)
   reason       String     @default("") @db.VarChar(255)
-  created_at   DateTime   @default(now()) @db.DateTime(0)
+  created_at   DateTime   @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   attributes   attributes @relation(fields: [attribute_id], references: [id], onDelete: Cascade, map: "fk_player_attribute_history_attribute_id")
   players      players    @relation(fields: [player_id], references: [id], onDelete: Cascade, map: "fk_player_attribute_history_player_id")
 
@@ -1061,10 +1061,20 @@ model player_mentality {
 }
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model play_styles {
+  id                Int              @id @default(autoincrement()) @db.UnsignedInt
+  code              String           @unique(map: "uq_play_styles_code") @db.VarChar(50)
+  name              String           @db.VarChar(100)
+  name_vi           String           @db.VarChar(100)
+  position_codes    Json
+  primary_players   player_tactics[] @relation("player_primary_style")
+  secondary_players player_tactics[] @relation("player_secondary_style")
+}
+
 model player_tactics {
   player_id          BigInt  @id @db.UnsignedBigInt
-  primary_style      String  @default("POACHER") @db.VarChar(50)
-  secondary_style    String? @db.VarChar(50)
+  primary_style_id   Int     @db.UnsignedInt
+  secondary_style_id Int?    @db.UnsignedInt
   shoots_distance    Int     @default(0) @db.TinyInt
   places_shots       Int     @default(0) @db.TinyInt
   first_time_shots   Int     @default(0) @db.TinyInt
@@ -1079,7 +1089,11 @@ model player_tactics {
   tight_marking      Int     @default(0) @db.TinyInt
   players            players @relation(fields: [player_id], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "fk_player_tactics_player_id")
 
-  @@index([primary_style], map: "idx_player_tactics_primary_style")
+  primary_play_style   play_styles  @relation("player_primary_style", fields: [primary_style_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "fk_player_tactics_primary_style_id")
+  secondary_play_style play_styles? @relation("player_secondary_style", fields: [secondary_style_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "fk_player_tactics_secondary_style_id")
+
+  @@index([primary_style_id], map: "idx_player_tactics_primary_style_id")
+  @@index([secondary_style_id], map: "idx_player_tactics_secondary_style_id")
 }
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
@@ -1240,7 +1254,7 @@ model player_status {
   match_sharpness     Int      @default(0)
   happiness           Int      @default(0)
   condition           Int      @default(0)
-  updated_at          DateTime @default(now()) @db.DateTime(0)
+  updated_at          DateTime @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   is_injured          Boolean  @default(false)
   is_suspended        Boolean  @default(false)
   is_on_national_duty Boolean  @default(false)
@@ -1266,7 +1280,7 @@ model player_suspensions {
   start_date            DateTime             @db.Date
   end_date              DateTime?            @db.Date
   status                String               @default("") @db.VarChar(30)
-  created_at            DateTime             @default(now()) @db.DateTime(0)
+  created_at            DateTime             @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   competition_seasons   competition_seasons? @relation(fields: [competition_season_id], references: [id], onDelete: Cascade, map: "fk_player_suspensions_competition_season_id")
   matches               matches?             @relation(fields: [match_id], references: [id], onDelete: Cascade, map: "fk_player_suspensions_match_id")
   players               players              @relation(fields: [player_id], references: [id], onDelete: Cascade, map: "fk_player_suspensions_player_id")
@@ -1393,18 +1407,24 @@ model scouting_assignments {
   id                 BigInt             @id @default(autoincrement()) @db.UnsignedBigInt
   club_id            BigInt             @db.UnsignedBigInt
   staff_id           BigInt             @db.UnsignedBigInt
-  target_country_id  BigInt             @db.UnsignedBigInt
-  target_position_id BigInt             @db.UnsignedBigInt
-  start_date         DateTime           @db.Date
-  end_date           DateTime?          @db.Date
+  target_country_id  BigInt?            @db.UnsignedBigInt
+  target_position_id BigInt?            @db.UnsignedBigInt
+  start_date         DateTime           @db.DateTime(0)
+  end_date           DateTime?          @db.DateTime(0)
+  filters            Json?
+  level_snapshot     Int                @default(1)
+  suitability_chance Int                @default(46)
+  player_count       Int                @default(3)
+  completed_at       DateTime?          @db.DateTime(0)
   status             String             @default("") @db.VarChar(30)
   clubs              clubs              @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_scouting_assignments_club_id")
   staff              staff              @relation(fields: [staff_id], references: [id], onDelete: Cascade, map: "fk_scouting_assignments_staff_id")
-  countries          countries          @relation(fields: [target_country_id], references: [id], onDelete: Cascade, map: "fk_scouting_assignments_target_country_id")
-  positions          positions          @relation(fields: [target_position_id], references: [id], onDelete: Cascade, map: "fk_scouting_assignments_target_position_id")
+  countries          countries?         @relation(fields: [target_country_id], references: [id], onDelete: Cascade, map: "fk_scouting_assignments_target_country_id")
+  positions          positions?         @relation(fields: [target_position_id], references: [id], onDelete: Cascade, map: "fk_scouting_assignments_target_position_id")
   scouting_reports   scouting_reports[]
 
   @@index([club_id], map: "idx_scouting_assignments_club_id")
+  @@index([status, end_date], map: "idx_scouting_assignments_due")
   @@index([staff_id], map: "idx_scouting_assignments_staff_id")
   @@index([target_country_id], map: "idx_scouting_assignments_target_country_id")
   @@index([target_position_id], map: "idx_scouting_assignments_target_position_id")
@@ -1419,7 +1439,9 @@ model scouting_reports {
   potential            Int                  @default(0)
   estimated_value      Decimal              @default(0.00) @db.Decimal(18, 2)
   report               String?              @db.Text
-  created_at           DateTime             @default(now()) @db.DateTime(0)
+  expires_at           DateTime?            @db.DateTime(0)
+  is_suitable          Boolean              @default(false)
+  created_at           DateTime             @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   scouting_assignments scouting_assignments @relation(fields: [assignment_id], references: [id], onDelete: Cascade, map: "fk_scouting_reports_assignment_id")
   players              players              @relation(fields: [player_id], references: [id], onDelete: Cascade, map: "fk_scouting_reports_player_id")
 
@@ -1471,8 +1493,8 @@ model server_timeline {
   is_transfer_window_open Boolean     @default(true)
   is_paused               Boolean     @default(false)
   last_processed_date     DateTime?   @db.Date
-  created_at              DateTime    @default(now()) @db.DateTime(0)
-  updated_at              DateTime    @default(now()) @db.DateTime(0)
+  created_at              DateTime    @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
+  updated_at              DateTime    @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   seasons                 seasons     @relation(fields: [season_id], references: [id], onDelete: Cascade, map: "fk_server_timeline_season_id")
   game_worlds             game_worlds @relation(fields: [world_id], references: [id], onDelete: Cascade, map: "fk_server_timeline_world_id")
 
@@ -1792,7 +1814,7 @@ model transfer_offers {
   contract_years                            Int?                          @default(3)
   currency_type                             transfer_offers_currency_type @default(CASH)
   status                                    String                        @default("") @db.VarChar(30)
-  created_at                                DateTime                      @default(now()) @db.DateTime(0)
+  created_at                                DateTime                      @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   season_number                             Int?
   season_day                                Int?
   is_loan                                   Boolean                       @default(false)
@@ -1848,8 +1870,8 @@ model users {
   display_name  String?  @db.VarChar(255)
   avatar_url    String?  @db.VarChar(255)
   status        String   @default("") @db.VarChar(50)
-  created_at    DateTime @default(now()) @db.DateTime(0)
-  updated_at    DateTime @default(now()) @db.DateTime(0)
+  created_at    DateTime @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
+  updated_at    DateTime @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   clubs         clubs[]
 }
 
@@ -1891,7 +1913,7 @@ model youth_intake_candidates {
   profile_data        Json
   status              youth_intake_candidates_status @default(AVAILABLE)
   signed_player_id    BigInt?                        @unique(map: "uq_youth_candidates_signed_player") @db.UnsignedBigInt
-  created_at          DateTime                       @default(now()) @db.DateTime(0)
+  created_at          DateTime                       @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   signed_at           DateTime?                      @db.DateTime(0)
   youth_intakes       youth_intakes                  @relation(fields: [youth_intake_id], references: [id], onDelete: Cascade, map: "fk_youth_candidates_intake")
   countries           countries                      @relation(fields: [nationality_id], references: [id], onDelete: Restrict, map: "fk_youth_candidates_nationality")
@@ -1920,8 +1942,8 @@ model staff_offers {
   signing_bonus                             Decimal          @default(0.00) @db.Decimal(18, 2)
   compensation_fee                          Decimal          @default(0.00) @db.Decimal(18, 2)
   status                                    String           @default("PENDING") @db.VarChar(30)
-  created_at                                DateTime         @default(now()) @db.DateTime(0)
-  updated_at                                DateTime         @default(now()) @db.DateTime(0)
+  created_at                                DateTime         @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
+  updated_at                                DateTime         @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   season_number                             Int?
   season_day                                Int?
   clubs_staff_offers_club_idToclubs         clubs            @relation("staff_offers_club_idToclubs", fields: [club_id], references: [id], onDelete: Cascade, map: "fk_staff_offers_club_id")
@@ -1943,7 +1965,7 @@ model club_trophies {
   trophy_name    String       @default("") @db.VarChar(150)
   trophy_url     String?      @db.VarChar(255)
   rank_position  Int          @default(1)
-  achieved_at    DateTime     @default(now()) @db.DateTime(0)
+  achieved_at    DateTime     @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   clubs          clubs        @relation(fields: [club_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_club_id")
   competitions   competitions @relation(fields: [competition_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_competition_id")
   seasons        seasons      @relation(fields: [season_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_season_id")

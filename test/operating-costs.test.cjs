@@ -82,7 +82,7 @@ function fixture(day = 7) {
 }
 
 const FIRST_WEEK = '2026-12-09T05:00:00Z';
-const NEXT_MONDAY = '2026-12-13T17:00:00Z';
+const NEXT_MONDAY = '2026-12-14T00:00:00Z';
 
 test('first installation observes the current calendar week without an immediate/backdated debit', async () => {
   const f = fixture();
@@ -90,13 +90,13 @@ test('first installation observes the current calendar week without an immediate
   assert.equal(result.initialized, true);
   assert.equal(f.state.accounts[0].cash, 1000000);
   assert.equal(f.state.ledger.length, 0);
-  assert.equal(f.state.cursor.event_date.toISOString(), '2026-12-06T17:00:00.000Z');
+  assert.equal(f.state.cursor.event_date.toISOString(), '2026-12-07T00:00:00.000Z');
   assert.equal(MAINTENANCE_PER_LEVEL, 50000);
 });
 
-test('no fee before Monday 00:00 Vietnam; at the boundary charge each recurring expense once', async () => {
+test('no fee before Monday 00:00 UTC; at the boundary charge each recurring expense once', async () => {
   const f = fixture(); await f.settle(FIRST_WEEK);
-  assert.equal((await f.settle('2026-12-13T16:59:59.999Z')).posted, 0);
+  assert.equal((await f.settle('2026-12-13T23:59:59.999Z')).posted, 0);
   const result = await f.settle(NEXT_MONDAY);
   assert.equal(result.posted, 4);
   assert.equal(f.state.accounts[0].cash, 650000);
@@ -104,7 +104,7 @@ test('no fee before Monday 00:00 Vietnam; at the boundary charge each recurring 
   assert.deepEqual(f.state.ledger.map(entry => [entry.type, entry.amount]), [
     ['PLAYER_WAGES', -100000], ['STAFF_WAGES', -50000], ['FACILITY_MAINTENANCE', -100000], ['STADIUM_MAINTENANCE', -100000],
   ]);
-  assert.ok(f.state.ledger.every(entry => entry.transaction_date.toISOString() === '2026-12-13T17:00:00.000Z'));
+  assert.ok(f.state.ledger.every(entry => entry.transaction_date.toISOString() === '2026-12-14T00:00:00.000Z'));
 });
 
 test('repeated or concurrent real-week processing cannot debit twice', async () => {
@@ -129,7 +129,7 @@ test('season rollover and deletion of its ledger do not reset the real-week bill
   f.state.season.id = 42n; f.state.season.current_day = 1; f.state.ledger = [];
   assert.equal((await f.settle('2026-12-15T00:00:00Z')).posted, 0);
   assert.equal(f.state.accounts[0].cash, 650000);
-  await f.settle('2026-12-20T17:00:00Z');
+  await f.settle('2026-12-21T00:00:00Z');
   assert.equal(f.state.accounts[0].cash, 300000);
   assert.ok(f.state.ledger.every(entry => entry.season_id === 42n && entry.season_day === 1));
 });
@@ -137,7 +137,7 @@ test('season rollover and deletion of its ledger do not reset the real-week bill
 test('failed posting rolls back cursor, cash and ledger so the real-week scheduler can retry', async () => {
   const f = fixture(); await f.settle(FIRST_WEEK); f.state.failPost = true;
   await assert.rejects(f.settle(NEXT_MONDAY), /cash update failed/);
-  assert.equal(f.state.cursor.event_date.toISOString(), '2026-12-06T17:00:00.000Z');
+  assert.equal(f.state.cursor.event_date.toISOString(), '2026-12-07T00:00:00.000Z');
   assert.equal(f.state.accounts[0].cash, 1000000);
   assert.equal(f.state.ledger.length, 0);
   f.state.failPost = false; await f.settle(NEXT_MONDAY);
@@ -170,7 +170,7 @@ test('stadium maintenance follows completed capacity, skips zero seats and canno
   f.state.stadiumCapacity = 15000;
   await f.settle('2026-12-16T00:00:00Z');
   assert.equal(f.state.accounts[0].cash, 750000);
-  await f.settle('2026-12-20T17:00:00Z');
+  await f.settle('2026-12-21T00:00:00Z');
   const stadiumRows = f.state.ledger.filter(entry => entry.type === 'STADIUM_MAINTENANCE');
   assert.equal(stadiumRows.length, 1);
   assert.equal(stadiumRows[0].amount, -150000);

@@ -6,7 +6,7 @@ import { GAME_TIME_ZONE } from '@/common/match-schedule';
 
 export const CLUB_RANKING_CRON = '0 10 0 * * *';
 
-/** Latest daily publication due at 00:10 in Vietnam, independent of the host timezone. */
+/** Latest daily publication due at 00:10 UTC, independent of the host timezone. */
 export function clubRankingDate(now: Date): Date {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: GAME_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',

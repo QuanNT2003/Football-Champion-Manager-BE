@@ -7,6 +7,7 @@ import { normalizeInstructions } from '../matches/tactic-normalizer';
 import { TACTICAL_RULEBOOK } from '../matches/tactical-rulebook';
 import { loadYellowCards, yellowCardMatchScopes, YellowCardAccumulation } from '../players/player-yellow-cards';
 import { playerBelongsToSquad, squadPlayerWhere } from '../players/squad-eligibility';
+import { coachPositionPresets, coachTacticPreset } from './coach-tactic-preset';
 
 @Injectable()
 export class TacticsService {
@@ -199,6 +200,7 @@ export class TacticsService {
         });
 
         const formationPositions = targetFormation?.formation_positions || [];
+        const coachRoles = coachPositionPresets(formationPositions, headCoachContract?.staff?.tactical_style || 'BALANCED');
         for (let i = 0; i < formationPositions.length; i++) {
           const formPos = formationPositions[i];
           const player = clubPlayers[i];
@@ -207,8 +209,8 @@ export class TacticsService {
               tactic_id: createdTactic.id,
               formation_position_id: formPos.id,
               player_id: player ? player.id : null,
-              role: 'STANDARD',
-              duty: 'SUPPORT',
+              role: coachRoles[i].role,
+              duty: coachRoles[i].duty,
               lineup_role: 'STARTING',
               order_no: i + 1,
             },
@@ -325,6 +327,8 @@ export class TacticsService {
             reputation: headCoachContract.staff.reputation,
             coachingLicense: headCoachContract.staff.coaching_license,
             tacticalStyle: headCoachContract.staff.tactical_style,
+            preferredTactic: headCoachContract.staff.preferred_formation
+              ? coachTacticPreset(headCoachContract.staff.preferred_formation, headCoachContract.staff.tactical_style || 'BALANCED') : null,
             nationality: headCoachContract.staff.countries?.name || 'Vietnam',
             countryCode: headCoachContract.staff.countries?.code || 'VIE',
             preferredFormation: headCoachContract.staff.preferred_formation

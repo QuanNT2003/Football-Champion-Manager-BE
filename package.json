@@ -6,6 +6,8 @@
   "private": true,
   "license": "UNLICENSED",
   "scripts": {
+    "migrate:utc": "node scripts/migrate-system-time-utc.cjs",
+    "migrate:utc:apply": "node scripts/migrate-system-time-utc.cjs --apply",
     "test:auth": "npm run build && node --test test/google-auth.test.cjs",
     "test:finances": "npm run build && node --test test/finance-report.test.cjs test/finances.test.cjs test/operating-costs.test.cjs test/season-finances.test.cjs test/sponsorships.test.cjs",
     "test:player-edit": "npm run build && node --test test/player-edit.test.cjs",
@@ -17,6 +19,7 @@
     "test:facilities": "npm run build && node --test test/facilities.test.cjs",
     "test:training": "npm run build && node --test test/training.test.cjs",
     "test:academy": "npm run build && node --test test/academy.test.cjs",
+    "test:play-styles": "npm run build && node --test test/player-play-styles.test.cjs test/academy.test.cjs",
     "test:academy:db": "npm run build && node test/academy.integration.cjs",
     "build": "nest build",
     "format": "prettier --write \"src/**/*.ts\"",
@@ -31,7 +34,8 @@
     "test:tactics:balance": "node scripts/check-tactical-balance.cjs",
     "test:tactics:rules": "node scripts/check-tactical-rulebook.cjs",
     "test:tactics:dominance": "node scripts/calibrate-tactical-dominance.cjs",
-    "test:sponsorships": "npm run build && node --test test/sponsorships.test.cjs"
+    "test:sponsorships": "npm run build && node --test test/sponsorships.test.cjs",
+    "test:scouting": "npm run build && node --test test/scouting.test.cjs"
   },
   "dependencies": {
     "@nestjs/common": "^10.4.15",

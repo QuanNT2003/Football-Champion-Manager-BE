@@ -47,3 +47,27 @@ test('unknown instruction is rejected before writes and join failure rolls back 
   f.fail(); await assert.rejects(f.service.updateClubTactic(5n, payload(['MID_BLOCK'])), /join failed/);
   assert.deepEqual(f.state(), before);
 });
+
+test('tactic API accepts empty slots while validating supplied player IDs', () => {
+  const { plainToInstance } = require('class-transformer');
+  const { validateSync } = require('class-validator');
+  const dtos = [require('../dist/modules/tactics/tactics.controller').UpdateTacticDto, require('../dist/modules/tactics/dto/update-tactic.dto').UpdateTacticDto];
+  for (const Dto of dtos) {
+    for (const playerId of [null, undefined, '7']) {
+      const dto = plainToInstance(Dto, { positions: [{ formationPositionId: '4', playerId, role: 'ANCHOR_MAN', duty: 'DEFEND' }] });
+      assert.deepEqual(validateSync(dto, { whitelist: true, forbidNonWhitelisted: true }), []);
+    }
+    assert.ok(validateSync(plainToInstance(Dto, { positions: [{ formationPositionId: '4', playerId: 7 }] })).length > 0);
+  }
+});
+
+test('saving an empty pitch slot preserves its role, duty and existing instructions', async () => {
+  const f = fixture(), input = payload();
+  input.positions[0].playerId = null;
+  const instructions = structuredClone(f.state().instructions);
+  await f.service.updateClubTactic(5n, input);
+  assert.equal(f.state().positions[0].player_id, null);
+  assert.equal(f.state().positions[0].role, 'ANCHOR_MAN');
+  assert.equal(f.state().positions[0].duty, 'DEFEND');
+  assert.deepEqual(f.state().instructions, instructions);
+});

@@ -10,6 +10,7 @@ import { TACTICAL_RULEBOOK_V2 as TACTICAL_RULEBOOK } from './tactical-rulebook-v
 import { isFinishedMatch, resolveEngineRules } from './match-result.rules';
 import { publicEngineLineup } from './match-report';
 import { updateMatchRankingPoints } from './match-ranking';
+import { engineTraits } from '@/common/player-play-styles';
 
 const MATCH_TRANSACTION_TIMEOUT_MS = 30_000;
 
@@ -75,7 +76,7 @@ export class MatchSimulatorService {
           ovr: p.ovr, positionAbility: ability, isCaptain: ready.captainPlayerIds.includes(p.id),
           attributes: Object.fromEntries(ATTRIBUTE_KEYS.map(k => [k, Number(p.player_attributes?.[k] ?? p.ovr)])),
           mentality: p.player_mentality ? Object.fromEntries(Object.entries(p.player_mentality).filter(([key]) => key !== 'player_id').map(([key, v]) => [key, Number(v)])) : {},
-          traits: p.player_tactics ? Object.fromEntries(Object.entries(p.player_tactics).filter(([key]) => key !== 'player_id').map(([key, v]) => [key, typeof v === 'bigint' ? v.toString() : v])) : {},
+          traits: engineTraits(p.player_tactics, natural?.positions.code || position),
           status: { condition: status.condition, fitness: status.fitness, fatigue: status.fatigue ?? 0,
             morale: status.morale ?? 50, form: status.form ?? 50, sharpness: status.match_sharpness ?? 50 },
           instructions: instructions?.[row.slot?.id.toString()] || [],

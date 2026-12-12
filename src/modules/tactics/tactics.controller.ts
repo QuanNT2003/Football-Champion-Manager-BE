@@ -16,9 +16,10 @@ export class TacticPositionDto {
   @IsString()
   formationPositionId: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ nullable: true, description: 'null nếu vị trí chưa được bố trí cầu thủ' })
+  @IsOptional()
   @IsString()
-  playerId: string;
+  playerId?: string | null;
 
   @ApiPropertyOptional()
   @IsOptional()

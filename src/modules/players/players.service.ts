@@ -4,6 +4,7 @@ import { PrismaService } from '@/prisma/prisma.service';
 import { playerAvailability, playerAvailabilityInclude } from './player-availability';
 import { mergePlayerStatistics } from './player-statistics';
 import { loadYellowCards, yellowCardMatchScopes } from './player-yellow-cards';
+import { naturalPosition, validPlayerStyles, styleFitsPosition } from '@/common/player-play-styles';
 
 /**
  * Tính OVR động 100% từ CSDL:
@@ -48,6 +49,14 @@ export function calculateDynamicOvr(
 @Injectable()
 export class PlayersService {
   constructor(private readonly prisma: PrismaService) {}
+
+  async getPlayStyles(positionId?: string) {
+    if (positionId !== undefined && !/^[1-9]\d*$/.test(positionId)) throw new BadRequestException('ID vị trí không hợp lệ');
+    const position = positionId ? await this.prisma.positions.findUnique({ where: { id: BigInt(positionId) } }) : null;
+    if (positionId && !position) throw new NotFoundException('Vị trí không tồn tại');
+    const styles = await this.prisma.play_styles.findMany({ orderBy: { id: 'asc' } });
+    return position ? styles.filter(style => styleFitsPosition(style, position.code)) : styles;
+  }
 
   async getPlayers(
     page: number = 1,
@@ -198,6 +207,12 @@ export class PlayersService {
     );
 
     const isOwner = isCurrentClub || isParentClub;
+    const now = new Date();
+    const scoutReport = !isOwner && viewerClubId ? await this.prisma.scouting_reports.findFirst({
+      where: { player_id: playerId, expires_at: { gt: now }, scouting_assignments: { club_id: viewerClubId, status: 'COMPLETED' } },
+      orderBy: { expires_at: 'desc' }, select: { expires_at: true },
+    }) : null;
+    const canViewConfidential = isOwner || Boolean(scoutReport);
 
     const player: any = await this.prisma.players.findUnique({
       where: { id: playerId },
@@ -223,7 +238,7 @@ export class PlayersService {
           },
         },
         player_mentality: true,
-        player_tactics: true,
+        player_tactics: { include: { primary_play_style: true, secondary_play_style: true } },
         player_attributes: true,
         match_players: {
           include: {
@@ -252,15 +267,15 @@ export class PlayersService {
           },
           orderBy: { transfer_date: 'desc' },
         },
-        // Tối ưu DB & Bảo mật: Chỉ query các bảng nội bộ khi người xem là CLB chủ quản
-        ...(isOwner
+        // Internal details require ownership or a current scouting report.
+        ...(canViewConfidential
           ? {
               player_contracts: {
                 where: {
                   status: 'ACTIVE',
                   ...(isCurrentClub && activeLoan
                     ? { id: activeLoan.id }
-                    : viewerClubId
+                    : isOwner && viewerClubId
                       ? { club_id: viewerClubId }
                       : {}),
                 },
@@ -291,7 +306,7 @@ export class PlayersService {
     const activeInjury = (player.injuries || []).filter((inj: any) =>
       ['ACTIVE', 'RECOVERING'].includes(inj.status) && inj.days_remaining > 0,
     ).sort((a: any, b: any) => b.days_remaining - a.days_remaining)[0];
-    const injuryHistory = isOwner ? await this.prisma.injuries.findMany({
+    const injuryHistory = canViewConfidential ? await this.prisma.injuries.findMany({
       where: { player_id: playerId }, include: { injury_types: true },
       orderBy: [{ start_date: 'desc' }, { id: 'desc' }], take: 20,
     }) : [];
@@ -478,7 +493,7 @@ export class PlayersService {
         to_team: t.clubs_transfers_to_club_idToclubs?.name || 'CLB Hiện Tại',
         season: String(seasonNum),
         season_id: t.season_id ? t.season_id.toString() : '1',
-        date: t.transfer_date ? new Date(t.transfer_date).toLocaleDateString('vi-VN') : '',
+        date: t.transfer_date ? new Date(t.transfer_date).toLocaleDateString('vi-VN', { timeZone: 'UTC' }) : '',
         avg_quality: Number(Number(ovr).toFixed(1)),
         transfer_fee: rawFee,
         bid_value: formatTransferFee(rawFee),
@@ -487,7 +502,7 @@ export class PlayersService {
     });
 
     // --- TAB 5: INJURIES HISTORY (100% PURE DB - CHỈ KHI LÀ CLB CHỦ QUẢN) ---
-    const injuriesHistory = isOwner && injuryHistory
+    const injuriesHistory = canViewConfidential && injuryHistory
       ? injuryHistory.map((inj: any) => ({
           id: inj.id.toString(),
           injury_name: inj.injury_types?.name || 'Chấn thương',
@@ -496,7 +511,7 @@ export class PlayersService {
           days_missed: inj.days_injured || 0,
           days_remaining: inj.days_remaining || 0,
           season: inj.start_season_id ? `Mùa ${inj.start_season_id}` : 'Mùa 1',
-          start_date: inj.start_date ? new Date(inj.start_date).toLocaleDateString('vi-VN') : '',
+          start_date: inj.start_date ? new Date(inj.start_date).toLocaleDateString('vi-VN', { timeZone: 'UTC' }) : '',
           status: inj.status || (inj.days_remaining > 0 ? 'ACTIVE' : 'RECOVERED'),
         }))
       : [];
@@ -515,9 +530,9 @@ export class PlayersService {
     }
 
     // Weekly wages from contract DB (chỉ hiển thị chi tiết khi là CLB chủ quản)
-    const activeContract = isOwner && player.player_contracts ? player.player_contracts[0] : null;
+    const activeContract = canViewConfidential && player.player_contracts ? player.player_contracts[0] : null;
     const contractSalary = activeContract?.salary ? Number(activeContract.salary) : 0;
-    const weeklyWagesStr = isOwner
+    const weeklyWagesStr = canViewConfidential
       ? (contractSalary > 0 
           ? (contractSalary >= 1000000 
               ? `€ ${(contractSalary / 1000000).toFixed(1)}M` 
@@ -539,7 +554,9 @@ export class PlayersService {
     return {
       id: player.id.toString(),
       is_own_club: isOwner,
-      can_view_confidential: isOwner,
+      can_view_confidential: canViewConfidential,
+      scouting_expires_at: scoutReport?.expires_at.toISOString() ?? null,
+      server_time: now.toISOString(),
       name: `${player.first_name} ${player.last_name}`.trim(),
       first_name: player.first_name,
       last_name: player.last_name,
@@ -555,7 +572,7 @@ export class PlayersService {
       potential: player.potential || 1,
       market_value: player.market_value,
       worth_display: worthStr,
-      weekly_wage: isOwner ? contractSalary : null,
+      weekly_wage: canViewConfidential ? contractSalary : null,
       weekly_wages_display: weeklyWagesStr,
       squad_type: player.squad_type,
       squad_number: player.squad_number || '-',
@@ -594,7 +611,7 @@ export class PlayersService {
         country: player.clubs_players_current_club_idToclubs.countries?.name || null,
         country_flag: player.clubs_players_current_club_idToclubs.countries?.flag_url || null,
       } : null,
-      contract: isOwner && activeContract ? {
+      contract: canViewConfidential && activeContract ? {
         id: activeContract.id.toString(),
         club_id: activeContract.club_id.toString(),
         club_name: activeContract.clubs_player_contracts_club_idToclubs?.name || player.clubs_players_current_club_idToclubs?.name || null,
@@ -645,7 +662,7 @@ export class PlayersService {
         fitness: player.player_status?.fitness,
         form: player.player_status?.form,
         morale: player.player_status?.morale,
-        ...(isOwner ? {
+        ...(canViewConfidential ? {
           fatigue: player.player_status?.fatigue,
           match_sharpness: player.player_status?.match_sharpness,
           happiness: player.player_status?.happiness,
@@ -655,7 +672,7 @@ export class PlayersService {
         is_loan_listed: Boolean(player.player_status?.is_loan_listed),
         asking_price: player.player_status?.asking_price,
       },
-      active_injury: isOwner && activeInjury ? {
+      active_injury: canViewConfidential && activeInjury ? {
         id: String(activeInjury.id),
         injury_type: activeInjury.injury_types?.name || 'Chấn thương',
         injury_code: activeInjury.injury_types?.code,
@@ -663,9 +680,10 @@ export class PlayersService {
         days_remaining: activeInjury.days_remaining,
         expected_return_date: activeInjury.expected_return_date,
       } : null,
-      play_styles: [player.player_tactics?.primary_style, player.player_tactics?.secondary_style].filter(Boolean),
+      play_styles: validPlayerStyles(player.player_tactics, naturalPosition(player.player_positions) || ''),
       mentality: player.player_mentality || null,
-      tactics: player.player_tactics || null,
+      tactics: player.player_tactics ? Object.fromEntries(Object.entries(player.player_tactics)
+        .filter(([key]) => key !== 'primary_play_style' && key !== 'secondary_play_style')) : null,
 
       // 5 TABS DATA (100% PURE DATABASE ACCORDING TO SEED DATA)
       skills: {
@@ -710,7 +728,7 @@ export class PlayersService {
         potential_upgrades: [],
       },
       injuries_tab: {
-        current: isOwner && activeInjury ? {
+        current: canViewConfidential && activeInjury ? {
           injury_type: activeInjury.injury_types?.name || 'Chấn thương',
           severity: activeInjury.severity,
           days_remaining: activeInjury.days_remaining,

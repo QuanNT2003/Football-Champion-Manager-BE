@@ -3251,7 +3251,7 @@ export class CompetitionsService implements OnModuleInit {
       await this.prisma.$executeRaw`
         UPDATE server_timeline 
         SET world_day = world_day + 1,
-            updated_at = NOW()
+            updated_at = UTC_TIMESTAMP()
         WHERE world_id = ${worldId}
       `;
     }

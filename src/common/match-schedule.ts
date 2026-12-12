@@ -1,5 +1,5 @@
 /** MySQL DATE/TIME carry game-server wall time, not UTC instants. */
-export const GAME_TIME_ZONE = 'Asia/Ho_Chi_Minh';
+export const GAME_TIME_ZONE = 'UTC';
 export const LEAGUE_KICKOFF_SLOTS = ['19:00', '19:30', '20:00', '20:30', '21:00'];
 export const CUP_KICKOFF_SLOTS = ['10:00', '10:30', '11:00', '11:30', '12:00'];
 export const YOUTH_KICKOFF_SLOTS = ['17:00'];
@@ -29,7 +29,7 @@ export const COUNTRY_TIME_ZONES: Readonly<Record<string, string>> = {
   QAT: 'Asia/Qatar', KSA: 'Asia/Riyadh', UZB: 'Asia/Tashkent', IRQ: 'Asia/Baghdad',
   JOR: 'Asia/Amman', UAE: 'Asia/Dubai', OMA: 'Asia/Muscat', BHR: 'Asia/Bahrain',
   CHN: 'Asia/Shanghai', SYR: 'Asia/Damascus', PLE: 'Asia/Hebron',
-  THA: 'Asia/Bangkok', VIE: GAME_TIME_ZONE, PRK: 'Asia/Pyongyang',
+  THA: 'Asia/Bangkok', VIE: 'Asia/Ho_Chi_Minh', PRK: 'Asia/Pyongyang',
   TJK: 'Asia/Dushanbe', LBN: 'Asia/Beirut', IND: 'Asia/Kolkata',
   MAS: 'Asia/Kuala_Lumpur', IDN: 'Asia/Jakarta', PHI: 'Asia/Manila',
   TKM: 'Asia/Ashgabat', KUW: 'Asia/Kuwait', YEM: 'Asia/Aden',
@@ -41,7 +41,7 @@ export const COUNTRY_TIME_ZONES: Readonly<Record<string, string>> = {
   RSA: 'Africa/Johannesburg', GHA: 'Africa/Accra', BFA: 'Africa/Ouagadougou',
   CPV: 'Atlantic/Cape_Verde', GUI: 'Africa/Conakry', GAB: 'Africa/Libreville',
   BEN: 'Africa/Porto-Novo',
-  CHL: 'America/Santiago', VNM: GAME_TIME_ZONE, NZL: 'Pacific/Auckland',
+  CHL: 'America/Santiago', VNM: 'Asia/Ho_Chi_Minh', NZL: 'Pacific/Auckland',
 };
 
 const formatters = new Map<string, Intl.DateTimeFormat>();

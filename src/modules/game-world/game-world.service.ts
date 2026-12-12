@@ -186,7 +186,7 @@ export class GameWorldService implements OnApplicationBootstrap {
             world_day = world_day + 1,
             real_date = DATE_ADD(real_date, INTERVAL 1 DAY),
             is_transfer_window_open = ${isTransferWindowOpen},
-            updated_at = NOW()
+            updated_at = UTC_TIMESTAMP()
         WHERE world_id = ${worldId}
         `;
         await settleDailyFinances(tx, worldId, season.id, nextDay);

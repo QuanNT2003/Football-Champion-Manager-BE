@@ -11,19 +11,20 @@ function setup() {
   return { ...f, db, service };
 }
 
-test('daily cutoff is 00:10 Vietnam time, with the latest due date used for startup catch-up', () => {
+test('daily cutoff is 00:10 UTC, with the latest due date used for startup catch-up', () => {
   assert.equal(CLUB_RANKING_CRON, '0 10 0 * * *');
   for (const [instant, day] of [
-    ['2026-11-25T17:09:59.999Z', '2026-11-25'],
-    ['2026-11-25T17:10:00Z', '2026-11-26'],
+    ['2026-11-26T00:09:59.999Z', '2026-11-25'],
+    ['2026-11-26T00:10:00Z', '2026-11-26'],
+    ['2026-11-25T17:10:00Z', '2026-11-25'],
     ['2026-11-26T10:00:00Z', '2026-11-26'],
-    ['2026-12-31T17:05:00Z', '2026-12-31'],
-    ['2026-12-31T17:10:00Z', '2027-01-01'],
+    ['2027-01-01T00:05:00Z', '2026-12-31'],
+    ['2027-01-01T00:10:00Z', '2027-01-01'],
   ]) assert.equal(clubRankingDate(new Date(instant)).toISOString().slice(0, 10), day);
   const { SCHEDULE_CRON_OPTIONS } = require('@nestjs/schedule/dist/schedule.constants');
   const options = Reflect.getMetadata(SCHEDULE_CRON_OPTIONS, ClubRankingsService.prototype.runDailyRankings);
   assert.equal(options.cronTime, CLUB_RANKING_CRON);
-  assert.equal(options.timeZone, 'Asia/Ho_Chi_Minh');
+  assert.equal(options.timeZone, 'UTC');
 });
 
 test('daily publication orders by points then ID, preserves points, isolates worlds and saves a daily snapshot', async () => {

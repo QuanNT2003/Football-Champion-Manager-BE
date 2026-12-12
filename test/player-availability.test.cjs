@@ -122,6 +122,7 @@ function profileFixture() {
     ],
   };
   const db = {
+    scouting_reports: { findFirst: async () => null },
     match_players: { findMany: async () => yellowRows() },
     players: { findUnique: async ({ include }) => {
       if (include) {

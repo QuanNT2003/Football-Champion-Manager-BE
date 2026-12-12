@@ -1,6 +1,7 @@
 import { Prisma, players_preferred_foot } from '@prisma/client';
 import { NameGenerator } from '../../common/utils/name-generator';
 import { AvatarGenerator } from '../../common/utils/avatar-generator';
+import { defaultStyleForPosition, PlayStyle, PLAYER_TACTIC_HABITS as habitKeys, PlayerTacticsCreateData } from '../../common/player-play-styles';
 
 /** Academy contracts use season numbers, so gaps/shared world IDs cannot shorten a contract. */
 export function academyContractExpirationWhere(
@@ -35,14 +36,9 @@ const mentalityKeys = [
   'professionalism', 'determination', 'complacency', 'leadership', 'temperament',
   'pressure_handling', 'greed', 'ambition', 'loyalty', 'adaptability', 'injury_proneness',
 ] as const;
-const habitKeys = [
-  'shoots_distance', 'places_shots', 'first_time_shots', 'killer_balls', 'dictates_tempo',
-  'switches_play', 'cuts_inside', 'hugs_touchline', 'beats_offside', 'comes_deep',
-  'dives_into_tackles', 'tight_marking',
-] as const;
 
 export interface AcademyProfile {
-  version: 1;
+  version: 2;
   birth_season: number;
   birth_season_day: number;
   preferred_foot: players_preferred_foot;
@@ -53,7 +49,7 @@ export interface AcademyProfile {
   weekly_wage: number;
   attributes: Record<typeof attributeKeys[number], number>;
   mentality: Record<typeof mentalityKeys[number], number>;
-  tactics: { primary_style: string } & Record<typeof habitKeys[number], number>;
+  tactics: PlayerTacticsCreateData;
 }
 
 export function generateCandidate(
@@ -61,6 +57,7 @@ export function generateCandidate(
   nationalityId: bigint,
   seasonNumber: number,
   position: { id: bigint; code: string },
+  playStyles: PlayStyle[],
   random: () => number = Math.random,
 ) {
   const rules = academyRules(level);
@@ -82,14 +79,10 @@ export function generateCandidate(
   }
   const mentality = Object.fromEntries(mentalityKeys.map(key => [key, integer(15, 90)])) as AcademyProfile['mentality'];
   const code = position.code.toUpperCase();
-  const style = code === 'GK' ? 'SHOT_STOPPER'
-    : /CB|SW/.test(code) ? 'BALL_PLAYING_DEFENDER'
-    : /LB|RB|WB/.test(code) ? 'ATTACKING_FULLBACK'
-    : /DM/.test(code) ? 'ANCHOR_MAN'
-    : /ST|CF/.test(code) ? 'POACHER'
-    : /LW|RW|LM|RM/.test(code) ? 'TRADITIONAL_WINGER' : 'ADVANCED_PLAYMAKER';
+  const style = defaultStyleForPosition(playStyles, code);
   const tactics = {
-    primary_style: style,
+    primary_style_id: style.id,
+    secondary_style_id: null,
     ...Object.fromEntries(habitKeys.map(key => [key, random() < 0.15 ? 1 : 0])),
   } as AcademyProfile['tactics'];
   // Avoid mutually exclusive movement habits.
@@ -97,7 +90,7 @@ export function generateCandidate(
   if (tactics.beats_offside) tactics.comes_deep = 0;
   const height = integer(code === 'GK' ? 175 : 160, code === 'GK' ? 193 : 187);
   const profile: AcademyProfile = {
-    version: 1,
+    version: 2,
     birth_season: seasonNumber - age,
     birth_season_day: 1,
     preferred_foot: random() < 0.1 ? 'BOTH' : random() < 0.3 ? 'LEFT' : 'RIGHT',

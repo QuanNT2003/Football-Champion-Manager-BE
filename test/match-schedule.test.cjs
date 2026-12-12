@@ -14,32 +14,35 @@ const { MatchesService } = require('../dist/modules/matches/matches.service');
 const date = value => new Date(`${value}T00:00:00.000Z`);
 const display = result => [result.match_date.toISOString().slice(0, 10), formatKickoffTime(result.kickoff_time)];
 
-test('Vietnam league uses 19:00-21:00, cups use 10:00-12:00 and youth uses 17:00', () => {
+test('Vietnam keeps local kickoff slots and persists UTC date/time', () => {
+  assert.equal(GAME_TIME_ZONE, 'UTC');
+  assert.equal(COUNTRY_TIME_ZONES.VIE, 'Asia/Ho_Chi_Minh');
   assert.deepEqual(LEAGUE_KICKOFF_SLOTS, ['19:00', '19:30', '20:00', '20:30', '21:00']);
   assert.deepEqual(CUP_KICKOFF_SLOTS, ['10:00', '10:30', '11:00', '11:30', '12:00']);
   assert.deepEqual(YOUTH_KICKOFF_SLOTS, ['17:00']);
   for (const slots of [LEAGUE_KICKOFF_SLOTS, CUP_KICKOFF_SLOTS, YOUTH_KICKOFF_SLOTS]) {
     assert.deepEqual(slots.map((_, seed) => display(schedule(slots, seed, { code: 'VIE' }, date('2026-11-22')))),
-      slots.map(slot => ['2026-11-22', slot]));
+      slots.map(slot => ['2026-11-22', `${String(Number(slot.slice(0, 2)) - 7).padStart(2, '0')}:${slot.slice(3)}`]));
   }
 });
 
 test('England follows winter/summer time and preserves rollover into the next month/year', () => {
-  assert.deepEqual(display(schedule(['20:00'], 0, { code: 'ENG' }, date('2026-12-31'))), ['2027-01-01', '03:00']);
-  assert.deepEqual(display(schedule(['20:00'], 0, { code: 'ENG' }, date('2026-07-31'))), ['2026-08-01', '02:00']);
-  assert.deepEqual(display(schedule(['12:00'], 0, { code: 'ENG' }, date('2026-03-28'))), ['2026-03-28', '19:00']);
-  assert.deepEqual(display(schedule(['12:00'], 0, { code: 'ENG' }, date('2026-03-29'))), ['2026-03-29', '18:00']);
+  assert.deepEqual(display(schedule(['20:00'], 0, { code: 'ENG' }, date('2026-12-31'))), ['2026-12-31', '20:00']);
+  assert.deepEqual(display(schedule(['20:00'], 0, { code: 'ENG' }, date('2026-07-31'))), ['2026-07-31', '19:00']);
+  assert.deepEqual(display(schedule(['12:00'], 0, { code: 'ENG' }, date('2026-03-28'))), ['2026-03-28', '12:00']);
+  assert.deepEqual(display(schedule(['12:00'], 0, { code: 'ENG' }, date('2026-03-29'))), ['2026-03-29', '11:00']);
+  assert.deepEqual(display(schedule(['20:00'], 0, { code: 'USA' }, date('2026-12-31'))), ['2027-01-01', '01:00']);
 });
 
 test('fractional offsets and preceding server dates are preserved', () => {
-  assert.deepEqual(display(schedule(['19:00'], 0, { code: 'IND' }, date('2026-11-22'))), ['2026-11-22', '20:30']);
-  assert.deepEqual(display(schedule(['19:00'], 0, { code: 'MYA' }, date('2026-11-22'))), ['2026-11-22', '19:30']);
-  assert.deepEqual(display(schedule(['00:30'], 0, { code: 'AUS' }, date('2026-01-01'))), ['2025-12-31', '20:30']);
+  assert.deepEqual(display(schedule(['19:00'], 0, { code: 'IND' }, date('2026-11-22'))), ['2026-11-22', '13:30']);
+  assert.deepEqual(display(schedule(['19:00'], 0, { code: 'MYA' }, date('2026-11-22'))), ['2026-11-22', '12:30']);
+  assert.deepEqual(display(schedule(['00:30'], 0, { code: 'AUS' }, date('2026-01-01'))), ['2025-12-31', '13:30']);
 });
 
 function assertLocalClock(match, code, day, slots) {
   // Reconstruct the real instant from the persisted server date and time, independently of the converter.
-  const instant = new Date(`${match.match_date.toISOString().slice(0, 10)}T${formatKickoffTime(match.kickoff_time)}:00+07:00`);
+  const instant = new Date(`${match.match_date.toISOString().slice(0, 10)}T${formatKickoffTime(match.kickoff_time)}:00Z`);
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
     timeZone: COUNTRY_TIME_ZONES[code], year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
@@ -71,7 +74,7 @@ test('TIME carriers serialize as HH:mm without converting the historical epoch d
   assert.equal(formatKickoffTime(null), '--:--');
 });
 
-test('midnight cron always uses Vietnam time', () => {
+test('midnight cron always uses UTC', () => {
   const options = Reflect.getMetadata('SCHEDULE_CRON_OPTIONS', GameWorldService.prototype.handleAutomaticMidnightCycle);
   assert.equal(options.timeZone, GAME_TIME_ZONE);
   assert.equal(options.cronTime, '0 0 * * *');
@@ -272,7 +275,7 @@ test('U21 generation creates 48 group matches, one per club on days 7, 12 and 17
     assert.equal(new Set(appearances).size, 32, `Each club must play once on day ${day}`);
     for (const match of matches) {
       assert.equal(match.round_id, 101n + BigInt(index));
-      assert.equal(formatKickoffTime(match.kickoff_time), '17:00');
+      assert.equal(formatKickoffTime(match.kickoff_time), '10:00');
     }
   }
   for (let group = 1n; group <= 8n; group++) {

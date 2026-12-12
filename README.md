@@ -4,6 +4,55 @@
 
 ---
 
+## Danh mục phong cách thi đấu
+
+`play_styles` lưu 36 loại với `id` (INT UNSIGNED, khóa chính), `code`
+(unique), `name`, `name_vi`, `position_codes` (mảng JSON các mã từ `positions.code`).
+ID chuẩn được khai báo rõ trong master seed; ví dụ 10 = TRADITIONAL_WINGER,
+35 = SHOT_STOPPER. Không suy ID từ thứ tự mảng trả về hoặc từ vị trí cầu thủ.
+
+`player_tactics.primary_style_id` (bắt buộc, không có default) và
+`secondary_style_id` (nullable) là khóa ngoại tới `play_styles.id`.
+Vị trí sở trường lấy từ `player_positions`, ưu tiên `is_preferred`, rồi ability
+cao nhất, rồi position_id nhỏ nhất. Cả hai phong cách phải phù hợp vị trí này;
+phong cách phụ không được trùng phong cách chính.
+
+GET `/players/play-styles?positionId=1` trả danh mục phù hợp ID vị trí, bỏ query
+để lấy đủ danh mục. API hồ sơ trả hai ID trong `tactics` và các bản ghi danh mục
+trong `play_styles`; cả hai frontend tra theo ID và dùng tên từ DB. Engine đổi
+ID sang mã hành vi tại bước tạo input từ relation đã tải sẵn, không truy vấn
+trong từng tick; snapshot/replay cũ và mã vai trò chiến thuật của đội hình giữ
+hợp đồng riêng. Danh mục 36 loại không đồng nghĩa engine có 36 hành vi riêng.
+
+Schema nguồn: `../qkaito_football_champion_schema.sql`; dữ liệu danh mục:
+`../qkaito_football_champion_seed_data.sql`. Hai file world/full dump dùng ID.
+Học viện sinh hồ sơ version 2 theo danh mục; ký hợp đồng dùng `playerTacticsForCreate`
+để kiểm tra ID số, vị trí và cờ thói quen 0/1. Chỉ hai ID và 12 cờ được ghi vào DB;
+hồ sơ có mã text cũ, chuỗi số hoặc phong cách phụ trùng/sai vị trí bị từ chối.
+
+Công cụ bảo trì chạy thủ công (không chạy lúc khởi động backend):
+
+```powershell
+npm run prisma:generate
+npm run build
+node scripts/normalize-player-play-styles.cjs
+node scripts/normalize-player-play-styles.cjs --apply
+node scripts/normalize-player-play-styles.cjs --database
+node scripts/normalize-player-play-styles.cjs --database --apply
+```
+
+Lệnh không có `--apply` chỉ kiểm tra. Lệnh SQL đọc/ghi theo dòng, thay file sau
+khi xác nhận đủ dữ liệu. Lệnh database sao lưu tactics, danh mục và hồ sơ học viện
+vào `.local-backups/*.jsonl.gz` trước khi chuyển đổi; lấy định nghĩa bảng từ schema
+nguồn, không import lại toàn bộ schema. Chạy khi backend dừng để tránh phát sinh
+cầu thủ trong lúc bảo trì. DDL MySQL tự commit, cần giữ bản sao lưu nếu phải khôi phục.
+Mã cũ hợp lệ được giữ; mã chính sai được thay bằng phong cách mặc định đúng vị trí;
+mã phụ sai/trùng được xóa. Phong cách và thói quen là hai phần riêng, giữ nguyên
+12 cờ thói quen. Công cụ có thể chạy lại, không tự sửa kết quả trận đã chốt.
+
+Kiểm thử: `npm run test:play-styles`. `npm run test:academy:db` tạo và ký cầu thủ
+cho đủ 18 vị trí trên MySQL trong transaction, rồi kiểm tra rollback toàn bộ fixture.
+
 ## Đăng ký và đăng nhập bằng Google (v1 và v2)
 
 Đã tích hợp Google Identity Services, xác minh ID token tại backend, tự tạo tài khoản
@@ -154,13 +203,13 @@ npm run start:prod
   các nút nạp tiền/Gold bị vô hiệu hóa và chưa nối cổng thanh toán.
 - `GET /finances/club/:clubId/season-report` chỉ trả sổ của mùa ACTIVE thuộc đúng
   thế giới và chủ CLB. Thu/chi nhóm theo `transaction_date` thực tế, từ thứ Hai
-  đến Chủ nhật, múi giờ `Asia/Ho_Chi_Minh`; không nhóm theo `season_day`.
+  đến Chủ nhật, múi giờ `UTC`; không nhóm theo `season_day`.
 - Lương cầu thủ đang thi đấu tại CLB và HLV/nhân sự có hợp đồng CASH ACTIVE được
   cộng vào phí tuần. Hợp đồng gốc của cầu thủ đang cho CLB khác mượn không bị
   tính thêm; hợp đồng mượn tại CLB hiện tại được tính theo mức lương đã thỏa thuận.
 - Bảo trì từng cơ sở đang ACTIVE/OPERATIONAL/UPGRADING là **cấp hiện tại × 50.000
   CASH/tuần**, dùng cấp đã sở hữu trong lúc nâng cấp. Phí trừ lúc **00:00 thứ Hai
-  thực tế, giờ Việt Nam**, độc lập với ngày game và chuyển mùa. Số dư CASH được phép
+  thực tế, giờ UTC+0**, độc lập với ngày game và chuyển mùa. Số dư CASH được phép
   âm khi phải thanh toán phí định kỳ, không âm thầm bỏ qua khoản phải trả.
 - Bảo trì sân vận động là **sức chứa hiện có × 10 CASH/tuần**, cộng vào tổng phí và
   ghi khoản `STADIUM_MAINTENANCE` riêng khi thanh toán tuần thực tế. Sân đang mở
@@ -230,13 +279,26 @@ Backend dùng múi giờ IANA theo quốc gia chủ nhà và ngày thi đấu, b
 Quốc gia có nhiều múi giờ dùng múi giờ đại diện trong `src/common/match-schedule.ts`.
 Chung kết chưa có sân trung lập dùng quốc gia CLB được xếp chủ nhà.
 
-`match_date` và `kickoff_time` lưu ngày/giờ server Việt Nam (UTC+7), có điều chỉnh ngày
+`match_date` và `kickoff_time` lưu ngày/giờ server quốc tế (UTC+0), có điều chỉnh ngày
 khi quy đổi qua nửa đêm. `season_day` vẫn là ngày vòng đấu theo lịch địa phương.
 API trả `kickoff_time` dạng `HH:mm`; frontend hiển thị trực tiếp, không cộng múi giờ lần nữa.
-Cron chuyển ngày chạy lúc 00:00 `Asia/Ho_Chi_Minh`.
+Cron chuyển ngày chạy lúc 00:00 `UTC`.
 
-Luồng khởi động Day 1 và chuyển mùa vẫn gọi bộ sinh lịch hiện tại. Quy tắc giờ mới
-áp dụng khi tạo lịch; bản cập nhật không tự đổi các trận đã lưu trong database.
+Luồng khởi động Day 1 và chuyển mùa vẫn gọi bộ sinh lịch hiện tại.
+
+Khi nâng cấp database đang dùng UTC+7: dừng backend, chạy `npm run migrate:utc`
+để xem số bản ghi, sau đó `npm run migrate:utc:apply` và khởi động lại backend.
+Migration chuyển toàn bộ ngày/giờ trận đã lưu lùi 7 giờ, giữ nguyên thời điểm bóng lăn
+và `season_day`. Mốc thu phí tuần cũ chuyển sang thứ Hai 00:00 UTC để tránh thu phí lặp;
+các timestamp giao dịch, nâng cấp và lịch sử vẫn giữ nguyên thời điểm thực tế.
+Toàn bộ thay đổi và dấu hoàn tất `SYSTEM_TIME_UTC_V1` nằm trong một transaction;
+chạy lại migration không trừ thêm 7 giờ.
+
+Múi giờ hệ điều hành/MySQL có thể khác UTC. Các cột audit mặc định dùng
+`UTC_TIMESTAMP()`; các trigger `fc_utc_*_updated` giữ hành vi tự cập nhật timestamp
+khi dữ liệu thay đổi. Migration cập nhật các default/trigger của riêng database này,
+không đổi múi giờ toàn máy chủ. DDL được MySQL commit riêng từng bước và có thể chạy lại
+an toàn nếu bị ngắt; không chuyển lại ngày/giờ trận đã đánh dấu hoàn tất.
 
 Kiểm thử: `npm run test:scheduling`.
 

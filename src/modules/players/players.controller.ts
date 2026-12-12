@@ -11,6 +11,7 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { PlayersService } from './players.service';
 import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
+import { OptionalJwtAuthGuard } from '@/common/guards/optional-jwt-auth.guard';
 import { CurrentUser, AuthUser } from '@/common/decorators/current-user.decorator';
 import { PlayerEditService } from './player-edit.service';
 import { EditPlayerDto } from './dto/edit-player.dto';
@@ -67,16 +68,25 @@ export class PlayersController {
     return this.playersService.getClubSquad(BigInt(clubId), squadType);
   }
 
+  @Get('play-styles')
+  @ApiOperation({ summary: 'Danh mục phong cách theo ID, lọc theo vị trí' })
+  @ApiQuery({ name: 'positionId', required: false, description: 'ID từ bảng positions' })
+  getPlayStyles(@Query('positionId') positionId?: string) {
+    return this.playersService.getPlayStyles(positionId);
+  }
+
   @Get(':id')
+  @UseGuards(OptionalJwtAuthGuard)
   @ApiOperation({ summary: 'Lấy chi tiết hồ sơ, chỉ số, hợp đồng và tình trạng cầu thủ' })
-  @ApiQuery({ name: 'viewerClubId', required: false, description: 'ID CLB người xem để quyết định quyền xem thông tin nội bộ (tăng trưởng chỉ số, chấn thương, hợp đồng)' })
+  @ApiQuery({ name: 'viewerClubId', required: false, description: 'Tương thích client cũ; quyền xem nội bộ được xác định từ JWT đã xác thực' })
   async getPlayerById(
     @Param('id') id: string,
     @Query('viewerClubId') viewerClubId?: string,
+    @CurrentUser() user?: AuthUser,
   ) {
     return this.playersService.getPlayerById(
       BigInt(id),
-      viewerClubId ? BigInt(viewerClubId) : undefined,
+      user?.clubId ? BigInt(user.clubId) : undefined,
     );
   }
 

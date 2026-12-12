@@ -5,6 +5,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AcademyProfile, academyRules, generateCandidate } from './academy.rules';
+import { playerTacticsForCreate, PlayerTacticsCreateData } from '../../common/player-play-styles';
 
 type Tx = Prisma.TransactionClient;
 const facilitySelection = {
@@ -126,11 +127,12 @@ export class AcademyService implements OnApplicationBootstrap {
     const count = await tx.youth_intake_candidates.count({ where: { youth_intake_id: intake.id } });
     if (count === 0) {
       const positions = await tx.positions.findMany({ orderBy: { id: 'asc' }, select: { id: true, code: true } });
+      const playStyles = await tx.play_styles.findMany({ orderBy: { id: 'asc' } });
       if (!positions.length) throw new BadRequestException('Chưa có danh mục vị trí cầu thủ');
       const candidates = Array.from({ length: intake.player_count }, () => {
         const position = positions[Math.floor(Math.random() * positions.length)];
         return {
-          ...generateCandidate(intake.academy_level_snapshot, countryId, seasonNumber, position),
+          ...generateCandidate(intake.academy_level_snapshot, countryId, seasonNumber, position, playStyles),
           youth_intake_id: intake.id,
         };
       });
@@ -205,6 +207,7 @@ export class AcademyService implements OnApplicationBootstrap {
       const context = await this.context(tx, userId, clubId, true);
       const candidate = await tx.youth_intake_candidates.findFirst({
         where: { id: candidateId, youth_intakes: { club_id: clubId, season_id: context.season.id } },
+        include: candidateInclude,
       });
       if (!candidate) throw new NotFoundException('Ứng viên không thuộc lứa hiện tại của CLB');
       if (candidate.status !== 'AVAILABLE') throw new ConflictException('Ứng viên đã ký hợp đồng hoặc đã hết hạn');
@@ -213,9 +216,13 @@ export class AcademyService implements OnApplicationBootstrap {
       });
       if (claim.count !== 1) throw new ConflictException('Ứng viên vừa được ký hợp đồng');
       const profile = candidate.profile_data as unknown as AcademyProfile;
-      if (profile?.version !== 1 || !profile.attributes || !profile.mentality || !profile.tactics) {
+      if (profile?.version !== 2 || !profile.attributes || !profile.mentality || !profile.tactics) {
         throw new BadRequestException('Hồ sơ ứng viên không hợp lệ');
       }
+      const playStyles = await tx.play_styles.findMany({ orderBy: { id: 'asc' } });
+      let playerTactics: PlayerTacticsCreateData;
+      try { playerTactics = playerTacticsForCreate(profile.tactics, playStyles, candidate.positions.code); }
+      catch (error) { throw new BadRequestException(error.message); }
       const currency = await tx.currencies.findFirst({ where: { type: 'SOFT', is_active: true }, orderBy: { id: 'asc' } });
       if (!currency) throw new BadRequestException('Chưa cấu hình tiền tệ CASH');
       const numbers = await tx.players.findMany({
@@ -239,7 +246,7 @@ export class AcademyService implements OnApplicationBootstrap {
           photo_url: profile.photo_url, market_value: profile.market_value,
           player_attributes: { create: profile.attributes },
           player_mentality: { create: profile.mentality },
-          player_tactics: { create: profile.tactics },
+          player_tactics: { create: playerTactics },
           player_positions: { create: { position_id: candidate.primary_position_id, ability: 100, is_preferred: true } },
           player_status: { create: { fitness: 100, condition: 100, morale: 70, happiness: 70, match_sharpness: 50, form: 50 } },
           player_contracts: { create: {

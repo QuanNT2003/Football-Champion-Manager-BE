@@ -8,9 +8,9 @@ const row = (id, date, amount, type = 'INCOME', currency_type = 'CASH', season_d
   id, season_day, amount, type, currency_type, category: type, transaction_date: new Date(date),
 });
 
-test('calendar weeks roll over at Monday 00:00 Vietnam time, including year boundaries', () => {
-  assert.equal(realFinanceWeek(new Date('2026-12-06T16:59:59.999Z')).id, '2026-11-30');
-  assert.equal(realFinanceWeek(new Date('2026-12-06T17:00:00Z')).id, '2026-12-07');
+test('calendar weeks roll over at Monday 00:00 UTC, including year boundaries', () => {
+  assert.equal(realFinanceWeek(new Date('2026-12-06T23:59:59.999Z')).id, '2026-11-30');
+  assert.equal(realFinanceWeek(new Date('2026-12-07T00:00:00Z')).id, '2026-12-07');
   assert.equal(realFinanceWeek(new Date('2027-01-01T00:00:00Z')).startDate, '2026-12-28');
   assert.equal(realFinanceWeek(new Date('2027-01-01T00:00:00Z')).endDate, '2027-01-03');
 });
@@ -25,8 +25,8 @@ test('an empty season has the current real calendar week, not six game-day weeks
 
 test('real transaction timestamps determine weeks even when game days are equal or out of order', () => {
   const report = buildSeasonFinanceReport(season, { cash: 3, gold: 0 }, [
-    row(1n, '2026-12-06T16:59:59Z', 1, 'INCOME', 'CASH', 36),
-    row(2n, '2026-12-06T17:00:00Z', 1, 'INCOME', 'CASH', 1),
+    row(1n, '2026-12-06T23:59:59Z', 1, 'INCOME', 'CASH', 36),
+    row(2n, '2026-12-07T00:00:00Z', 1, 'INCOME', 'CASH', 1),
     row(3n, '2026-12-09T03:00:00Z', 1, 'INCOME', 'CASH', 36),
   ], now);
   assert.equal(report.weeks.length, 2);

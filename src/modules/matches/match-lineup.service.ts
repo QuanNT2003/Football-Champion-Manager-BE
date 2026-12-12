@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { coachTacticDefaults, PreparedPosition, SavedPosition, selectMatchLineup } from './match-lineup.rules';
 import { banAppliesToMatch, DisciplineMatch, suspensionCompetition } from '../players/discipline-scope';
 import { squadAgeLimit, squadPlayerWhere } from '../players/squad-eligibility';
+import { coachPositionPresets } from '../tactics/coach-tactic-preset';
 
 interface LineupMatch extends DisciplineMatch {
   id: bigint;
@@ -56,6 +57,7 @@ export class MatchLineupService {
     });
     let formation = existing?.formations || tactic?.formations;
     let defaults = coachTacticDefaults();
+    let coachStyle = 'BALANCED';
     if (!formation) {
       const contracts = await tx.staff_contracts.findMany({
         where: { club_id: clubId, status: 'ACTIVE', role: { in: ['HEAD_COACH', 'HEAD_COACH_YOUTH'] } },
@@ -66,6 +68,7 @@ export class MatchLineupService {
           contracts.find(c => c.role === 'HEAD_COACH_YOUTH')
         : null) || contracts.find(c => c.role === 'HEAD_COACH' && c.squad_type === 'FIRST_TEAM');
       defaults = coachTacticDefaults(coach?.staff.tactical_style);
+      coachStyle = coach?.staff.tactical_style || 'BALANCED';
       for (const formationId of [coach?.staff.preferred_formation_id, coach?.staff.secondary_formation_id]) {
         if (!formationId) continue;
         const preferred = await tx.formations.findUnique({ where: { id: formationId }, include: formationInclude });
@@ -83,7 +86,8 @@ export class MatchLineupService {
       },
       include: {
         player_status: true, player_positions: { include: { positions: true } },
-        player_attributes: true, player_mentality: true, player_tactics: true,
+        player_attributes: true, player_mentality: true,
+        player_tactics: { include: { primary_play_style: true, secondary_play_style: true } },
         player_suspensions: { where: { status: 'ACTIVE' }, include: { competition_seasons: suspensionCompetition } },
         injuries: { where: { status: { in: ['ACTIVE', 'RECOVERING'] }, days_remaining: { gt: 0 } } },
       },
@@ -100,6 +104,14 @@ export class MatchLineupService {
       return { ...p, player_status: p.player_status ? { ...p.player_status, is_suspended: suspended } : null };
     });
     const positions = selectMatchLineup(formation.formation_positions, eligiblePlayers, saved);
+    if (!existing && !tactic) {
+      const assignments = new Map(coachPositionPresets(formation.formation_positions, coachStyle).map(p => [p.formationPositionId, p]));
+      for (const position of positions) {
+        if (!position.slot) continue;
+        const preset = assignments.get(String(position.slot.id));
+        position.role = preset.role; position.duty = preset.duty;
+      }
+    }
 
     if (!existing) {
       if (!tactic) {

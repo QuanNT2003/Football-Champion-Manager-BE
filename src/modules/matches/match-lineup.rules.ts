@@ -11,7 +11,7 @@ export type LineupPlayer = Prisma.playersGetPayload<{
     injuries: true;
     player_attributes: true;
     player_mentality: true;
-    player_tactics: true;
+    player_tactics: { include: { primary_play_style: true; secondary_play_style: true } };
     player_suspensions: true;
   };
 }>;
