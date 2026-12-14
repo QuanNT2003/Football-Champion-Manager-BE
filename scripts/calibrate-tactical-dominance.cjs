@@ -6,6 +6,11 @@ const samples = Number(option('samples', 16)), startSeed = Number(option('seed',
 const strengths = option('strengths', '').split(',').filter(Boolean).map(Number);
 const suite = option('suite', 'guide');
 const scenario = option('scenario', 'normal');
+const playerFitModel = option('player-fit', '');
+const executionModel = option('execution', '');
+assert.ok(['', 'position_role_v1'].includes(playerFitModel));
+assert.ok(['', 'contextual_actions_v1'].includes(executionModel));
+assert.ok(!executionModel || playerFitModel === 'position_role_v1');
 assert.ok(['normal', 'counterplay', 'stronger_opponent', 'tired_favored', 'weak_staff'].includes(scenario));
 assert.ok(samples >= 2 && samples <= 1000 && Number.isInteger(samples));
 const root = path.resolve(__dirname, '..');
@@ -48,8 +53,9 @@ for (const strength of strengths.length ? strengths : [undefined]) {
   const { run, book } = sourceModel(strength);
   const pairs = suite === 'all' ? book.formationPairs.filter(p => p.basePenalty).map(p => ({ opponent: p.disadvantaged, favored: p.winner,
     tactic: guide.find(g => g.favored === p.winner)?.tactic || baseline.home.tactic })) : guide;
-  const report = { engine: '2.3.0', ruleset: book.version, hash: book.hash, strength: book.dominance.strength,
-    sourceHash: strength == null ? require('./tactical-source-fingerprint.cjs')() : null,
+  const report = { engine: executionModel ? '2.5.0' : playerFitModel ? '2.4.0' : '2.3.0', ...(playerFitModel ? { playerFitModel } : {}),
+    ...(executionModel ? { executionModel } : {}), ruleset: book.version, hash: book.hash, strength: book.dominance.strength,
+    sourceHash: strength == null ? require('./tactical-source-fingerprint.cjs')(executionModel) : null,
     guideHash: require('./tactical-source-fingerprint.cjs').guideHash(),
     suite, scenario, samples, startSeed, matches: 0, wins: 0, draws: 0, losses: 0, goalsFor: 0, goalsAgainst: 0, pairs: [] };
   const start = Date.now();
@@ -60,6 +66,12 @@ for (const strength of strengths.length ? strengths : [undefined]) {
       input.config = { injuryRate: 0, homeAdvantage: 1, userAttributeBonus: 0, tacticalModel: 'contextual_v2', rulesetVersion: book.version, rulesetHash: book.hash };
       const other = side === 'home' ? 'away' : 'home';
       formation(input[side], spec.favored, book); formation(input[other], spec.opponent, book);
+      if (playerFitModel) {
+        input.config.playerFitModel = playerFitModel;
+        input.config.cardRate = 2 / 3;
+        for (const team of [input.home, input.away]) for (const p of team.players) p.positionAbilities = { [p.position]: p.positionAbility };
+      }
+      if (executionModel) input.config.executionModel = executionModel;
       input[side].tactic = { ...spec.tactic };
       if (scenario === 'counterplay') {
         Object.assign(input[other].tactic, { mentality: 'BALANCED', tempo: 35, passingStyle: 'DIRECT', pressing: 35, defensiveLine: 35 });

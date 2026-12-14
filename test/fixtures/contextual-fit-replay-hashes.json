@@ -1,0 +1,37 @@
+{
+  "engine": "2.4.0",
+  "cases": [
+    {
+      "scenario": "regular",
+      "hash": "d00586421ad52578105e3a48ec18ac5eb0914179fceb219a43aa6ef29ce77995"
+    },
+    {
+      "scenario": "counter",
+      "hash": "8c54e39584323ead34217d3f16119a52bd583ca6cd9bdc2acfdd612e6ab690d5"
+    },
+    {
+      "scenario": "mitigated",
+      "hash": "db71a59745277d192bfc3fde8d4a550112056d999c73e9ed0276e4bfc766c9d8"
+    },
+    {
+      "scenario": "tired",
+      "hash": "288b02db5ca815a8ca76268ea6b484c01bb0330591acd01ab9f0fd1de0c3bcf3"
+    },
+    {
+      "scenario": "extraTime",
+      "hash": "69e104bc1be2a41c6ba89533ec5afbd2e7d1917b959a3c8857bef998feb56a09"
+    },
+    {
+      "scenario": "dismissed-captain",
+      "hash": "063de6c9f579a2c883c8bf9bdc7d62757e71d1aca769bda33a7dec09d542c0a2"
+    },
+    {
+      "scenario": "distance-habit",
+      "hash": "778384b9ff2c653570d4ccd8921792fa7f1429863590b8823b5d018fbb77a77a"
+    },
+    {
+      "scenario": "exhausted-replacements",
+      "hash": "ba3af14601740f790c2bbc82b986fddd54344e1a0d712b6dda56e0cdc82a7a56"
+    }
+  ]
+}

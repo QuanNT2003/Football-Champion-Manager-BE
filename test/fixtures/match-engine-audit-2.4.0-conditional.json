@@ -1,0 +1,125 @@
+{
+  "engine": "2.4.0",
+  "sourceHash": "9b9eaa4f2d61f6f2553d7da4ecbc6c5e7a770c1eda642ad91cdf07daa075f3e0",
+  "samples": 16,
+  "focus": "conditional",
+  "method": "Paired same-seed contrasts, one attribute at a time, all home players 10 vs 90; observed changes are not balance/monotonicity proof.",
+  "attributes": {},
+  "probes": {
+    "styleProfiles": {
+      "naturalStyles": 36,
+      "explicitProfiles": 23,
+      "withoutOwnProfile": [
+        "WIDE_TARGET_FORWARD",
+        "ENGANCHE",
+        "TREQUARTISTA",
+        "REGISTA",
+        "ROAMING_PLAYMAKER",
+        "SEGUNDO_VOLANTE",
+        "CARRILERO",
+        "HALF_BACK",
+        "DEFENSIVE_WINGER",
+        "INSIDE_FORWARD",
+        "RAUMDEUTER",
+        "OVERLAPPING_CB",
+        "INVERTED_FULLBACK"
+      ],
+      "neutralFallback": [
+        "WIDE_TARGET_FORWARD",
+        "ENGANCHE",
+        "TREQUARTISTA",
+        "REGISTA",
+        "ROAMING_PLAYMAKER",
+        "SEGUNDO_VOLANTE",
+        "CARRILERO",
+        "HALF_BACK",
+        "DEFENSIVE_WINGER",
+        "INSIDE_FORWARD",
+        "RAUMDEUTER",
+        "OVERLAPPING_CB",
+        "INVERTED_FULLBACK"
+      ]
+    },
+    "shootsDistance": {
+      "baseline": [
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "HEADER",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY"
+      ],
+      "traitEnabled": [
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE"
+      ]
+    },
+    "coachRoleChoice": {
+      "poorFirst": {
+        "id": "poor-creator",
+        "role": "FALSE_NINE",
+        "duty": "SUPPORT"
+      },
+      "goodFirst": {
+        "id": "good-creator",
+        "role": "FALSE_NINE",
+        "duty": "SUPPORT"
+      }
+    },
+    "unsnapshottedProperties": {
+      "sameOutcomes": true
+    },
+    "greed": {
+      "sameOutcomes": true,
+      "interpretation": "Expected: a financial personality trait should not directly increase match skill."
+    },
+    "conditionalAttributes": {
+      "lshWhenLongShotsEnabled": {
+        "changed": 16,
+        "samples": 16
+      },
+      "gkHanWhenOpponentPlaysWide": {
+        "changed": 3,
+        "samples": 16
+      },
+      "gkAerWhenOpponentPlaysWide": {
+        "changed": 3,
+        "samples": 16
+      },
+      "pacOnOneStriker": {
+        "changed": 16,
+        "samples": 16
+      }
+    },
+    "dismissedCaptain": {
+      "seed": 1,
+      "captainId": "102",
+      "dismissalType": "SECOND_YELLOW_RED",
+      "elapsed": 88,
+      "duration": 93,
+      "activeCaptainIdsAtEnd": []
+    }
+  }
+}

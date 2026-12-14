@@ -1,0 +1,10 @@
+// Apply every existing execution, fitness, injury, staff and tie-break invariant to v2.4.
+const fixture = require('./helpers/match-engine-fixture.cjs');
+const original = fixture.engineInput;
+fixture.engineInput = seed => {
+  const input = original(seed);
+  Object.assign(input.config, { tacticalModel: 'contextual_v2', playerFitModel: 'position_role_v1' });
+  for (const team of [input.home, input.away]) for (const p of team.players) p.positionAbilities = { [p.position]: p.positionAbility };
+  return input;
+};
+require('./match-engine.test.cjs');

@@ -1369,6 +1369,8 @@ model players {
   @@index([current_club_id, squad_type], map: "idx_players_squad_type")
   @@index([trained_club_id], map: "idx_players_trained_club_id")
   @@index([world_id], map: "idx_players_world_id")
+  @@index([world_id, market_value], map: "idx_players_world_market_value")
+  @@index([world_id, current_club_id], map: "idx_players_world_current_club")
   @@index([youth_intake_id], map: "idx_players_youth_intake_id")
 }
 
@@ -1807,7 +1809,7 @@ model transfer_offers {
   id                                        BigInt                        @id @default(autoincrement()) @db.UnsignedBigInt
   player_id                                 BigInt                        @db.UnsignedBigInt
   from_club_id                              BigInt                        @db.UnsignedBigInt
-  to_club_id                                BigInt                        @db.UnsignedBigInt
+  to_club_id                                BigInt?                       @db.UnsignedBigInt
   transfer_type                             transfer_offers_transfer_type @default(DOMESTIC)
   offer_amount                              Decimal                       @default(0.00) @db.Decimal(18, 2)
   proposed_wage                             Decimal?                      @default(0.00) @db.Decimal(18, 2)
@@ -1823,7 +1825,7 @@ model transfer_offers {
   buy_option_fee                            Decimal?                      @db.Decimal(10, 4)
   clubs_transfer_offers_from_club_idToclubs clubs                         @relation("transfer_offers_from_club_idToclubs", fields: [from_club_id], references: [id], onDelete: Cascade, map: "fk_transfer_offers_from_club_id")
   players                                   players                       @relation(fields: [player_id], references: [id], onDelete: Cascade, map: "fk_transfer_offers_player_id")
-  clubs_transfer_offers_to_club_idToclubs   clubs                         @relation("transfer_offers_to_club_idToclubs", fields: [to_club_id], references: [id], onDelete: Cascade, map: "fk_transfer_offers_to_club_id")
+  clubs_transfer_offers_to_club_idToclubs   clubs?                        @relation("transfer_offers_to_club_idToclubs", fields: [to_club_id], references: [id], onDelete: Cascade, map: "fk_transfer_offers_to_club_id")
 
   @@index([from_club_id], map: "idx_transfer_offers_from_club_id")
   @@index([player_id], map: "idx_transfer_offers_player_id")
@@ -1834,7 +1836,7 @@ model transfer_offers {
 model transfers {
   id                                  BigInt                  @id @default(autoincrement()) @db.UnsignedBigInt
   player_id                           BigInt                  @db.UnsignedBigInt
-  from_club_id                        BigInt                  @db.UnsignedBigInt
+  from_club_id                        BigInt?                 @db.UnsignedBigInt
   to_club_id                          BigInt                  @db.UnsignedBigInt
   transfer_type                       transfers_transfer_type @default(DOMESTIC)
   transfer_fee                        Decimal                 @default(0.00) @db.Decimal(18, 2)
@@ -1849,7 +1851,7 @@ model transfers {
   season_id                           BigInt                  @default(1) @db.UnsignedBigInt
   season_day                          Int?
   player_club_history                 player_club_history[]
-  clubs_transfers_from_club_idToclubs clubs                   @relation("transfers_from_club_idToclubs", fields: [from_club_id], references: [id], onDelete: Cascade, map: "fk_transfers_from_club_id")
+  clubs_transfers_from_club_idToclubs clubs?                  @relation("transfers_from_club_idToclubs", fields: [from_club_id], references: [id], onDelete: Cascade, map: "fk_transfers_from_club_id")
   players                             players                 @relation(fields: [player_id], references: [id], onDelete: Cascade, map: "fk_transfers_player_id")
   clubs_transfers_to_club_idToclubs   clubs                   @relation("transfers_to_club_idToclubs", fields: [to_club_id], references: [id], onDelete: Cascade, map: "fk_transfers_to_club_id")
   seasons                             seasons                 @relation(fields: [season_id], references: [id], onDelete: Cascade, map: "fk_transfers_season_id")

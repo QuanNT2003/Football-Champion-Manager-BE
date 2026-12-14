@@ -11,6 +11,8 @@ import { isFinishedMatch, resolveEngineRules } from './match-result.rules';
 import { publicEngineLineup } from './match-report';
 import { updateMatchRankingPoints } from './match-ranking';
 import { engineTraits } from '@/common/player-play-styles';
+import { PLAYER_FIT_MODEL, positionAbilityAt } from './player-suitability';
+import { MATCH_EXECUTION_MODEL } from './match-action-policy';
 
 const MATCH_TRANSACTION_TIMEOUT_MS = 30_000;
 
@@ -63,17 +65,18 @@ export class MatchSimulatorService {
       const instructions = snapshot.position_instructions as Record<string, string[]> | undefined;
       const players: EnginePlayer[] = ready.positions.filter(p => p.player).map(row => {
         const p = row.player;
-        const natural = [...p.player_positions].sort((a, b) => Number(b.is_preferred) - Number(a.is_preferred) || b.ability - a.ability)[0];
+        const natural = [...p.player_positions].sort((a, b) => Number(b.is_preferred) - Number(a.is_preferred) || b.ability - a.ability ||
+          (a.position_id < b.position_id ? -1 : a.position_id > b.position_id ? 1 : 0))[0];
         const position = row.slot?.positions.code || natural?.positions.code || 'CM';
-        const ability = p.player_positions.find(pos => pos.positions.code === position)?.ability ??
-          (p.player_positions.some(pos => pos.positions.category === row.slot?.positions.category) ? 65 : 35);
+        const positionAbilities = Object.fromEntries(p.player_positions.map(pos => [pos.positions.code, pos.ability]));
+        const ability = positionAbilityAt({ position, positionAbility: 35, positionAbilities }, position);
         const status = p.player_status;
         return {
           id: p.id.toString(), name: `${p.first_name} ${p.last_name}`.trim(), position,
           formationPositionId: row.slot?.id.toString() || null, role: row.role, duty: row.duty,
           coordinates: row.slot ? { x: Number(row.slot.x), y: Number(row.slot.y) } : undefined,
           started: row.lineup_role === 'STARTING', shirtNumber: p.squad_number,
-          ovr: p.ovr, positionAbility: ability, isCaptain: ready.captainPlayerIds.includes(p.id),
+          ovr: p.ovr, positionAbility: ability, positionAbilities, isCaptain: ready.captainPlayerIds.includes(p.id),
           attributes: Object.fromEntries(ATTRIBUTE_KEYS.map(k => [k, Number(p.player_attributes?.[k] ?? p.ovr)])),
           mentality: p.player_mentality ? Object.fromEntries(Object.entries(p.player_mentality).filter(([key]) => key !== 'player_id').map(([key, v]) => [key, Number(v)])) : {},
           traits: engineTraits(p.player_tactics, natural?.positions.code || position),
@@ -98,7 +101,7 @@ export class MatchSimulatorService {
     }
     const input: EngineInput = { seed: randomInt(0, 0x100000000), home: normalizeTeam(teams[0]), away: normalizeTeam(teams[1]), rules,
       config: { tacticalModel: 'contextual_v2', rulesetVersion: TACTICAL_RULEBOOK.version, rulesetHash: TACTICAL_RULEBOOK.hash,
-        cardRate: MATCH_CARD_RATE } };
+        cardRate: MATCH_CARD_RATE, playerFitModel: PLAYER_FIT_MODEL, executionModel: MATCH_EXECUTION_MODEL } };
     const result = simulateMatchEngine(input);
     const ranking = ranked ? await updateMatchRankingPoints(tx, homeClub.world_id, input.home.id, input.away.id, result) : null;
     await this.results.persist(tx, match, input, result, prepared, ranking);

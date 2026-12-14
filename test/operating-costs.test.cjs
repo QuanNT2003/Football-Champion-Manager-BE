@@ -68,6 +68,7 @@ function fixture(day = 7) {
       update: async ({data}) => Object.assign(state.cursor, data),
     },
     transfer_offers: { updateMany: async () => ({ count: 0 }) },
+    staff_offers: { updateMany: async () => ({ count: 0 }) },
   };
   let tail = Promise.resolve();
   const prisma = { ...tx, $transaction: async work => {
@@ -76,7 +77,7 @@ function fixture(day = 7) {
     try { return await work(tx); } catch (error) { state = before; throw error; } finally { release(); }
   } };
   const competitions = { progressKnockoutStages: async () => ({ progressedCount: 0 }), checkAndAwardCompletedCompetitions: async () => ({ awardedCount: 0 }) };
-  return { get state() { return state; }, tx, prisma, sqlCalls, world: new GameWorldService(prisma, competitions),
+  return { get state() { return state; }, tx, prisma, sqlCalls, world: new GameWorldService(prisma, competitions, { settleDay: async () => {} }),
     settle: now => prisma.$transaction(tx => settleRealWeekFinances(tx, 9n, new Date(now))),
     scheduler: new WeeklyFinanceScheduler(prisma) };
 }

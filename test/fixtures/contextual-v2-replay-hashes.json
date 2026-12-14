@@ -1,0 +1,55 @@
+{
+  "engine": "2.3.0",
+  "cases": [
+    {
+      "scenario": "regular",
+      "cardRate": null,
+      "hash": "a01f0c6c23ceedefcd0c05896df8d486dd23b767748088ab69b2d1f4ff1400fa"
+    },
+    {
+      "scenario": "regular",
+      "cardRate": 0.6666666666666666,
+      "hash": "d8d0a52ee9011878ebf415ca8e07897b85bab93eecf0cf854d393e0f40f4ae1b"
+    },
+    {
+      "scenario": "counter",
+      "cardRate": null,
+      "hash": "20d7bd563879b6fa3a7ff2cca6e5fea1f192c6772f5bcdc2786d63b21afde731"
+    },
+    {
+      "scenario": "counter",
+      "cardRate": 0.6666666666666666,
+      "hash": "f508e1f5c275b44bcc617f475b29e153f3ff4a052d9a4cd83c96c6510ffcb1c0"
+    },
+    {
+      "scenario": "mitigated",
+      "cardRate": null,
+      "hash": "3b05daa58ce5bf6e6051cc10886170ff7cf66bfb6565bfec9898221febd28f3d"
+    },
+    {
+      "scenario": "mitigated",
+      "cardRate": 0.6666666666666666,
+      "hash": "30c209164c7fd08bc7152846f640f26015d65666a94734919f733ec0a9a8ee86"
+    },
+    {
+      "scenario": "tired",
+      "cardRate": null,
+      "hash": "be839c49c4c1a2cdcab560f068cd7e74a054fd8e48073f185cd4090ec53cc8b8"
+    },
+    {
+      "scenario": "tired",
+      "cardRate": 0.6666666666666666,
+      "hash": "6c434e407ac66d96ed1488a9493c86ebfc9cb72523abfd9d8dbb5dbaead28f41"
+    },
+    {
+      "scenario": "extraTime",
+      "cardRate": null,
+      "hash": "cf948e3868c929cb24be4595311e145a340dc7bef20db2c4a67866011afbce3d"
+    },
+    {
+      "scenario": "extraTime",
+      "cardRate": 0.6666666666666666,
+      "hash": "d9604899d9466cf7f50559b3374ec250a23e0e7e091732ddfa130b9102e5ab04"
+    }
+  ]
+}

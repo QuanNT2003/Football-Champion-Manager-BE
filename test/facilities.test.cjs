@@ -82,6 +82,7 @@ function fixture() {
       state.ledger.push(data); return data;
     } },
     transfer_offers: { updateMany: async () => ({ count: 0 }) },
+    staff_offers: { updateMany: async () => ({ count: 0 }) },
     facility_upgrades: {
       findFirst: async ({ where }) => state.upgrades.find(row => matchesUpgrade(row, where)),
       findMany: async ({ where, include, select }) => state.upgrades.filter(row => matchesUpgrade(row, where)).map(row => ({ ...row,
@@ -123,7 +124,7 @@ function fixture() {
   };
   return {
     get state() { return state; }, tx, prisma, locks,
-    clubs: new ClubsService(prisma), world: new GameWorldService(prisma, competitions), scheduler: new FacilityUpgradeScheduler(prisma),
+    clubs: new ClubsService(prisma), world: new GameWorldService(prisma, competitions, { settleDay: async () => {} }), scheduler: new FacilityUpgradeScheduler(prisma),
     elapsed: async (hours, worldId = 9n) => {
       const now = new Date(state.upgrades[0].started_at.getTime() + hours * 3600000);
       await prisma.$transaction(tx => progressFacilityUpgrades(tx, worldId, now));

@@ -131,33 +131,19 @@ export class TransfersService {
     };
   }
 
-  async getMarket(
-    pageOrParams: number | GetMarketFilterDto = 1,
-    limitParam: number = 20,
-    isLoanParam?: boolean,
-    maxPriceParam?: number,
-    searchParam?: string,
-    positionParam?: string,
-  ) {
-    let params: GetMarketFilterDto = {};
-    if (typeof pageOrParams === 'object' && pageOrParams !== null) {
-      params = pageOrParams;
-    } else {
-      params = {
-        page: Number(pageOrParams) || 1,
-        limit: limitParam,
-        isLoan: isLoanParam,
-        maxPrice: maxPriceParam,
-        search: searchParam,
-        position: positionParam,
-      };
-    }
+  async getMarket(params: GetMarketFilterDto, clubId: bigint) {
+    const club = await this.prisma.clubs.findUnique({
+      where: { id: clubId },
+      select: { world_id: true },
+    });
+    if (!club) throw new NotFoundException('Không tìm thấy CLB');
 
     const p = Math.max(1, Number(params.page) || 1);
     const l = Math.max(1, Number(params.limit) || 20);
     const skip = (p - 1) * l;
 
-    const where: any = {};
+    // Only search the manager's world, not every world's player pool.
+    const where: any = { world_id: club.world_id };
 
     // 1. Lọc theo Tình trạng (status)
     if (params.status === 'FREE') {
@@ -318,7 +304,7 @@ export class TransfersService {
           },
           player_attributes: true,
         },
-        orderBy: { market_value: 'desc' },
+        orderBy: [{ market_value: 'desc' }, { id: 'asc' }],
       }),
     ]);
 
@@ -402,6 +388,7 @@ export class TransfersService {
       throw new NotFoundException('Không tìm thấy cầu thủ');
     }
 
+    const isFreeAgent = player.current_club_id === null;
     let toClubId: bigint | null = null;
     if (dto.to_club_id && dto.to_club_id !== 'undefined' && dto.to_club_id !== 'null' && dto.to_club_id !== '') {
       try {
@@ -415,8 +402,11 @@ export class TransfersService {
       toClubId = player.current_club_id;
     }
 
-    if (!toClubId) {
-      throw new BadRequestException('Cầu thủ này hiện là cầu thủ tự do, không thuộc CLB nào để gửi đề nghị');
+    if (isFreeAgent) {
+      toClubId = null;
+      if (dto.is_loan) throw new BadRequestException('Không thể mượn cầu thủ tự do');
+    } else if (toClubId !== player.current_club_id) {
+      throw new BadRequestException('CLB chủ quản của cầu thủ đã thay đổi');
     }
 
     if (toClubId === fromClubId) {
@@ -440,14 +430,14 @@ export class TransfersService {
     });
 
     const isLoan = Boolean(dto.is_loan);
-    const finalOfferAmount = isLoan ? 0 : Number(dto.offer_amount || 0);
+    const finalOfferAmount = isLoan || isFreeAgent ? 0 : Number(dto.offer_amount || 0);
 
     if (!buyerAccount || Number(buyerAccount.balance_cash) < finalOfferAmount) {
       throw new BadRequestException('Ngân sách tiền mặt của CLB không đủ để gửi lời đề nghị này');
     }
 
     // Ràng buộc quy định thị trường chuyển nhượng:
-    if (!isLoan) {
+    if (!isLoan && !isFreeAgent) {
       const askingPrice = player.player_status?.asking_price
         ? Number(player.player_status.asking_price)
         : 0;
@@ -470,6 +460,16 @@ export class TransfersService {
     }
 
     const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: player.world_id } });
+    const buyer = await this.prisma.clubs.findUnique({ where: { id: fromClubId }, select: { world_id: true } });
+    if (!buyer || buyer.world_id !== player.world_id) {
+      throw new BadRequestException('CLB và cầu thủ phải thuộc cùng thế giới');
+    }
+    if (isFreeAgent && !timeline?.is_transfer_window_open) {
+      throw new BadRequestException('Thị trường chuyển nhượng đang đóng cửa');
+    }
+    if (isFreeAgent && dto.proposed_wage != null && Number(dto.proposed_wage) <= 0) {
+      throw new BadRequestException('Mức lương phải lớn hơn 0');
+    }
     const offer = await this.prisma.transfer_offers.create({
       data: {
         player_id: playerId,
@@ -480,8 +480,8 @@ export class TransfersService {
         currency_type: 'CASH',
         status: 'PENDING',
         is_loan: isLoan,
-        proposed_wage: dto.proposed_wage ? Number(dto.proposed_wage) : 0,
-        contract_years: dto.contract_years ? Number(dto.contract_years) : 3,
+        proposed_wage: dto.proposed_wage ? Number(dto.proposed_wage) : (isFreeAgent ? 1000 : 0),
+        contract_years: Math.min(5, Math.max(1, Math.trunc(Number(dto.contract_years) || 3))),
         season_number: timeline?.season_number,
         season_day: timeline?.season_day,
       },
@@ -513,7 +513,7 @@ export class TransfersService {
       id: offer.id.toString(),
       player_id: offer.player_id.toString(),
       from_club_id: offer.from_club_id.toString(),
-      to_club_id: offer.to_club_id.toString(),
+      to_club_id: offer.to_club_id?.toString() ?? null,
       offer_amount: Number(offer.offer_amount),
       proposed_wage: Number((offer as any).proposed_wage || 0),
       contract_years: Number((offer as any).contract_years || 3),
@@ -580,10 +580,11 @@ export class TransfersService {
 
     // Kiểm tra nếu kỳ chuyển nhượng đang đóng cửa -> Tự động hủy các offer PENDING chưa có kết quả (chuyển sang CANCELLED)
     try {
-      const timeline = await this.prisma.server_timeline.findFirst();
+      const club = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { world_id: true } });
+      const timeline = club && await this.prisma.server_timeline.findUnique({ where: { world_id: club.world_id } });
       if (timeline && !timeline.is_transfer_window_open) {
         await this.prisma.transfer_offers.updateMany({
-          where: { status: 'PENDING' },
+          where: { status: 'PENDING', players: { world_id: club.world_id } },
           data: { status: 'CANCELLED' },
         });
       }
@@ -619,7 +620,7 @@ export class TransfersService {
         id: o.id.toString(),
         player_id: o.player_id.toString(),
         from_club_id: o.from_club_id.toString(),
-        to_club_id: o.to_club_id.toString(),
+        to_club_id: o.to_club_id?.toString() ?? null,
         transfer_type: o.transfer_type,
         offer_amount: Number(o.offer_amount),
         proposed_wage: Number(o.proposed_wage || 0),
@@ -1504,13 +1505,22 @@ export class TransfersService {
     }
 
     const currentClubId = staff.staff_contracts[0]?.club_id || null;
+    const club = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { world_id: true } });
+    if (!club || club.world_id !== staff.world_id) {
+      throw new BadRequestException('CLB và nhân sự phải thuộc cùng thế giới');
+    }
+    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: staff.world_id } });
+    if (!currentClubId && !timeline?.is_transfer_window_open) {
+      throw new BadRequestException('Thị trường chuyển nhượng đang đóng cửa');
+    }
     if (currentClubId && currentClubId === clubId) {
       throw new BadRequestException('Nhân sự này đã và đang làm việc tại CLB của bạn!');
     }
 
     const proposedWage = Number(data.proposed_wage) || Math.round((staff.reputation || 5000) * 1.8);
-    const contractYears = Math.min(5, Math.max(1, Number(data.contract_years) || 2));
-    const signingBonus = Number(data.signing_bonus) || 0;
+    const contractYears = Math.min(5, Math.max(1, Math.trunc(Number(data.contract_years) || 2)));
+    const signingBonus = Math.max(0, Number(data.signing_bonus) || 0);
+    if (proposedWage <= 0) throw new BadRequestException('Mức lương phải lớn hơn 0');
     const requestedRole = data.role_offered?.trim() || staff.staff_type;
     let roleOffered: staff_contracts_role;
     // Older clients can submit a staff category as the contract role.
@@ -1553,7 +1563,6 @@ export class TransfersService {
       };
     }
 
-    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: staff.world_id } });
     const offer = await this.prisma.staff_offers.create({
       data: {
         staff_id: staffId,

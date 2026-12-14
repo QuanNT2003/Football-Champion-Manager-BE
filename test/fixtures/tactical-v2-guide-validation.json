@@ -4,6 +4,8 @@
     "ruleset": "2.0.0",
     "hash": "55faaf05f200e90db72cb2025c359ae961182bc3264a9c50e32094a452a7be16",
     "strength": 0.5,
+    "sourceHash": "9b9eaa4f2d61f6f2553d7da4ecbc6c5e7a770c1eda642ad91cdf07daa075f3e0",
+    "guideHash": "40066d8a033593056847a13f2dccd0eaa7cc41439d64a0fd7d5fa3899b51c3f9",
     "suite": "guide",
     "scenario": "normal",
     "samples": 64,
@@ -161,8 +163,6 @@
       }
     ],
     "winRate": 0.70458984375,
-    "elapsedMs": 124099,
-    "sourceHash": "9eb6bffc9bcbc0b14e398efb07d7dbbfb40581af75f92eb2af2f041457072125",
-    "guideHash": "40066d8a033593056847a13f2dccd0eaa7cc41439d64a0fd7d5fa3899b51c3f9"
+    "elapsedMs": 375816
   }
 ]

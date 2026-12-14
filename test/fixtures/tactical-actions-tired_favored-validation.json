@@ -1,0 +1,170 @@
+[
+  {
+    "engine": "2.5.0",
+    "playerFitModel": "position_role_v1",
+    "executionModel": "contextual_actions_v1",
+    "ruleset": "2.0.0",
+    "hash": "55faaf05f200e90db72cb2025c359ae961182bc3264a9c50e32094a452a7be16",
+    "strength": 0.5,
+    "sourceHash": "0413519af4d3f355631212ccb48d85e9b63a5dad14ac70ba0eabce84679c84dc",
+    "guideHash": "40066d8a033593056847a13f2dccd0eaa7cc41439d64a0fd7d5fa3899b51c3f9",
+    "suite": "guide",
+    "scenario": "tired_favored",
+    "samples": 16,
+    "startSeed": 21000,
+    "matches": 512,
+    "wins": 127,
+    "draws": 121,
+    "losses": 264,
+    "goalsFor": 591,
+    "goalsAgainst": 910,
+    "pairs": [
+      {
+        "opponent": "433_ATT",
+        "favored": "4231_WIDE",
+        "wins": 8,
+        "draws": 10,
+        "losses": 14,
+        "goalsFor": 38,
+        "goalsAgainst": 48
+      },
+      {
+        "opponent": "433_DEF",
+        "favored": "4231_WIDE",
+        "wins": 11,
+        "draws": 2,
+        "losses": 19,
+        "goalsFor": 37,
+        "goalsAgainst": 49
+      },
+      {
+        "opponent": "4231_MOD",
+        "favored": "41212_NAR",
+        "wins": 10,
+        "draws": 4,
+        "losses": 18,
+        "goalsFor": 43,
+        "goalsAgainst": 64
+      },
+      {
+        "opponent": "4231_WIDE",
+        "favored": "4321_TREE",
+        "wins": 6,
+        "draws": 7,
+        "losses": 19,
+        "goalsFor": 35,
+        "goalsAgainst": 59
+      },
+      {
+        "opponent": "442_CLASS",
+        "favored": "433_ATT",
+        "wins": 10,
+        "draws": 6,
+        "losses": 16,
+        "goalsFor": 37,
+        "goalsAgainst": 60
+      },
+      {
+        "opponent": "41212_NAR",
+        "favored": "352_WB",
+        "wins": 5,
+        "draws": 10,
+        "losses": 17,
+        "goalsFor": 30,
+        "goalsAgainst": 60
+      },
+      {
+        "opponent": "41212_WIDE",
+        "favored": "4321_TREE",
+        "wins": 5,
+        "draws": 9,
+        "losses": 18,
+        "goalsFor": 30,
+        "goalsAgainst": 55
+      },
+      {
+        "opponent": "4312_NARROW",
+        "favored": "41212_NAR",
+        "wins": 6,
+        "draws": 10,
+        "losses": 16,
+        "goalsFor": 34,
+        "goalsAgainst": 59
+      },
+      {
+        "opponent": "4321_TREE",
+        "favored": "343_FLAT",
+        "wins": 8,
+        "draws": 8,
+        "losses": 16,
+        "goalsFor": 39,
+        "goalsAgainst": 63
+      },
+      {
+        "opponent": "352_WB",
+        "favored": "433_ATT",
+        "wins": 6,
+        "draws": 9,
+        "losses": 17,
+        "goalsFor": 38,
+        "goalsAgainst": 62
+      },
+      {
+        "opponent": "343_FLAT",
+        "favored": "433_DEF",
+        "wins": 9,
+        "draws": 7,
+        "losses": 16,
+        "goalsFor": 37,
+        "goalsAgainst": 50
+      },
+      {
+        "opponent": "3421_XABI",
+        "favored": "4231_WIDE",
+        "wins": 6,
+        "draws": 8,
+        "losses": 18,
+        "goalsFor": 34,
+        "goalsAgainst": 59
+      },
+      {
+        "opponent": "3412_CLASS",
+        "favored": "4321_TREE",
+        "wins": 9,
+        "draws": 8,
+        "losses": 15,
+        "goalsFor": 36,
+        "goalsAgainst": 57
+      },
+      {
+        "opponent": "532_CATENACCIO",
+        "favored": "433_ATT",
+        "wins": 8,
+        "draws": 9,
+        "losses": 15,
+        "goalsFor": 41,
+        "goalsAgainst": 60
+      },
+      {
+        "opponent": "541_BUS",
+        "favored": "41212_NAR",
+        "wins": 9,
+        "draws": 6,
+        "losses": 17,
+        "goalsFor": 38,
+        "goalsAgainst": 59
+      },
+      {
+        "opponent": "523_COUNTER",
+        "favored": "4231_WIDE",
+        "wins": 11,
+        "draws": 8,
+        "losses": 13,
+        "goalsFor": 44,
+        "goalsAgainst": 46
+      }
+    ],
+    "winRate": 0.248046875,
+    "elapsedMs": 36928
+  }
+]

@@ -1,13 +1,16 @@
-import { simulateMatchEngine as simulateLegacy } from './match-engine.legacy';
+import { simulateMatchEngine as simulatePrevious } from './match-engine.v2-4';
 import { effectiveTactic, normalizeInstructions, normalizeTeam, playerRole } from './tactic-normalizer';
 import { matchupEffects, structuralFactor, TacticalState, transitionSpace } from './tactical-matchups';
 import { decidePossession, defensivePolicy, keeperPolicy } from './player-decision-policy';
 import { TACTICAL_RULEBOOK } from './tactical-rulebook';
 import { TACTICAL_RULEBOOK_V2 } from './tactical-rulebook-v2';
 import { tacticalLeverage } from './tactical-dominance';
-import { playerAdjustment, tacticalAdvice } from './coaching-adaptation';
+import { tacticalAdvice } from './coaching-adaptation';
+import { PLAYER_FIT_MODEL, positionAbilityAt, roleExecutionFactor } from './player-suitability';
+import { MATCH_EXECUTION_MODEL, chooseCaptain, chooseContextualShot, contextualPlayerAdjustment, dribbleProbability,
+  offsideProbability, positionDepth, receptionWeight, speedAdvantage, ActionRoute } from './match-action-policy';
 /** Pure, seeded match simulation. Coefficients are game balance defaults, not real-world forecasts. */
-export const MATCH_ENGINE_VERSION = '2.3.0';
+export const MATCH_ENGINE_VERSION = '2.5.0';
 export const MATCH_CARD_RATE = 2 / 3;
 export const USER_CLUB_ATTRIBUTE_BONUS = 14;
 // Strictly below 24 points, including extra time and integer persistence.
@@ -21,6 +24,7 @@ export interface EnginePlayer {
   id: string; name: string; position: string; formationPositionId: string | null;
   role: string; duty: string; started: boolean; shirtNumber: number | null;
   ovr: number; positionAbility: number; isCaptain: boolean;
+  positionAbilities?: Record<string, number>;
   attributes: Partial<Record<AttributeKey, number>>;
   mentality: Record<string, number>;
   traits: Record<string, number | string | null>;
@@ -48,6 +52,8 @@ export interface EngineInput {
   seed: number; home: EngineTeam; away: EngineTeam; rules: EngineRules;
   config?: { userAttributeBonus?: number; injuryRate?: number; homeAdvantage?: number;
     cardRate?: number; // Omitted in old snapshots: preserve their original card probability.
+    playerFitModel?: typeof PLAYER_FIT_MODEL;
+    executionModel?: typeof MATCH_EXECUTION_MODEL;
     tacticalModel?: 'legacy' | 'contextual_v1' | 'contextual_v2'; rulesetVersion?: string; rulesetHash?: string };
 }
 export type MatchPhase = 'FIRST_HALF' | 'SECOND_HALF' | 'EXTRA_FIRST' | 'EXTRA_SECOND' | 'SHOOTOUT';
@@ -153,15 +159,13 @@ function initialStatistics(): TeamStatistics {
 function runtimeTeam(input: EngineTeam): RuntimeTeam {
   if (input.players.filter(p => p.started).length !== 11 || input.players.filter(p => p.started && p.position === 'GK').length !== 1 ||
       new Set(input.players.map(p => p.id)).size !== input.players.length) throw new Error('Invalid match XI');
-  const captainScore = (p: EnginePlayer) => value(p.mentality, 'leadership') * .45 + value(p.mentality, 'determination') * .25 +
-    value(p.mentality, 'loyalty') * .20 + value(p.mentality, 'pressure_handling') * .10;
-  const captain = input.players.filter(p => p.started).sort((a, b) => captainScore(b) - captainScore(a))[0];
-  const hasCaptain = input.players.some(p => p.started && p.isCaptain);
+  const starters = input.players.filter(p => p.started), marked = starters.filter(p => p.isCaptain);
+  const captain = chooseCaptain(marked.length ? marked : starters);
   return {
     input, tactic: effectiveTactic({ ...input.tactic, tempo: clamp(input.tactic.tempo, 0, 100), pressing: clamp(input.tactic.pressing, 0, 100), defensiveLine: clamp(input.tactic.defensiveLine, 0, 100) }, input.instructions || []), coaching: coachingEffects(input), statistics: initialStatistics(), score: 0,
     subWindows: 0, lastSubMinute: -1, changes: 0,
     players: input.players.map(p => ({
-      player: { ...p, isCaptain: p.started && (hasCaptain ? p.isCaptain : p.id === captain.id) },
+      player: { ...p, isCaptain: p.started && p.id === captain.id },
       finalPosition: p.position, formationPositionId: p.formationPositionId, active: p.started, used: p.started, enteredElapsed: p.started ? 0 : null,
       stats: {
         minutes: 0, goals: 0, assists: 0, shots: 0, shotsOnTarget: 0, xG: 0, passes: 0, passesCompleted: 0, keyPasses: 0,
@@ -181,15 +185,21 @@ const isDefender = (p: RuntimePlayer) => ['CB', 'SW', 'LB', 'RB', 'LWB', 'RWB'].
 const isForward = (p: RuntimePlayer) => ['ST', 'SS', 'LW', 'RW', 'LAM', 'RAM', 'AM'].includes(p.finalPosition);
 
 export function simulateMatchEngine(input: EngineInput): EngineResult {
-  // Old snapshots consume exactly the old random stream and keep their original version/output.
-  if (!['contextual_v1', 'contextual_v2'].includes(input.config?.tacticalModel)) return simulateLegacy(input);
+  if (input.config?.executionModel === undefined) return simulatePrevious(input);
+  if (input.config.executionModel !== MATCH_EXECUTION_MODEL || input.config.playerFitModel !== PLAYER_FIT_MODEL || input.config.tacticalModel !== 'contextual_v2') {
+    throw new Error('Unsupported execution model; replay requires the recorded model');
+  }
   const dominance = input.config.tacticalModel === 'contextual_v2';
+  const playerFit = input.config.playerFitModel === PLAYER_FIT_MODEL;
   const rulebook = dominance ? TACTICAL_RULEBOOK_V2 : TACTICAL_RULEBOOK;
   if (input.config.rulesetHash && input.config.rulesetHash !== rulebook.hash ||
       input.config.rulesetVersion && input.config.rulesetVersion !== rulebook.version) {
     throw new Error('Unsupported tactical ruleset; replay requires the recorded ruleset');
   }
   input = { ...input, home: normalizeTeam(input.home), away: normalizeTeam(input.away) };
+  if (playerFit) for (const team of [input.home, input.away]) {
+    team.players = team.players.map(p => ({ ...p, positionAbility: positionAbilityAt(p, p.position) }));
+  }
   if (input.home.id === input.away.id || input.home.players.some(p => input.away.players.some(a => a.id === p.id))) throw new Error('A player or club cannot play both sides');
   const rng = seededRandom(input.seed);
   const home = runtimeTeam(input.home), away = runtimeTeam(input.away);
@@ -202,13 +212,18 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     events.push({ sequence: events.length + 1, minute, addedTime, elapsed, phase, eventType,
       clubId: team?.input.id || null, playerId: player?.player.id || null, relatedPlayerId: related?.player.id || null, data });
   };
+  const executionFits = new WeakMap<EnginePlayer, number>();
+  const roleExecution = (p: EnginePlayer) => {
+    if (!executionFits.has(p)) executionFits.set(p, roleExecutionFactor(p));
+    return executionFits.get(p);
+  };
   const attr = (p: RuntimePlayer, key: AttributeKey, team: RuntimeTeam) => {
     const raw = value(p.player.attributes, key, p.player.ovr);
     const physical = .65 + p.stats.fitnessEnd / 100 * .22 + value(p.player.status, 'condition') / 100 * .08 + (100 - p.stats.fatigueEnd) / 100 * .05;
     const mentality = (.92 + (value(p.player.status, 'morale') + value(p.player.status, 'form') + value(p.player.status, 'sharpness')) / 300 * .12) *
       (1 + (value(p.player.mentality, 'professionalism') - 50) / 4000);
     const fit = .72 + clamp(p.player.positionAbility, 0, 100) / 100 * .28;
-    return (raw + (team.input.hasUser ? bonus : 0)) * physical * mentality * fit;
+    return (raw + (team.input.hasUser ? bonus : 0)) * physical * mentality * fit * roleExecution(p.player);
   };
   const skill = (p: RuntimePlayer, keys: AttributeKey[], team: RuntimeTeam) => average(keys.map(k => attr(p, k, team)));
   // A tick's three possessions share a shape. Rebuild after adaptation/substitution/red cards on the next tick.
@@ -216,7 +231,8 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
   const tacticalState = (team: RuntimeTeam): TacticalState => {
     const cached = stateCache.get(team);
     if (cached?.elapsed === elapsed) return cached.state;
-    const state = { ...team.input, tactic: team.tactic, players: active(team).map(p => ({ ...p.player, position: p.finalPosition })) };
+    const state = { ...team.input, tactic: team.tactic, players: active(team).map(p => ({ ...p.player, position: p.finalPosition,
+      status: { ...p.player.status, fitness: p.stats.fitnessEnd } })) };
     stateCache.set(team, { elapsed, state }); return state;
   };
   const directives = (team: RuntimeTeam, p?: RuntimePlayer) => normalizeInstructions([...(team.input.instructions || []), ...(p?.player.instructions || [])]);
@@ -228,7 +244,9 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
   };
   const coachFactor = (n: number) => .92 + n / 100 * .20;
   const roleFactor = (p: RuntimePlayer, mode: 'attack' | 'defense' | 'control') => {
-    const role = `${p.player.role} ${p.player.traits.primary_style || ''} ${p.player.traits.secondary_style || ''}`.toUpperCase();
+    // Assigned responsibilities own the bonus in v2.4; an unrelated natural style cannot add another one.
+    const role = (playerFit ? (p.player.role === 'STANDARD' ? String(p.player.traits.primary_style || '') : p.player.role)
+      : `${p.player.role} ${p.player.traits.primary_style || ''} ${p.player.traits.secondary_style || ''}`).toUpperCase();
     const attack = /POACHER|ADVANCED_FORWARD|TARGET_MAN|INSIDE_FORWARD|WINGER|SHADOW_STRIKER/.test(role);
     const control = /PLAYMAKER|REGISTA|FALSE_NINE|FALSE_9|BOX_TO_BOX|MEZZALA/.test(role);
     const defense = /ANCHOR|BALL_WINNING|STOPPER|COVER|DEFENSIVE|SWEEPER/.test(role);
@@ -274,8 +292,14 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     let roll = rng() * weights.reduce((a, b) => a + b, 0);
     return players.find((p, i) => (roll -= weights[i]) < 0) || players[players.length - 1];
   };
-  const remove = (p: RuntimePlayer) => {
-    p.active = false; p.stats.leftMinute = minute;
+  const ensureCaptain = (team: RuntimeTeam) => {
+    const players = active(team), marked = players.filter(p => p.player.isCaptain);
+    const captain = chooseCaptain((marked.length ? marked : players).map(p => p.player));
+    for (const p of team.players) p.player.isCaptain = p.active && p.player.id === captain?.id;
+  };
+  const remove = (team: RuntimeTeam, p: RuntimePlayer, reassign = true) => {
+    p.active = false; p.stats.leftMinute = minute; p.player.isCaptain = false;
+    if (reassign) ensureCaptain(team);
   };
   const substitute = (team: RuntimeTeam, outgoing: RuntimePlayer, forced = false) => {
     const extra = phase.startsWith('EXTRA');
@@ -284,21 +308,28 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     let bench = team.players.filter(p => !p.used && !p.stats.injured &&
       (outgoing.finalPosition === 'GK' ? p.player.position === 'GK' : p.player.position !== 'GK'));
     if (!bench.length) return false;
-    bench = bench.sort((a, b) => (b.player.position === outgoing.finalPosition ? 100 : 0) + b.player.ovr + b.stats.fitnessEnd / 10 -
-      (a.player.position === outgoing.finalPosition ? 100 : 0) - a.player.ovr - a.stats.fitnessEnd / 10);
+    if (playerFit) {
+      const suitability = (p: RuntimePlayer) => {
+        const assigned = { ...p.player, role: outgoing.player.role, duty: outgoing.player.duty };
+        const fit = .72 + positionAbilityAt(p.player, outgoing.finalPosition) / 100 * .28;
+        return p.player.ovr * fit * roleExecutionFactor(assigned) * (.65 + p.stats.fitnessEnd / 100 * .35);
+      };
+      bench.sort((a, b) => suitability(b) - suitability(a) || a.player.id.localeCompare(b.player.id));
+    } else {
+      bench = bench.sort((a, b) => (b.player.position === outgoing.finalPosition ? 100 : 0) + b.player.ovr + b.stats.fitnessEnd / 10 -
+        (a.player.position === outgoing.finalPosition ? 100 : 0) - a.player.ovr - a.stats.fitnessEnd / 10);
+    }
     const incoming = bench[0];
-    remove(outgoing);
+    remove(team, outgoing, false);
     incoming.active = true; incoming.used = true; incoming.enteredElapsed = elapsed;
     incoming.stats.enteredMinute = minute;
     incoming.finalPosition = outgoing.finalPosition; incoming.formationPositionId = outgoing.formationPositionId;
     incoming.player = { ...incoming.player, role: outgoing.player.role, duty: outgoing.player.duty,
       coordinates: outgoing.player.coordinates, instructions: [...outgoing.player.instructions],
-      positionAbility: incoming.player.position === outgoing.finalPosition ? incoming.player.positionAbility : 55 };
-    if (outgoing.player.isCaptain) {
-      outgoing.player.isCaptain = false;
-      const captain = [...active(team)].sort((a, b) => value(b.player.mentality, 'leadership') - value(a.player.mentality, 'leadership'))[0];
-      if (captain) captain.player.isCaptain = true;
-    }
+      positionAbility: playerFit ? positionAbilityAt(incoming.player, outgoing.finalPosition)
+        : incoming.player.position === outgoing.finalPosition ? incoming.player.positionAbility : 55,
+      ...(playerFit ? { position: outgoing.finalPosition } : {}) };
+    ensureCaptain(team);
     team.statistics.substitutions++;
     if (team.lastSubMinute !== minute && minute !== 45) team.subWindows++;
     team.lastSubMinute = minute;
@@ -322,7 +353,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     if (minute >= (readQuality >= .75 ? 45 : 60) && (dominance ? problem.pressure.total > .25 : problem.total > .025) && rng() < readQuality) {
       Object.assign(team.tactic, tacticalAdvice(team.tactic, problem,
         team.statistics.passesCompleted / Math.max(1, team.statistics.passes)));
-      const adjustment = playerAdjustment(tacticalState(team).players, problem);
+      const adjustment = contextualPlayerAdjustment(tacticalState(team).players, problem);
       if (adjustment) {
         adjusted = active(team).find(p => p.player.id === adjustment.id);
         if (adjusted) adjusted.player = { ...adjusted.player, role: adjustment.role, duty: adjustment.duty };
@@ -340,28 +371,35 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
         ...(adjusted ? { role: adjusted.player.role, duty: adjusted.player.duty } : {}), ...(instructionChanged ? { instruction: 'WING_PLAY' } : {}) });
     }
   };
-  const shot = (team: RuntimeTeam, opponent: RuntimeTeam, passer?: RuntimePlayer, setPiece = false, route = 'CENTRE') => {
+  const shot = (team: RuntimeTeam, opponent: RuntimeTeam, passer?: RuntimePlayer, setPiece = false, route: ActionRoute = 'CENTRE',
+    receiver?: RuntimePlayer, dribbled = false) => {
     const attackers = outfield(team);
-    const shooter = choose(attackers, p => skill(p, ['fin', 'otb', 'acc'], team) * (isForward(p) ? 2.6 : isDefender(p) ? .3 : 1) *
+    const shooter = receiver || choose(attackers, p => skill(p, ['fin', 'otb', 'acc'], team) * (isForward(p) ? 2.6 : isDefender(p) ? .3 : 1) *
       (has(p, 'cuts_inside') || has(p, 'SHOOT_ON_SIGHT') ? 1.25 : 1) * roleFactor(p, 'attack') * playerRole(p.player).shoot *
       (route === 'WIDE' ? playerRole(p.player).aerial : playerRole(p.player).run));
     const keeper = active(opponent).find(p => p.finalPosition === 'GK');
     const defender = choose(outfield(opponent), p => skill(p, ['pos', 'mar', 'tac'], opponent) * (isDefender(p) ? 2 : .6));
-    const long = has(shooter, 'shoots_distance') || has(shooter, 'SHOOT_ON_SIGHT');
-    const cross = !long && (setPiece || passer && (route === 'WIDE' || has(passer, 'hugs_touchline') || has(passer, 'switches_play') || has(passer, 'HIT_EARLY_CROSSES')) && rng() < .5);
-    const shootKeys: AttributeKey[] = cross ? ['hea', 'jum', 'str'] : long ? ['lsh', 'tec', 'bal'] : ['fin', 'cmp', 'tec'];
+    const plan = chooseContextualShot({ ...shooter.player, instructions: directives(team, shooter) }, {
+      route, setPiece, dribbled, delivered: !!receiver && !!passer && passer !== shooter,
+      tempo: team.tactic.tempo, passingStyle: team.tactic.passingStyle,
+      earlyCross: !!passer && has(passer, 'HIT_EARLY_CROSSES') &&
+        (route === 'WIDE' || Math.abs((passer.player.coordinates?.x ?? 50) - 50) >= 25),
+    }, rng);
+    const long = plan.long, cross = plan.header;
+    const shootKeys: AttributeKey[] = cross ? ['hea', 'jum', 'str'] : long ? ['lsh', 'tec', 'bal']
+      : plan.firstTime ? ['fin', 'cmp', 'tec', 'fir'] : ['fin', 'cmp', 'tec'];
     const finishing = skill(shooter, shootKeys, team) * roleFactor(shooter, 'attack');
     const keeperBehaviour = keeper ? keeperPolicy(keeper.player, cross, route).stopping : 1;
     const goalkeeping = keeper ? skill(keeper, cross ? ['gk_aer', 'gk_han', 'jum'] : ['gk_ref', 'gk_ooo', 'agi'], opponent) * coachFactor(opponent.coaching.goalkeeping) * keeperBehaviour : 12;
     const defense = skill(defender, ['mar', 'pos', 'str'], opponent);
-    const openSpace = (opponent.tactic.defensiveLine - 50) / 1000 + (has(shooter, 'beats_offside') ? .025 : 0);
+    const openSpace = (opponent.tactic.defensiveLine - 50) / 1000;
     const patient = directives(team, passer).includes('WORK_BALL_INTO_BOX');
     const xG = clamp((long ? .055 : cross ? .105 : .14) + (finishing - defense) / 650 + openSpace +
-      (has(shooter, 'first_time_shots') ? .01 : 0) + (patient ? .012 : 0), .02, .48);
+      (plan.firstTime ? .01 : 0) + (patient ? .012 : 0), .02, .48);
     shooter.stats.shots++; shooter.stats.xG += xG;
     team.statistics.shots++; team.statistics.xG += xG;
     if (passer && passer !== shooter) passer.stats.keyPasses++;
-    const metadata = { xG: round(xG), shotType: cross ? 'HEADER' : long ? 'LONG_RANGE' : has(shooter, 'places_shots') ? 'PLACED' : 'OPEN_PLAY' };
+    const metadata = { xG: round(xG), shotType: plan.shotType, firstTime: plan.firstTime };
     if (rng() < clamp(.11 + (defense - finishing) / 700, .03, .25)) {
       team.statistics.shotsBlocked++; defender.stats.tackles++; defender.stats.tacklesWon++;
       opponent.statistics.tackles++; opponent.statistics.tacklesWon++;
@@ -369,7 +407,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
       if (rng() < .45) { team.statistics.corners++; emit('CORNER', team, shooter); }
       return;
     }
-    const onTarget = clamp(.48 + (finishing - 50) / 300 + (has(shooter, 'places_shots') ? .05 : 0), .25, .78);
+    const onTarget = clamp(.48 + (finishing - 50) / 300 + (plan.placed ? .05 : 0), .25, .78);
     if (rng() >= onTarget) { emit('SHOT_OFF_TARGET', team, shooter, undefined, metadata); return; }
     shooter.stats.shotsOnTarget++; team.statistics.shotsOnTarget++;
     const pressure = .90 + value(shooter.player.mentality, 'pressure_handling') / 500;
@@ -411,26 +449,38 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const ownMatchup = currentMatchup(team, opponent);
     const oppMatchup = currentMatchup(opponent, team);
     const leverage = tacticalLeverage(ownMatchup, oppMatchup, rulebook, decision.route);
+    const receiver = choose(outfield(team).filter(p => p !== passer), p =>
+      skill(p, ['fin', 'otb', 'acc'], team) * (isForward(p) ? 2.6 : isDefender(p) ? .3 : 1) *
+      (has(p, 'cuts_inside') || has(p, 'SHOOT_ON_SIGHT') ? 1.25 : 1) * roleFactor(p, 'attack') * playerRole(p.player).shoot *
+      (decision.route === 'WIDE' ? playerRole(p.player).aerial : playerRole(p.player).run) * receptionWeight(p.player, decision.route));
     const completion = clamp(.83 + (passSkill - pressing) / 350 + (team.tactic.passingStyle === 'SHORT' ? .035 : direct ? -.06 : 0) -
       (risky ? .045 : 0) - (team.tactic.tempo - 50) / 1400 + (value(passer.player.mentality, 'adaptability') - 50) / 4000 +
       decision.completion + (dominance ? leverage.completion : -ownMatchup.buildup * .3), .50, .97);
     const passes = 1 + Math.floor(rng() * (direct ? 2 : 4));
     passer.stats.passes += passes; team.statistics.passes += passes;
     const completed = rng() < completion;
-    const accurate = completed ? passes : passes - 1;
+    const offsideRate = offsideProbability(receiver.player, { route: decision.route, defensiveLine: opponent.tactic.defensiveLine,
+      offsideTrap: defensiveInstructions.includes('OFFSIDE_TRAP'), passerDepth: positionDepth(passer.player) });
+    const offside = completed && offsideRate > 0 && rng() < offsideRate;
+    const accurate = completed && !offside ? passes : passes - 1;
     passer.stats.passesCompleted += accurate; team.statistics.passesCompleted += accurate;
+    if (offside) {
+      team.statistics.offsides++; emit('OFFSIDE', team, receiver, passer, { route: decision.route }); return;
+    }
     if (!completed) {
       defender.stats.interceptions++;
       emit('INTERCEPTION', opponent, defender, passer, { passes: accurate });
       return;
     }
-    emit('PASS_COMPLETED', team, passer, undefined, { passes });
-    if (rng() < decision.dribbleChance) {
-      const dribbler = choose(outfield(team), p => skill(p, ['dri', 'agi', 'pac'], team) * (isForward(p) ? 2 : .7));
+    emit('PASS_COMPLETED', team, passer, receiver, { passes, route: decision.route });
+    let dribbled = false;
+    if (rng() < dribbleProbability(receiver.player, directives(team, receiver).includes('WORK_BALL_INTO_BOX'))) {
+      const dribbler = receiver;
       dribbler.stats.dribbles++; defender.stats.tackles++; opponent.statistics.tackles++;
-      if (rng() < clamp(.5 + (skill(dribbler, ['dri', 'agi', 'bal', 'acc'], team) - skill(defender, ['tac', 'str', 'agi'], opponent)) / 160 +
-          defensivePolicy(defensiveInstructions).duelAdjustment, .18, .85)) {
-        dribbler.stats.dribblesWon++; emit('DRIBBLE', team, dribbler, defender);
+      if (rng() < clamp(.5 + (skill(dribbler, ['dri', 'agi', 'bal'], team) - skill(defender, ['tac', 'str', 'agi'], opponent)) / 160 +
+          defensivePolicy(defensiveInstructions).duelAdjustment + speedAdvantage(skill(dribbler, ['pac', 'acc'], team),
+            skill(defender, ['pac', 'acc'], opponent), decision.route), .18, .85)) {
+        dribbled = true; dribbler.stats.dribblesWon++; emit('DRIBBLE', team, dribbler, defender);
       } else {
         defender.stats.tacklesWon++; opponent.statistics.tacklesWon++;
         emit('TACKLE', opponent, defender, dribbler); return;
@@ -444,17 +494,14 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
       ownMatchup.byAxis.BETWEEN_LINES * (decision.route !== 'WIDE' ? 1 : .4);
     const chance = clamp(.105 * Math.pow(power(team, 'attack') / power(opponent, 'defense'), 1.25) *
       (dominance ? leverage.opportunity : 1 - progressionPenalty - creationPenalty) / (1 - defensiveExposure) * (risky ? 1.18 : 1) *
-      decision.shootFactor * (1 - routePenalty), .025, .30);
+      decision.shootFactor * (1 - routePenalty) * (decision.route === 'SPACE' && !dribbled ?
+        1 + speedAdvantage(skill(receiver, ['pac', 'acc'], team), skill(defender, ['pac', 'acc'], opponent), 'SPACE') : 1), .025, .30);
     if (rng() < chance) {
-      if (rng() < clamp(.03 + opponent.tactic.defensiveLine / 1300 - (has(passer, 'beats_offside') ? .02 : 0) +
-          defensivePolicy(defensiveInstructions).offsideBonus, .01, .12)) {
-        team.statistics.offsides++; emit('OFFSIDE', team, passer); return;
-      }
       // Crossing quality changes the chance to create a shot for wide attacks.
       if (decision.route === 'WIDE' || has(passer, 'hugs_touchline') || has(passer, 'switches_play') || has(passer, 'OVERLAP_WINGS')) {
         if (rng() > clamp(.65 + (skill(passer, ['cro', 'tec'], team) - power(opponent, 'defense')) / 200, .3, .9)) return;
       }
-      shot(team, opponent, passer, false, decision.route);
+      shot(team, opponent, passer, false, decision.route, receiver, dribbled);
     }
   };
   const foul = () => {
@@ -469,10 +516,10 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const cardChance = clamp(.24 + aggression + (50 - value(player.player.mentality, 'temperament')) / 500 - (team.coaching.discipline - 50) / 700, .08, .5);
     if (rng() < cardChance * clamp(input.config?.cardRate ?? 1, 0, 1)) {
       if (rng() < .035 + aggression / 5) {
-        player.stats.redCards = 1; team.statistics.redCards++; remove(player); emit('RED_CARD', team, player);
+        player.stats.redCards = 1; team.statistics.redCards++; remove(team, player); emit('RED_CARD', team, player);
       } else {
         player.stats.yellowCards++; team.statistics.yellowCards++; emit('YELLOW_CARD', team, player);
-        if (player.stats.yellowCards === 2) { player.stats.redCards = 1; team.statistics.redCards++; remove(player); emit('SECOND_YELLOW_RED', team, player); }
+        if (player.stats.yellowCards === 2) { player.stats.redCards = 1; team.statistics.redCards++; remove(team, player); emit('SECOND_YELLOW_RED', team, player); }
       }
     }
     if (rng() < .015) {
@@ -519,7 +566,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
         team.statistics.injuries++;
         emit('INJURY', team, candidate, undefined, { days: candidate.stats.injuryDays });
         if (!substitute(team, candidate, true)) {
-          remove(candidate);
+          remove(team, candidate);
           if (candidate.finalPosition === 'GK' && active(team).length) {
             const emergency = [...active(team)].sort((a, b) => skill(b, ['gk_ref', 'gk_han'], team) - skill(a, ['gk_ref', 'gk_han'], team))[0];
             emergency.finalPosition = 'GK'; emergency.formationPositionId = candidate.formationPositionId;
@@ -640,7 +687,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
   // Correct rounding residual so displayed possession is exactly 100%.
   awayResult.statistics.possession = round(100 - homeResult.statistics.possession);
   const motm = [...homeResult.players, ...awayResult.players].filter(p => p.stats.minutes > 0).sort((a, b) => b.stats.rating - a.stats.rating || b.stats.goals - a.stats.goals || a.player.id.localeCompare(b.player.id))[0];
-  return { version: dominance ? MATCH_ENGINE_VERSION : '2.2.0', seed: input.seed, duration: elapsed,
+  return { version: MATCH_ENGINE_VERSION, seed: input.seed, duration: elapsed,
     homeScore: home.score, awayScore: away.score, homeRegularScore: regularHome, awayRegularScore: regularAway,
     homeExtraScore: extraHome, awayExtraScore: extraAway, homePenaltyScore: penaltyHome, awayPenaltyScore: penaltyAway,
     resultType, winnerClubId, aggregateHome, aggregateAway, motmPlayerId: motm.player.id,

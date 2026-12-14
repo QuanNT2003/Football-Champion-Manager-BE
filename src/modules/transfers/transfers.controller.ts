@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   ForbiddenException,
@@ -40,6 +41,8 @@ export class TransfersController {
   }
 
   @Get('market')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
   @ApiOperation({ summary: 'Xem danh sách cầu thủ trên thị trường chuyển nhượng/cho mượn/tự do' })
   @ApiQuery({ name: 'page', required: false, example: 1 })
   @ApiQuery({ name: 'limit', required: false, example: 20 })
@@ -56,6 +59,7 @@ export class TransfersController {
   @ApiQuery({ name: 'search', required: false })
   @ApiQuery({ name: 'position', required: false })
   async getMarket(
+    @CurrentUser() user: AuthUser,
     @Query('page') page: number = 1,
     @Query('limit') limit: number = 20,
     @Query('status') status?: 'ALL' | 'FREE' | 'LOAN' | 'TRANSFER',
@@ -71,6 +75,10 @@ export class TransfersController {
     @Query('search') search?: string,
     @Query('position') position?: string,
   ) {
+    if (!user.clubId) {
+      throw new BadRequestException('Bạn cần quản lý một CLB để xem thị trường chuyển nhượng');
+    }
+
     return this.transfersService.getMarket({
       page: parseOptionalNumber(page) || 1,
       limit: parseOptionalNumber(limit) || 20,
@@ -86,7 +94,7 @@ export class TransfersController {
       attributes,
       search: search && search.trim() ? search.trim() : undefined,
       position: position && position !== 'ALL' ? position : undefined,
-    });
+    }, BigInt(user.clubId));
   }
 
   @Post('offers')

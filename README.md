@@ -304,6 +304,28 @@ Kiểm thử: `npm run test:scheduling`.
 
 ---
 
+## Hợp đồng tự do cuối ngày
+
+Cron chuyển ngày hiện có chạy lúc `00:00 UTC` (`0 0 * * *`, tức 07:00 Việt Nam)
+cho từng thế giới có mùa giải đang hoạt động. Trước khi chuyển ngày, hệ thống xét
+offer `PENDING` của cầu thủ không có CLB và staff không có hợp đồng `ACTIVE`,
+trong các ngày mở cửa chuyển nhượng (1–2, 18–19). Ngày 2 và 19 vẫn được xét
+trước khi thị trường đóng. Thao tác chuyển ngày thủ công cũng dùng cùng luồng này.
+
+Ưu tiên lương cao nhất, sau đó danh tiếng CLB, sau đó thời điểm gửi và ID offer.
+Offer thắng được `ACCEPTED`, tạo hợp đồng; các offer còn lại bị `REJECTED`.
+Cầu thủ tự do có phí chuyển nhượng bằng 0. Staff được giữ nguyên vai trò, lương,
+thời hạn và phí lót tay trong offer; nếu CLB không đủ tiền lót tay thì xét offer kế tiếp.
+Hợp đồng và kết quả offer được ghi trong cùng transaction với chuyển ngày.
+
+Trước khi chạy backend mới trên database hiện có, áp dụng
+`prisma/patches/20261213_free_agent_offers.sql` và
+`prisma/patches/20261214_transfer_market_world_scope.sql`, sau đó chạy
+`npm run prisma:generate`. Bản vá đầu cho phép CLB bán là `NULL` trong offer
+và lịch sử của cầu thủ tự do. Bản vá thứ hai thêm index phục vụ truy vấn thị
+trường trong từng thế giới.
+Kiểm thử: `npm run test:transfers`.
+
 ## 📖 Swagger API Documentation
 
 Sau khi khởi động server, truy cập tài liệu API tương tác tại:

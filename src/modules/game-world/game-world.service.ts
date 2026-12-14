@@ -4,6 +4,7 @@ import { PrismaService } from '@/prisma/prisma.service';
 import { CompetitionsService } from '../competitions/competitions.service';
 import { GAME_TIME_ZONE } from '@/common/match-schedule';
 import { settleDailyFinances } from '../finances/operating-costs';
+import { FreeAgentTransfersService } from '../transfers/free-agent-transfers.service';
 
 @Injectable()
 export class GameWorldService implements OnApplicationBootstrap {
@@ -12,6 +13,7 @@ export class GameWorldService implements OnApplicationBootstrap {
   constructor(
     private readonly prisma: PrismaService,
     private readonly competitionsService: CompetitionsService,
+    private readonly freeAgentTransfers: FreeAgentTransfersService,
   ) {}
 
   /**
@@ -29,7 +31,16 @@ export class GameWorldService implements OnApplicationBootstrap {
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT, { timeZone: GAME_TIME_ZONE })
   async handleAutomaticMidnightCycle() {
     this.logger.log('Online Game Server: Tự động chạy chu kỳ chuyển ngày nửa đêm (Midnight Cycle)...');
-    await this.advanceDay(1n);
+    const worlds = await this.prisma.seasons.findMany({
+      where: { status: 'ACTIVE' }, select: { world_id: true }, distinct: ['world_id'],
+    });
+    for (const { world_id } of worlds) {
+      try {
+        await this.advanceDay(world_id);
+      } catch (error) {
+        this.logger.error(`Không thể chuyển ngày cho thế giới ${world_id}`, error);
+      }
+    }
   }
 
   /**
@@ -180,6 +191,8 @@ export class GameWorldService implements OnApplicationBootstrap {
           },
         });
         if (!advanced.count) throw new ConflictException('Ngày game đã được xử lý bởi một yêu cầu khác');
+        // Settle the ending day, including Day 2/19, before closing the window.
+        await this.freeAgentTransfers.settleDay(tx, worldId);
         await tx.$executeRaw`
         UPDATE server_timeline 
         SET season_day = ${nextDay},
@@ -196,8 +209,12 @@ export class GameWorldService implements OnApplicationBootstrap {
       if (!isTransferWindowOpen) {
         try {
           await this.prisma.transfer_offers.updateMany({
-            where: { status: 'PENDING' },
+            where: { status: 'PENDING', players: { world_id: worldId } },
             data: { status: 'CANCELLED' },
+          });
+          await this.prisma.staff_offers.updateMany({
+            where: { status: 'PENDING', staff: { world_id: worldId } },
+            data: { status: 'CANCELLED', updated_at: new Date() },
           });
         } catch (err) {
           this.logger.warn('Lỗi khi tự động hủy các offer pending khi đóng cửa thị trường:', err);

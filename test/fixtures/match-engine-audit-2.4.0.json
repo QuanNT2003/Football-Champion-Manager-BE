@@ -1,0 +1,219 @@
+{
+  "engine": "2.4.0",
+  "sourceHash": "9b9eaa4f2d61f6f2553d7da4ecbc6c5e7a770c1eda642ad91cdf07daa075f3e0",
+  "samples": 8,
+  "method": "Paired same-seed contrasts, one attribute at a time, all home players 10 vs 90; observed changes are not balance/monotonicity proof.",
+  "attributes": {
+    "pac": {
+      "changed": 0,
+      "samples": 8
+    },
+    "acc": {
+      "changed": 8,
+      "samples": 8
+    },
+    "sta": {
+      "changed": 8,
+      "samples": 8
+    },
+    "str": {
+      "changed": 8,
+      "samples": 8
+    },
+    "agi": {
+      "changed": 7,
+      "samples": 8
+    },
+    "bal": {
+      "changed": 6,
+      "samples": 8
+    },
+    "jum": {
+      "changed": 7,
+      "samples": 8
+    },
+    "fin": {
+      "changed": 8,
+      "samples": 8
+    },
+    "lsh": {
+      "changed": 0,
+      "samples": 8
+    },
+    "hea": {
+      "changed": 7,
+      "samples": 8
+    },
+    "dri": {
+      "changed": 6,
+      "samples": 8
+    },
+    "fir": {
+      "changed": 8,
+      "samples": 8
+    },
+    "pas": {
+      "changed": 8,
+      "samples": 8
+    },
+    "cro": {
+      "changed": 4,
+      "samples": 8
+    },
+    "tec": {
+      "changed": 8,
+      "samples": 8
+    },
+    "tac": {
+      "changed": 8,
+      "samples": 8
+    },
+    "mar": {
+      "changed": 8,
+      "samples": 8
+    },
+    "vis": {
+      "changed": 8,
+      "samples": 8
+    },
+    "dec": {
+      "changed": 8,
+      "samples": 8
+    },
+    "cmp": {
+      "changed": 8,
+      "samples": 8
+    },
+    "pos": {
+      "changed": 8,
+      "samples": 8
+    },
+    "otb": {
+      "changed": 8,
+      "samples": 8
+    },
+    "wor": {
+      "changed": 8,
+      "samples": 8
+    },
+    "gk_ref": {
+      "changed": 2,
+      "samples": 8
+    },
+    "gk_han": {
+      "changed": 0,
+      "samples": 8
+    },
+    "gk_aer": {
+      "changed": 0,
+      "samples": 8
+    },
+    "gk_ooo": {
+      "changed": 2,
+      "samples": 8
+    },
+    "gk_kic": {
+      "changed": 7,
+      "samples": 8
+    }
+  },
+  "probes": {
+    "styleProfiles": {
+      "naturalStyles": 36,
+      "explicitProfiles": 23,
+      "withoutOwnProfile": [
+        "WIDE_TARGET_FORWARD",
+        "ENGANCHE",
+        "TREQUARTISTA",
+        "REGISTA",
+        "ROAMING_PLAYMAKER",
+        "SEGUNDO_VOLANTE",
+        "CARRILERO",
+        "HALF_BACK",
+        "DEFENSIVE_WINGER",
+        "INSIDE_FORWARD",
+        "RAUMDEUTER",
+        "OVERLAPPING_CB",
+        "INVERTED_FULLBACK"
+      ],
+      "neutralFallback": [
+        "WIDE_TARGET_FORWARD",
+        "ENGANCHE",
+        "TREQUARTISTA",
+        "REGISTA",
+        "ROAMING_PLAYMAKER",
+        "SEGUNDO_VOLANTE",
+        "CARRILERO",
+        "HALF_BACK",
+        "DEFENSIVE_WINGER",
+        "INSIDE_FORWARD",
+        "RAUMDEUTER",
+        "OVERLAPPING_CB",
+        "INVERTED_FULLBACK"
+      ]
+    },
+    "shootsDistance": {
+      "baseline": [
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "HEADER",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY",
+        "OPEN_PLAY"
+      ],
+      "traitEnabled": [
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE",
+        "LONG_RANGE"
+      ]
+    },
+    "coachRoleChoice": {
+      "poorFirst": {
+        "id": "poor-creator",
+        "role": "FALSE_NINE",
+        "duty": "SUPPORT"
+      },
+      "goodFirst": {
+        "id": "good-creator",
+        "role": "FALSE_NINE",
+        "duty": "SUPPORT"
+      }
+    },
+    "unsnapshottedProperties": {
+      "sameOutcomes": true
+    },
+    "greed": {
+      "sameOutcomes": true,
+      "interpretation": "Expected: a financial personality trait should not directly increase match skill."
+    },
+    "dismissedCaptain": {
+      "seed": 1,
+      "captainId": "102",
+      "dismissalType": "SECOND_YELLOW_RED",
+      "elapsed": 88,
+      "duration": 93,
+      "activeCaptainIdsAtEnd": []
+    }
+  }
+}
