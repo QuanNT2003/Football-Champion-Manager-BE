@@ -67,7 +67,7 @@ function byQuality(a: LineupPlayer, b: LineupPlayer) {
 
 /** Preserve available starters first; fill gaps by position, then quality. */
 export function selectMatchLineup(
-  slots: FormationSlot[], candidates: LineupPlayer[], saved: SavedPosition[],
+  slots: FormationSlot[], candidates: LineupPlayer[], saved: SavedPosition[], requireFullLineup = true,
 ): PreparedPosition[] {
   if (slots.length !== 11 || slots.filter(s => s.positions.code === 'GK').length !== 1) {
     throw new BadRequestException('Sơ đồ phải có 11 vị trí và đúng một thủ môn');
@@ -104,7 +104,7 @@ export function selectMatchLineup(
   };
   for (const position of missing) assign(position, true);
   for (const position of missing.filter(p => !p.player)) assign(position, false);
-  if (result.some(p => !p.player)) {
+  if (requireFullLineup && result.some(p => !p.player)) {
     throw new BadRequestException('Không đủ 11 cầu thủ đủ điều kiện và thủ môn để thi đấu');
   }
 

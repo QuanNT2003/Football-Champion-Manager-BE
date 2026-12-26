@@ -1,6 +1,6 @@
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
-import { staff_contracts_role, staff_role_attributes_staff_type, staff_staff_type } from '@prisma/client';
+import { staff_contracts_role, staff_contracts_squad_type, staff_role_attributes_staff_type, staff_staff_type } from '@prisma/client';
 import { calculateDynamicOvr } from '../players/players.service';
 
 import { GetMarketFilterDto } from './dto';
@@ -12,6 +12,11 @@ const defaultStaffRoles: Record<staff_staff_type, staff_contracts_role> = {
   DIRECTOR: 'YOUTH_DIRECTOR',
 };
 const staffContractRoles = new Set<string>(Object.values(staff_contracts_role));
+// These positions are single-seat roles within each club and squad.
+const isSingleSeatStaffRole = (role: staff_contracts_role) =>
+  role.startsWith('HEAD_') || role.endsWith('_DIRECTOR');
+const staffRoleSquadType = (role: staff_contracts_role): staff_contracts_squad_type =>
+  role === 'HEAD_COACH_YOUTH' || role === 'ASSISTANT_COACH_YOUTH' ? 'YOUTH_U21' : 'FIRST_TEAM';
 
 export const PLAYER_ATTR_COL_MAP: Record<string, string> = {
   '1': 'pac', 'pac': 'pac',
@@ -1255,7 +1260,7 @@ export class TransfersService {
           status: 'ACTIVE',
           OR: [
             { staff_id: staffId },
-            ...(role === 'HEAD_COACH' ? [{ club_id: clubId, role: 'HEAD_COACH' as const }] : []),
+            ...(isSingleSeatStaffRole(role) ? [{ club_id: clubId, role, squad_type: 'FIRST_TEAM' as const }] : []),
           ],
         },
         data: {
@@ -1310,7 +1315,7 @@ export class TransfersService {
               select: { id: true, name: true, logo_url: true },
             },
           },
-          orderBy: { start_date: 'desc' },
+          orderBy: [{ start_date: 'desc' }, { id: 'desc' }],
         },
       },
     });
@@ -1368,7 +1373,9 @@ export class TransfersService {
     const timeline = await this.prisma.server_timeline.findFirst();
     const currentSeasonNumber = timeline?.season_number || 1;
 
-    const currentContract = staff.staff_contracts.find((c) => c.status === 'ACTIVE') || null;
+    const currentContract = staff.staff_contracts
+      .filter((c) => c.status === 'ACTIVE')
+      .sort((a, b) => Number(b.id - a.id))[0] || null;
     const contractEndSeason = currentContract?.end_season_id ? Number(currentContract.end_season_id) : currentSeasonNumber;
     const remainingSeasons = currentContract ? Math.max(0, contractEndSeason - currentSeasonNumber) : 0;
 
@@ -1539,6 +1546,31 @@ export class TransfersService {
         status: 'PENDING',
       },
     });
+
+    // A pending offer reserves a single-seat head/director role so two managers
+    // cannot simultaneously negotiate for the same slot.
+    if (isSingleSeatStaffRole(roleOffered)) {
+      const occupied = await this.prisma.staff_contracts.findFirst({
+        where: { club_id: clubId, role: roleOffered, status: 'ACTIVE', staff_id: { not: staffId } },
+        select: { id: true },
+      });
+      if (occupied) {
+        throw new BadRequestException({ code: 'STAFF_ROLE_SLOT_OCCUPIED' });
+      }
+
+      const reserved = await this.prisma.staff_offers.findFirst({
+        where: {
+          club_id: clubId,
+          role_offered: roleOffered,
+          status: 'PENDING',
+          staff_id: { not: staffId },
+        },
+        select: { id: true },
+      });
+      if (reserved) {
+        throw new BadRequestException({ code: 'STAFF_ROLE_SLOT_RESERVED' });
+      }
+    }
 
     if (existing) {
       const updated = await this.prisma.staff_offers.update({
@@ -1768,6 +1800,18 @@ export class TransfersService {
         staff: { staff_type: 'asc' },
       },
     });
+
+    const roleOrder: Record<string, number> = {
+      HEAD_COACH: 0,
+      ASSISTANT_COACH: 1,
+      HEAD_COACH_YOUTH: 2,
+      ASSISTANT_COACH_YOUTH: 3,
+    };
+    contracts.sort((a, b) =>
+      (roleOrder[a.role] ?? 10) - (roleOrder[b.role] ?? 10)
+      || a.role.localeCompare(b.role)
+      || (a.staff.name || '').localeCompare(b.staff.name || ''),
+    );
 
     return contracts.map((c) => {
       const s = c.staff;
@@ -2102,6 +2146,44 @@ export class TransfersService {
         end_season_id: Number(updated.end_season_id),
       },
     };
+  }
+
+  async changeStaffRole(staffId: bigint, dto: { role: string; proposed_wage?: number; contract_years?: number; club_id?: string }) {
+    if (!staffContractRoles.has(dto.role)) throw new BadRequestException({ code: 'STAFF_ROLE_INVALID' });
+    const role = dto.role as staff_contracts_role;
+    const current = await this.prisma.staff_contracts.findFirst({
+      where: { staff_id: staffId, ...(dto.club_id ? { club_id: BigInt(dto.club_id) } : {}), status: 'ACTIVE' },
+      include: { staff: { select: { world_id: true } } }, orderBy: { id: 'desc' },
+    });
+    if (!current) throw new BadRequestException({ code: 'STAFF_ACTIVE_CONTRACT_NOT_FOUND' });
+    if (current.role === role) throw new BadRequestException({ code: 'STAFF_ROLE_UNCHANGED' });
+    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: current.staff.world_id } });
+    const season = Number(timeline?.season_number || 1);
+    const day = timeline?.season_day || 1;
+    const startDate = timeline?.real_date ? new Date(timeline.real_date) : this.calculateGameDate(season, day);
+    const years = Math.max(1, Math.min(5, Math.trunc(Number(dto.contract_years) || 1)));
+    const wage = Number(dto.proposed_wage) > 0 ? Number(dto.proposed_wage) : Number(current.salary);
+    const squadType = staffRoleSquadType(role);
+    const next = await this.prisma.$transaction(async tx => {
+      if (isSingleSeatStaffRole(role)) {
+        const occupied = await tx.staff_contracts.findFirst({ where: { club_id: current.club_id, role, status: 'ACTIVE', staff_id: { not: staffId } } });
+        if (occupied) throw new BadRequestException({ code: 'STAFF_ROLE_SLOT_OCCUPIED' });
+      }
+      // Repair any pre-existing duplicate ACTIVE contracts for this staff member
+      // so the previous role cannot remain visible or occupy another head slot.
+      await tx.staff_contracts.updateMany({
+        where: { staff_id: staffId, status: 'ACTIVE' },
+        data: { status: 'TERMINATED', end_date: startDate, departure_season_number: season, departure_season_day: day },
+      });
+      return tx.staff_contracts.create({ data: {
+        staff_id: staffId, club_id: current.club_id, role, squad_type: squadType,
+        start_season_id: BigInt(season), start_season_day: day,
+        end_season_id: BigInt(season + years), end_season_day: 36,
+        start_date: startDate, end_date: this.calculateGameDate(season + years, 36),
+        salary: wage, salary_currency_id: current.salary_currency_id, status: 'ACTIVE',
+      } });
+    }, { isolationLevel: 'Serializable' });
+    return { success: true, message: 'Đã kết thúc hợp đồng cũ và ký hợp đồng mới theo vai trò mới.', contract: { id: next.id.toString(), role: next.role, squad_type: next.squad_type, salary: Number(next.salary), start_season_id: Number(next.start_season_id), end_season_id: Number(next.end_season_id) } };
   }
 
   async terminateStaffContract(staffId: bigint, clubIdParam?: string) {

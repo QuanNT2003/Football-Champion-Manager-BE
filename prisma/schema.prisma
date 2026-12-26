@@ -300,6 +300,7 @@ model clubs {
   scouting_assignments                                    scouting_assignments[]
   stadiums                                                stadiums[]
   staff_contracts                                         staff_contracts[]
+  staff_license_courses                                   staff_license_courses[]
   staff_offers_staff_offers_club_idToclubs                staff_offers[]           @relation("staff_offers_club_idToclubs")
   staff_offers_staff_offers_current_club_idToclubs        staff_offers[]           @relation("staff_offers_current_club_idToclubs")
   stage_standings                                         stage_standings[]
@@ -1556,6 +1557,7 @@ model staff {
   game_worlds            game_worlds            @relation(fields: [world_id], references: [id], onDelete: Cascade, map: "fk_staff_world_id")
   staff_attributes       staff_attributes?
   staff_contracts        staff_contracts[]
+  staff_license_courses  staff_license_courses[]
   staff_offers           staff_offers[]
   training_sessions      training_sessions[]
 
@@ -1564,6 +1566,25 @@ model staff {
   @@index([preferred_formation_id], map: "idx_staff_preferred_formation_id")
   @@index([secondary_formation_id], map: "idx_staff_secondary_formation_id")
   @@index([player_id], map: "idx_staff_player_id")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model staff_license_courses {
+  id                  BigInt                 @id @default(autoincrement()) @db.UnsignedBigInt
+  staff_id            BigInt                 @db.UnsignedBigInt
+  club_id             BigInt                 @db.UnsignedBigInt
+  from_license        staff_coaching_license
+  to_license          staff_coaching_license
+  start_world_day     Int
+  end_world_day       Int
+  status              String                 @default("IN_PROGRESS") @db.VarChar(20)
+  completed_world_day Int?
+  results             Json?
+  staff               staff                  @relation(fields: [staff_id], references: [id], onDelete: Cascade, map: "fk_staff_license_courses_staff_id")
+  clubs               clubs                  @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_staff_license_courses_club_id")
+
+  @@index([staff_id, status], map: "idx_staff_license_courses_staff_status")
+  @@index([club_id, status, end_world_day], map: "idx_staff_license_courses_club_status_day")
 }
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments

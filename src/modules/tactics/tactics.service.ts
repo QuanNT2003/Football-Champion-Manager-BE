@@ -1,12 +1,12 @@
-import { DisciplineMatch, nextClubMatch } from '../players/discipline-scope';
+import { banAppliesToMatch, DisciplineMatch, nextClubMatch, suspensionCompetition } from '../players/discipline-scope';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import { playerAvailability, playerAvailabilityInclude } from '../players/player-availability';
-import { coachTacticDefaults } from '../matches/match-lineup.rules';
+import { coachTacticDefaults, LineupPlayer, selectMatchLineup } from '../matches/match-lineup.rules';
 import { normalizeInstructions } from '../matches/tactic-normalizer';
 import { TACTICAL_RULEBOOK } from '../matches/tactical-rulebook';
 import { loadYellowCards, yellowCardMatchScopes, YellowCardAccumulation } from '../players/player-yellow-cards';
-import { playerBelongsToSquad, squadPlayerWhere } from '../players/squad-eligibility';
+import { playerBelongsToSquad, squadAgeLimit, squadPlayerWhere } from '../players/squad-eligibility';
 import { coachPositionPresets, coachTacticPreset } from './coach-tactic-preset';
 
 @Injectable()
@@ -53,13 +53,13 @@ export class TacticsService {
     const nextMatch = await nextClubMatch(this.prisma, clubId, squadType);
     // 1. Tìm thông tin HLV trưởng của CLB (ưu tiên HLV đội trẻ nếu truy vấn tuyến trẻ)
     let headCoachContract = null;
-    if (squadType === 'YOUTH_U21' || squadType === 'YOUTH_U19') {
+    const isYouthSquad = squadType === 'YOUTH_U21' || squadType === 'YOUTH_U19';
+    if (isYouthSquad || squadType === 'FIRST_TEAM') {
       headCoachContract = await this.prisma.staff_contracts.findFirst({
         where: {
           club_id: clubId,
           status: 'ACTIVE',
-          role: 'HEAD_COACH_YOUTH',
-          squad_type: { in: [(squadType as any), 'FIRST_TEAM'] },
+          role: isYouthSquad ? 'HEAD_COACH_YOUTH' : 'HEAD_COACH',
         },
         include: {
           staff: {
@@ -91,9 +91,8 @@ export class TacticsService {
       headCoachContract = await this.prisma.staff_contracts.findFirst({
         where: {
           club_id: clubId,
-          role: 'HEAD_COACH',
+          role: isYouthSquad ? 'ASSISTANT_COACH_YOUTH' : 'ASSISTANT_COACH',
           status: 'ACTIVE',
-          squad_type: 'FIRST_TEAM',
         },
       include: {
         staff: {
@@ -166,9 +165,17 @@ export class TacticsService {
 
     // 3. Nếu CLB chưa có tactic, khởi tạo theo sơ đồ ưa thích của HLV CLB
     if (!tactic) {
-      const defaultFormationId =
-        headCoachContract?.staff?.preferred_formation_id ||
-        (await this.prisma.formations.findFirst())?.id;
+      const preferredFormation = [
+        headCoachContract?.staff?.preferred_formation,
+        headCoachContract?.staff?.secondary_formation,
+      ].find(formation => formation?.formation_positions.length === 11);
+      const fallbackFormations = preferredFormation ? [] : await this.prisma.formations.findMany({
+        include: {
+          formation_positions: { include: { positions: true }, orderBy: { order_no: 'asc' } },
+        },
+        orderBy: { id: 'asc' },
+      });
+      const defaultFormationId = preferredFormation?.id || fallbackFormations.find(formation => formation.formation_positions.length === 11)?.id;
 
       if (defaultFormationId) {
         const createdTactic = await this.prisma.club_tactics.create({
@@ -179,14 +186,6 @@ export class TacticsService {
             formation_id: defaultFormationId,
             ...coachTacticDefaults(headCoachContract?.staff?.tactical_style || 'BALANCED'),
           },
-        });
-
-        // Select only the registered squad, including the youth age limit.
-        const playerWhere = { current_club_id: clubId, ...squadPlayerWhere(squadType) };
-        const clubPlayers = await this.prisma.players.findMany({
-          where: playerWhere,
-          take: 20,
-          orderBy: [{ squad_type: 'asc' }, { squad_number: 'asc' }],
         });
 
         const targetFormation = await this.prisma.formations.findUnique({
@@ -201,9 +200,35 @@ export class TacticsService {
 
         const formationPositions = targetFormation?.formation_positions || [];
         const coachRoles = coachPositionPresets(formationPositions, headCoachContract?.staff?.tactical_style || 'BALANCED');
+        const ageLimit = squadAgeLimit(squadType);
+        const roster = await this.prisma.players.findMany({
+          where: {
+            current_club_id: clubId,
+            ...squadPlayerWhere(squadType),
+            ...(ageLimit ? { age: { lte: ageLimit } } : {}),
+          },
+          include: {
+            player_status: true,
+            player_positions: { include: { positions: true } },
+            injuries: { where: { status: { in: ['ACTIVE', 'RECOVERING'] }, days_remaining: { gt: 0 } } },
+            player_attributes: true,
+            player_mentality: true,
+            player_tactics: { include: { primary_play_style: true, secondary_play_style: true } },
+            player_suspensions: { where: { status: 'ACTIVE' }, include: { competition_seasons: suspensionCompetition } },
+          },
+        });
+        const matchReadyRoster = roster.map(player => {
+          const suspended = player.player_suspensions.length
+            ? player.player_suspensions.some(ban => nextMatch ? banAppliesToMatch(ban, nextMatch) : false)
+            : Boolean(player.player_status?.is_suspended);
+          return { ...player, player_status: player.player_status ? { ...player.player_status, is_suspended: suspended } : null };
+        }) as LineupPlayer[];
+        const selected = targetFormation
+          ? selectMatchLineup(formationPositions, matchReadyRoster, [], false)
+          : [];
         for (let i = 0; i < formationPositions.length; i++) {
           const formPos = formationPositions[i];
-          const player = clubPlayers[i];
+          const player = selected[i]?.player || null;
           await this.prisma.club_tactic_positions.create({
             data: {
               tactic_id: createdTactic.id,
@@ -218,9 +243,8 @@ export class TacticsService {
         }
 
         // Tạo sẵn 9 ghế dự bị (SUBSTITUTE): nếu có cầu thủ thì lưu player_id, nếu không thì null
-        const benchPlayers = clubPlayers.slice(formationPositions.length, formationPositions.length + 9);
         for (let j = 0; j < 9; j++) {
-          const benchPlayer = benchPlayers[j];
+          const benchPlayer = selected[formationPositions.length + j]?.player || null;
           await this.prisma.club_tactic_positions.create({
             data: {
               tactic_id: createdTactic.id,
@@ -322,6 +346,7 @@ export class TacticsService {
       headCoach: headCoachContract?.staff
         ? {
             id: headCoachContract.staff.id.toString(),
+            role: headCoachContract.role,
             name: headCoachContract.staff.name,
             photoUrl: headCoachContract.staff.photo_url,
             reputation: headCoachContract.staff.reputation,

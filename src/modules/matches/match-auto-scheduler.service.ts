@@ -25,21 +25,23 @@ export class MatchAutoSchedulerService implements OnApplicationBootstrap {
     try {
       const activeSeasons = await this.prisma.seasons.findMany({
         where: { status: 'ACTIVE' },
-        select: { id: true },
+        select: { id: true, current_day: true, server_timeline: { select: { is_paused: true } } },
       });
-      if (!activeSeasons.length) return;
+      const runningSeasons = activeSeasons.filter(season => !season.server_timeline.some(timeline => timeline.is_paused));
+      if (!runningSeasons.length) return;
 
-      const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
       const currentUtcClock = new Date(Date.UTC(1970, 0, 1, now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds()));
       const baseWhere: Prisma.matchesWhereInput = {
-        season_id: { in: activeSeasons.map(season => season.id) },
         status: { in: ['SCHEDULED', 'NOT_STARTED', 'WAITING', ''] },
         home_club_id: { not: null },
         away_club_id: { not: null },
-        OR: [
-          { match_date: { lt: todayUtc } },
-          { match_date: todayUtc, kickoff_time: { lte: currentUtcClock } },
-        ],
+        OR: runningSeasons.map(season => ({
+          season_id: season.id,
+          OR: [
+            { season_day: { lt: season.current_day } },
+            { season_day: season.current_day, kickoff_time: { lte: currentUtcClock } },
+          ],
+        })),
       };
       const attemptedIds: bigint[] = [];
       let totalDue = 0;
@@ -49,7 +51,7 @@ export class MatchAutoSchedulerService implements OnApplicationBootstrap {
         const dueMatches = await this.prisma.matches.findMany({
           where: { ...baseWhere, ...(attemptedIds.length ? { id: { notIn: attemptedIds } } : {}) },
           select: { id: true },
-          orderBy: [{ match_date: 'asc' }, { kickoff_time: 'asc' }, { id: 'asc' }],
+          orderBy: [{ season_day: 'asc' }, { kickoff_time: 'asc' }, { id: 'asc' }],
           take: MAX_CONCURRENT_MATCHES,
         });
         if (!dueMatches.length) break;

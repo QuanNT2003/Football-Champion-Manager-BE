@@ -176,10 +176,12 @@ for (const day of [1, 2, 18, 19]) test(`day ${day} settles before the timeline a
   };
   const competitions = { progressKnockoutStages: async () => ({ progressedCount: 0 }), checkAndAwardCompletedCompetitions: async () => ({ awardedCount: 0 }) };
   const freeAgents = { settleDay: async (client, world) => { assert.equal(client, tx); assert.equal(world, 9n); events.push('settle'); } };
-  const result = await new GameWorldService(prisma, competitions, freeAgents).advanceDay(9n);
+  const licenses = { processDue: async world => { assert.equal(world, 9n); events.push('licenses'); } };
+  const result = await new GameWorldService(prisma, competitions, freeAgents, licenses).advanceDay(9n);
   assert.equal(result.current_day, day + 1);
   assert.deepEqual(events.slice(0, 2), ['settle', 'timeline']);
   assert.equal(events.includes('cancel'), day === 2 || day === 19);
+  assert.equal(events.at(-1), 'licenses');
 });
 
 test('player free-agent offers have no seller or transfer fee and reject loans', async () => {

@@ -18,6 +18,7 @@
     "test:lineups": "npm run build && node --test test/match-lineup.test.cjs",
     "test:facilities": "npm run build && node --test test/facilities.test.cjs",
     "test:training": "npm run build && node --test test/training.test.cjs",
+    "test:staff-licenses": "npm run build && node --test test/staff-license.test.cjs",
     "test:academy": "npm run build && node --test test/academy.test.cjs",
     "test:play-styles": "npm run build && node --test test/player-play-styles.test.cjs test/academy.test.cjs",
     "test:academy:db": "npm run build && node test/academy.integration.cjs",

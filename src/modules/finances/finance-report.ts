@@ -12,7 +12,7 @@ const fromCents = (amount: number) => amount / 100;
 // Older writers store expenses as positive numbers. The type determines direction.
 export function signedTransactionAmount(row: Pick<LedgerRow, 'type' | 'amount'>) {
   const amount = cashCents(row.amount);
-  const expense = ['EXPENSE', 'FACILITY_UPGRADE', 'PLAYER_WAGES', 'STAFF_WAGES', 'FACILITY_MAINTENANCE', 'STADIUM_MAINTENANCE', 'GOLD_EXCHANGE_OUT'].includes(row.type);
+  const expense = ['EXPENSE', 'FACILITY_UPGRADE', 'STAFF_LICENSE_COURSE', 'PLAYER_WAGES', 'STAFF_WAGES', 'FACILITY_MAINTENANCE', 'STADIUM_MAINTENANCE', 'GOLD_EXCHANGE_OUT'].includes(row.type);
   return fromCents(expense ? -Math.abs(amount) : amount);
 }
 

@@ -5,7 +5,7 @@ import { PLAYER_ATTR_COL_MAP } from '../transfers/transfers.service';
 export const REPORT_ACCESS_MS = 72 * 60 * 60 * 1000;
 export interface ScoutingFilters {
   status?: 'ALL' | 'FREE' | 'LOAN' | 'TRANSFER' | 'UNLISTED';
-  position?: string; search?: string; nationalityId?: string;
+  position?: string; search?: string; nationalityId?: string; styleId?: number;
   minAge?: number; maxAge?: number; minPrice?: number; maxPrice?: number;
   minOvr?: number; maxOvr?: number; maxWage?: number;
   attributes: Record<string, number>;
@@ -37,6 +37,10 @@ export function normalizeFilters(value: unknown): ScoutingFilters {
     out[key] = raw[key].trim();
   }
   if (out.nationalityId && !/^[1-9]\d*$/.test(out.nationalityId)) throw new BadRequestException('Quốc tịch không hợp lệ');
+  if (raw.styleId != null) {
+    if (typeof raw.styleId !== 'number' || !Number.isSafeInteger(raw.styleId) || raw.styleId < 1 || raw.styleId > 4294967295) throw new BadRequestException('Phong cách cầu thủ không hợp lệ');
+    out.styleId = raw.styleId;
+  }
   for (const [key, limit] of Object.entries({ minAge: 60, maxAge: 60, minOvr: 100, maxOvr: 100, minPrice: 1e12, maxPrice: 1e12, maxWage: 1e9 })) {
     if (raw[key] == null) continue;
     const number = raw[key];
@@ -81,6 +85,7 @@ export function preferenceScope(filters: ScoutingFilters): Prisma.playersWhereIn
     ...(filters.minPrice != null || filters.maxPrice != null ? { market_value: { gte: filters.minPrice, lte: filters.maxPrice } } : {}),
     ...(filters.minOvr != null || filters.maxOvr != null ? { ovr: { gte: filters.minOvr, lte: filters.maxOvr } } : {}),
     ...(filters.maxWage != null ? { player_contracts: { none: { status: 'ACTIVE', salary: { gt: filters.maxWage } } } } : {}),
+    ...(filters.styleId != null ? { player_tactics: { is: { OR: [{ primary_style_id: filters.styleId }, { secondary_style_id: filters.styleId }] } } } : {}),
     ...(Object.keys(filters.attributes).length ? { player_attributes: Object.fromEntries(Object.entries(filters.attributes).map(([col, val]) => [col, { gte: val }])) } : {}),
   };
 }

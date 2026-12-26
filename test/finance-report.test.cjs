@@ -40,6 +40,7 @@ test('real transaction timestamps determine weeks even when game days are equal 
 test('positive legacy expenses and infrastructure purchases remain expenses', () => {
   assert.equal(signedTransactionAmount({ type: 'EXPENSE', amount: '500000.00' }), -500000);
   assert.equal(signedTransactionAmount({ type: 'FACILITY_UPGRADE', amount: 10000000 }), -10000000);
+  assert.equal(signedTransactionAmount({ type: 'STAFF_LICENSE_COURSE', amount: 4000 }), -4000);
   assert.equal(signedTransactionAmount({ type: 'EXPENSE', amount: -50 }), -50);
   assert.equal(signedTransactionAmount({ type: 'STADIUM_MAINTENANCE', amount: 150000 }), -150000);
 });

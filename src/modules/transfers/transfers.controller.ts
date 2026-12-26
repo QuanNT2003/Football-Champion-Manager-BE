@@ -335,4 +335,13 @@ export class TransfersController {
   ) {
     return this.transfersService.terminateStaffContract(BigInt(id), body?.club_id);
   }
+
+  @Post('staff/:id/change-role')
+  @ApiOperation({ summary: 'Ký hợp đồng mới để thay đổi vai trò nhân viên' })
+  async changeStaffRole(
+    @Param('id') id: string,
+    @Body() body: { role: string; proposed_wage?: number; contract_years?: number; club_id?: string },
+  ) {
+    return this.transfersService.changeStaffRole(BigInt(id), body);
+  }
 }

@@ -5,6 +5,7 @@ import { CompetitionsService } from '../competitions/competitions.service';
 import { GAME_TIME_ZONE } from '@/common/match-schedule';
 import { settleDailyFinances } from '../finances/operating-costs';
 import { FreeAgentTransfersService } from '../transfers/free-agent-transfers.service';
+import { StaffLicenseService } from '../staff-licenses/staff-license.service';
 
 @Injectable()
 export class GameWorldService implements OnApplicationBootstrap {
@@ -14,6 +15,7 @@ export class GameWorldService implements OnApplicationBootstrap {
     private readonly prisma: PrismaService,
     private readonly competitionsService: CompetitionsService,
     private readonly freeAgentTransfers: FreeAgentTransfersService,
+    private readonly staffLicenses: StaffLicenseService,
   ) {}
 
   /**
@@ -263,10 +265,16 @@ export class GameWorldService implements OnApplicationBootstrap {
 
     await this.prisma.$executeRaw`
       UPDATE player_status 
-      SET condition = LEAST(100, condition + 10),
+      SET \`condition\` = LEAST(100, \`condition\` + 10),
           fitness = LEAST(100, fitness + 5)
       WHERE is_injured = 0
     `;
+
+    try {
+      await this.staffLicenses.processDue(worldId);
+    } catch (error) {
+      this.logger.error('Không thể hoàn tất khóa tập huấn nhân sự. Sẽ thử lại ở lần chuyển ngày hoặc khi mở màn staff.', error);
+    }
 
     return {
       message: seasonCompleted

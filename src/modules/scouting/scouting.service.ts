@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { coachPositionPresets } from '../tactics/coach-tactic-preset';
 import { normalizeFilters, preferenceScope, recruitmentNeeds, REPORT_ACCESS_MS, scoutQuality, scoutingRules, searchScope } from './scouting.rules';
 
 const scoutRoles = ['SCOUT', 'SCOUT_DIRECTOR'] as const;
@@ -50,16 +51,31 @@ export class ScoutingService implements OnApplicationBootstrap {
   }
 
   private async recommendations(tx: Prisma.TransactionClient, clubId: bigint) {
-    const coach = await tx.staff_contracts.findFirst({ where: { club_id: clubId, status: 'ACTIVE', role: 'HEAD_COACH', squad_type: 'FIRST_TEAM' }, include: { staff: true }, orderBy: { id: 'desc' } });
+    const coach = await tx.staff_contracts.findFirst({ where: { club_id: clubId, status: 'ACTIVE', role: 'HEAD_COACH', squad_type: 'FIRST_TEAM' }, include: { staff: {
+      include: { preferred_formation: true, secondary_formation: true },
+    } }, orderBy: { id: 'desc' } });
     if (!coach) return { coach: null, formation: null, needs: [] };
     const tactic = await tx.club_tactics.findFirst({ where: { club_id: clubId, squad_type: 'FIRST_TEAM' }, include: { formations: true } });
-    const formationId = tactic?.formation_id ?? coach.staff.preferred_formation_id;
+    const formationId = tactic?.formation_id ?? coach.staff.preferred_formation_id ?? coach.staff.secondary_formation_id;
     if (!formationId) return { coach: coach.staff.name, formation: null, needs: [] };
     const [slots, roster] = await Promise.all([
-      tx.formation_positions.findMany({ where: { formation_id: formationId }, include: { positions: true } }),
+      tx.formation_positions.findMany({ where: { formation_id: formationId }, include: { positions: true }, orderBy: [{ order_no: 'asc' }, { id: 'asc' }] }),
       tx.players.findMany({ where: { current_club_id: clubId, squad_type: 'FIRST_TEAM' }, select: { ovr: true, player_positions: { select: { is_preferred: true, positions: { select: { code: true } } } } } }),
     ]);
-    return { coach: coach.staff.name, formation: tactic?.formations.code ?? null, needs: recruitmentNeeds(slots, roster) };
+    const positions = coachPositionPresets(slots, coach.staff.tactical_style || 'BALANCED');
+    const roleSuggestions = new Map<string, string[]>();
+    slots.forEach((slot, index) => {
+      const preset = positions[index];
+      if (!preset) return;
+      const list = roleSuggestions.get(slot.positions.code) ?? [];
+      if (!list.includes(preset.role)) list.push(preset.role);
+      roleSuggestions.set(slot.positions.code, list);
+    });
+    return {
+      coach: coach.staff.name,
+      formation: tactic?.formations.code ?? coach.staff.preferred_formation?.code ?? coach.staff.secondary_formation?.code ?? null,
+      needs: recruitmentNeeds(slots, roster).map(need => ({ ...need, roleSuggestions: roleSuggestions.get(need.position) ?? [] })),
+    };
   }
 
   async start(userId: bigint, clubId: bigint, body: { staffId?: string; filters?: unknown }) {
@@ -75,6 +91,7 @@ export class ScoutingService implements OnApplicationBootstrap {
       if (!scout) throw new BadRequestException('Tuyển trạch viên phải có hợp đồng đang hoạt động với CLB');
       if (filters.minOvr > rules.maxOvr) throw new BadRequestException('OVR yêu cầu vượt khả năng trung tâm tuyển trạch');
       if (filters.nationalityId && !await tx.countries.findUnique({ where: { id: BigInt(filters.nationalityId) } })) throw new BadRequestException('Quốc tịch không tồn tại');
+      if (filters.styleId && !await tx.play_styles.findUnique({ where: { id: filters.styleId }, select: { id: true } })) throw new BadRequestException('Phong cách cầu thủ không tồn tại');
       if (filters.position && filters.position !== 'ALL' && !['DEF', 'MID', 'ATT', 'FWD'].includes(filters.position) && !await tx.positions.findUnique({ where: { code: filters.position } })) throw new BadRequestException('Vị trí không tồn tại');
       const assignment = await tx.scouting_assignments.create({ data: {
         club_id: club.id, staff_id: BigInt(scout.id), target_country_id: filters.nationalityId ? BigInt(filters.nationalityId) : null,
@@ -129,14 +146,15 @@ export class ScoutingService implements OnApplicationBootstrap {
       const now = new Date();
       await this.completeDue(tx, clubId, now);
       const where = { scouting_assignments: { club_id: clubId } };
-      const [scouts, recommendation, active, reports, total] = await Promise.all([
+      const [scouts, recommendation, active, reports, total, playStyles] = await Promise.all([
         this.scouts(tx, clubId), this.recommendations(tx, clubId),
         tx.scouting_assignments.findFirst({ where: { club_id: clubId, status: 'IN_PROGRESS' }, orderBy: { id: 'desc' }, include: { staff: true } }),
         tx.scouting_reports.findMany({ where, include: { players: { include: playerInclude } }, orderBy: [{ created_at: 'desc' }, { id: 'desc' }], take: 20, skip: (page - 1) * 20 }),
         tx.scouting_reports.count({ where }),
+        tx.play_styles.findMany({ select: { id: true, code: true, name: true, name_vi: true }, orderBy: { id: 'asc' } }),
       ]);
       const last = await tx.scouting_assignments.findFirst({ where: { club_id: clubId, status: 'COMPLETED' }, orderBy: { id: 'desc' }, include: { _count: { select: { scouting_reports: true } } } });
-      return { rules, scouts, recommendation, serverTime: now.toISOString(), page, total, totalPages: Math.ceil(total / 20),
+      return { rules, scouts, recommendation, playStyles, serverTime: now.toISOString(), page, total, totalPages: Math.ceil(total / 20),
         lastCompleted: last ? { id: last.id.toString(), count: last._count.scouting_reports, completedAt: last.completed_at?.toISOString() } : null,
         active: active ? { id: active.id.toString(), staffName: active.staff.name, startedAt: active.start_date.toISOString(), completesAt: active.end_date?.toISOString(), filters: active.filters, level: active.level_snapshot, playerCount: active.player_count, suitabilityChance: active.suitability_chance } : null,
         reports: reports.map(report => {
