@@ -9,6 +9,7 @@ import {
 import { PrismaService } from '@/prisma/prisma.service';
 import { formatKickoffTime } from '@/common/match-schedule';
 import { FACILITY_UPGRADE_ACTIVE, FACILITY_UPGRADE_DAYS, STADIUM_CAPACITY_INCREMENT, STADIUM_UPGRADE_COST, assertConstructionSlot, facilityUpgradeDetails, stadiumUpgradeDetails, upgradeTiming } from '@/common/facility-upgrades';
+import { FIRST_TEAM_SQUAD_LIMIT, getClubAcademyLevel, youthSquadLimit } from '../players/squad-limits';
 
 @Injectable()
 export class ClubsService {
@@ -923,12 +924,17 @@ export class ClubsService {
       }
     }
 
+    const academyLevel = await getClubAcademyLevel(this.prisma, clubId);
+
     return {
       firstTeam,
       youthTeam,
       totalPlayers: rawPlayers.length,
       firstTeamCount: firstTeam.length,
       youthTeamCount: youthTeam.length,
+      firstTeamLimit: FIRST_TEAM_SQUAD_LIMIT,
+      youthTeamLimit: youthSquadLimit(academyLevel),
+      academyLevel,
     };
   }
 

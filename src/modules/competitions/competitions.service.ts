@@ -9,6 +9,11 @@ import {
 import { SeasonTrophiesService } from './season-trophies.service';
 import { AcademyService } from '../academy/academy.service';
 import { academyContractExpirationWhere } from '../academy/academy.rules';
+import {
+  getClubSquadCapacity,
+  getNextAvailableSquadNumber,
+  resolveIncomingSquad,
+} from '../players/squad-limits';
 import { BadRequestException, Injectable, NotFoundException, OnModuleInit, Logger } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import { GenerateFixturesDto } from './dto/generate-fixtures.dto';
@@ -2645,13 +2650,26 @@ export class CompetitionsService implements OnModuleInit {
       });
 
       if (contract.parent_club_id) {
-        const youthSquadNumber = await this.getNextAvailableYouthSquadNumber(this.prisma, contract.parent_club_id);
+        const returningPlayer = await this.prisma.players.findUnique({
+          where: { id: contract.player_id },
+          select: { first_name: true, last_name: true, photo_url: true, age: true },
+        });
+        const parentCapacity = await getClubSquadCapacity(this.prisma, contract.parent_club_id, contract.player_id);
+        const returnSquad = parentCapacity
+          ? (resolveIncomingSquad(parentCapacity, returningPlayer?.age, true) || 'FIRST_TEAM')
+          : 'YOUTH_U21';
+        const assignedSquadNumber = await getNextAvailableSquadNumber(
+          this.prisma,
+          contract.parent_club_id,
+          returnSquad,
+          contract.player_id,
+        );
         await this.prisma.players.update({
           where: { id: contract.player_id },
           data: { 
             current_club_id: contract.parent_club_id,
-            squad_type: 'YOUTH_U21',
-            squad_number: youthSquadNumber,
+            squad_type: returnSquad,
+            squad_number: assignedSquadNumber,
           },
         });
 
@@ -2665,10 +2683,7 @@ export class CompetitionsService implements OnModuleInit {
             where: { id: contract.club_id },
             select: { name: true },
           });
-          const p = await this.prisma.players.findUnique({
-            where: { id: contract.player_id },
-            select: { first_name: true, last_name: true, photo_url: true },
-          });
+          const p = returningPlayer;
           const pName = `${p?.first_name || ''} ${p?.last_name || ''}`.trim() || 'Cầu thủ';
 
           // Tin tức CLB chủ quản đón trở về
@@ -2679,7 +2694,7 @@ export class CompetitionsService implements OnModuleInit {
               news_type: 'TRANSFER',
               title: `Hết Hạn Mượn: ${pName} trở về CLB`,
               thumbnail_url: p?.photo_url || null,
-              content: `Cầu thủ ${pName} đã hoàn tất thời hạn cho mượn tại ${borrowerClub?.name || 'đối tác'} và chính thức trở về hội quân cùng đội trẻ của ${parentClub?.name || 'CLB'} cho mùa giải mới.`,
+              content: `Cầu thủ ${pName} đã hoàn tất thời hạn cho mượn tại ${borrowerClub?.name || 'đối tác'} và chính thức trở về hội quân cùng ${returnSquad === 'FIRST_TEAM' ? 'Đội Một' : 'Đội Trẻ'} của ${parentClub?.name || 'CLB'} cho mùa giải mới.`,
               published_at: new Date(),
             },
           });

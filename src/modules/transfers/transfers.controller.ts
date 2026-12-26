@@ -29,6 +29,23 @@ function parseOptionalNumber(val: any): number | undefined {
   return isNaN(num) ? undefined : num;
 }
 
+const parsePositiveBigInt = (value: unknown, label: string): bigint => {
+  const raw = typeof value === 'bigint' ? value.toString() : String(value ?? '').trim();
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new BadRequestException({
+      code: 'INVALID_ENTITY_ID',
+      message: `${label} không hợp lệ`,
+      params: { label },
+    });
+  }
+  return BigInt(raw);
+};
+
+const parseOptionalPositiveBigInt = (value: unknown, label: string): bigint | undefined => {
+  if (value === undefined || value === null || String(value).trim() === '') return undefined;
+  return parsePositiveBigInt(value, label);
+};
+
 @ApiTags('Thị Trường Chuyển Nhượng')
 @Controller('transfers')
 export class TransfersController {
@@ -145,8 +162,12 @@ export class TransfersController {
     @Param('id') id: string,
     @Body() body?: CancelOfferDto,
   ) {
-    const clubId = body?.club_id ? BigInt(body.club_id) : (body?.clubId ? BigInt(body.clubId) : (user?.clubId ? BigInt(user.clubId) : undefined));
-    return this.transfersService.cancelOffer(BigInt(id), clubId);
+    const offerId = parsePositiveBigInt(id, 'ID đề nghị chuyển nhượng');
+    const clubId =
+      parseOptionalPositiveBigInt(body?.club_id, 'ID CLB') ??
+      parseOptionalPositiveBigInt(body?.clubId, 'ID CLB') ??
+      parseOptionalPositiveBigInt(user?.clubId, 'ID CLB');
+    return this.transfersService.cancelOffer(offerId, clubId);
   }
 
   @Post('offers/:id/cancel')
@@ -170,11 +191,14 @@ export class TransfersController {
     @Param('id') id: string,
     @Body() dto: RespondOfferDto,
   ) {
-    const clubId = dto.club_id ? BigInt(dto.club_id) : (user?.clubId ? BigInt(user.clubId) : undefined);
+    const offerId = parsePositiveBigInt(id, 'ID đề nghị chuyển nhượng');
+    const clubId =
+      parseOptionalPositiveBigInt(dto.club_id, 'ID CLB') ??
+      parseOptionalPositiveBigInt(user?.clubId, 'ID CLB');
     if (!clubId) {
-      throw new Error('Thiếu thông tin CLB quyết định đề nghị (club_id)');
+      throw new BadRequestException('Thiếu thông tin CLB quyết định đề nghị (club_id)');
     }
-    return this.transfersService.respondOffer(BigInt(id), clubId, dto.response);
+    return this.transfersService.respondOffer(offerId, clubId, dto.response);
   }
 
   @Post('offers/:id/respond')
@@ -290,8 +314,12 @@ export class TransfersController {
     @Param('id') id: string,
     @Body() body: CancelOfferDto,
   ) {
+    const offerId = parsePositiveBigInt(id, 'ID đề nghị tuyển mộ');
     const targetClubId = body?.club_id || body?.clubId;
-    return this.transfersService.cancelStaffOffer(BigInt(id), targetClubId ? BigInt(targetClubId) : undefined);
+    return this.transfersService.cancelStaffOffer(
+      offerId,
+      parseOptionalPositiveBigInt(targetClubId, 'ID CLB'),
+    );
   }
 
   @Get('club/:clubId/staff')

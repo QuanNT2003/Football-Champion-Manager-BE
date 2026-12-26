@@ -1,6 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { TransfersService } from './transfers.service';
+import {
+  getClubSquadCapacity,
+  getNextAvailableSquadNumber,
+  resolveIncomingSquad,
+} from '../players/squad-limits';
 
 @Injectable()
 export class FreeAgentTransfersService {
@@ -43,64 +48,70 @@ export class FreeAgentTransfersService {
           { created_at: 'asc' }, { id: 'asc' },
         ],
       });
-      const offer = offers[0];
-      if (!offer) continue;
-      // Lock the buyer as well to allocate a unique youth squad number.
-      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${offer.from_club_id} FOR UPDATE`;
-      const accepted = await tx.transfer_offers.updateMany({
-        where: { id: offer.id, status: 'PENDING' }, data: { status: 'ACCEPTED' },
-      });
-      if (!accepted.count) continue;
-      const years = Math.min(5, Math.max(1, offer.contract_years || 3));
-      const squadNumber = await this.transfers.getNextAvailableYouthSquadNumber(tx, offer.from_club_id);
-      await tx.players.update({
-        where: { id },
-        data: { current_club_id: offer.from_club_id, squad_type: 'YOUTH_U21', squad_number: squadNumber },
-      });
-      await tx.player_status.upsert({
-        where: { player_id: id },
-        create: { player_id: id, is_transfer_listed: false, is_loan_listed: false },
-        update: { is_transfer_listed: false, is_loan_listed: false, asking_price: null },
-      });
-      const transfer = await tx.transfers.create({
-        data: {
-          player_id: id, from_club_id: null, to_club_id: offer.from_club_id,
-          transfer_type: offer.transfer_type, transfer_fee: 0, currency_type: 'CASH',
-          transfer_date: startDate, season_id: timeline.season_id, season_day: timeline.season_day,
-        },
-      });
-      await tx.player_contracts.create({
-        data: {
-          player_id: id, club_id: offer.from_club_id, salary: offer.proposed_wage,
-          salary_currency_id: currency.id, status: 'ACTIVE', is_loan_contract: false,
-          start_season_id: BigInt(timeline.season_number), start_season_day: timeline.season_day,
-          end_season_id: BigInt(timeline.season_number + years), end_season_day: 36,
-          start_date: startDate, end_date: endDate(years),
-        },
-      });
-      await tx.player_club_history.updateMany({
-        where: { player_id: id, end_date: null }, data: { end_date: startDate },
-      });
-      await tx.player_club_history.create({
-        data: { player_id: id, club_id: offer.from_club_id, start_date: startDate, transfer_id: transfer.id },
-      });
-      const statistics = await tx.player_statistics.findFirst({
-        where: { player_id: id, club_id: offer.from_club_id, season_id: timeline.season_id },
-      });
-      if (!statistics) await tx.player_statistics.create({
-        data: { player_id: id, club_id: offer.from_club_id, season_id: timeline.season_id },
-      });
-      await tx.transfer_offers.updateMany({
-        where: { player_id: id, status: 'PENDING', id: { not: offer.id } }, data: { status: 'REJECTED' },
-      });
-      const name = `${player.first_name} ${player.last_name}`.trim();
-      await tx.club_news.create({
-        data: {
-          club_id: offer.from_club_id, season_id: timeline.season_id, news_type: 'TRANSFER',
-          title: `Tân binh tự do: ${name}`, thumbnail_url: player.photo_url,
-          content: `CLB đã ký hợp đồng ${years} mùa giải với cầu thủ tự do ${name}.`, published_at: startDate,
-        },
-      });
+      for (const offer of offers) {
+        // Lock the buyer as well to check squad capacity and allocate a unique shirt number.
+        await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${offer.from_club_id} FOR UPDATE`;
+        const capacity = await getClubSquadCapacity(tx, offer.from_club_id, id);
+        const targetSquad = capacity
+          ? resolveIncomingSquad(capacity, player.age, false)
+          : 'FIRST_TEAM';
+        if (!targetSquad) continue;
+        const accepted = await tx.transfer_offers.updateMany({
+          where: { id: offer.id, status: 'PENDING' }, data: { status: 'ACCEPTED' },
+        });
+        if (!accepted.count) continue;
+        const years = Math.min(5, Math.max(1, offer.contract_years || 3));
+        const squadNumber = await getNextAvailableSquadNumber(tx, offer.from_club_id, targetSquad, id);
+        await tx.players.update({
+          where: { id },
+          data: { current_club_id: offer.from_club_id, squad_type: targetSquad, squad_number: squadNumber },
+        });
+        await tx.player_status.upsert({
+          where: { player_id: id },
+          create: { player_id: id, is_transfer_listed: false, is_loan_listed: false },
+          update: { is_transfer_listed: false, is_loan_listed: false, asking_price: null },
+        });
+        const transfer = await tx.transfers.create({
+          data: {
+            player_id: id, from_club_id: null, to_club_id: offer.from_club_id,
+            transfer_type: offer.transfer_type, transfer_fee: 0, currency_type: 'CASH',
+            transfer_date: startDate, season_id: timeline.season_id, season_day: timeline.season_day,
+          },
+        });
+        await tx.player_contracts.create({
+          data: {
+            player_id: id, club_id: offer.from_club_id, salary: offer.proposed_wage,
+            salary_currency_id: currency.id, status: 'ACTIVE', is_loan_contract: false,
+            start_season_id: BigInt(timeline.season_number), start_season_day: timeline.season_day,
+            end_season_id: BigInt(timeline.season_number + years), end_season_day: 36,
+            start_date: startDate, end_date: endDate(years),
+          },
+        });
+        await tx.player_club_history.updateMany({
+          where: { player_id: id, end_date: null }, data: { end_date: startDate },
+        });
+        await tx.player_club_history.create({
+          data: { player_id: id, club_id: offer.from_club_id, start_date: startDate, transfer_id: transfer.id },
+        });
+        const statistics = await tx.player_statistics.findFirst({
+          where: { player_id: id, club_id: offer.from_club_id, season_id: timeline.season_id },
+        });
+        if (!statistics) await tx.player_statistics.create({
+          data: { player_id: id, club_id: offer.from_club_id, season_id: timeline.season_id },
+        });
+        await tx.transfer_offers.updateMany({
+          where: { player_id: id, status: 'PENDING', id: { not: offer.id } }, data: { status: 'REJECTED' },
+        });
+        const name = `${player.first_name} ${player.last_name}`.trim();
+        await tx.club_news.create({
+          data: {
+            club_id: offer.from_club_id, season_id: timeline.season_id, news_type: 'TRANSFER',
+            title: `Tân binh tự do: ${name}`, thumbnail_url: player.photo_url,
+            content: `CLB đã ký hợp đồng ${years} mùa giải với cầu thủ tự do ${name}.`, published_at: startDate,
+          },
+        });
+        break;
+      }
     }
 
     const staffMembers = await tx.staff.findMany({

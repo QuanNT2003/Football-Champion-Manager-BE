@@ -6,6 +6,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AcademyProfile, academyRules, generateCandidate } from './academy.rules';
 import { playerTacticsForCreate, PlayerTacticsCreateData } from '../../common/player-play-styles';
+import { youthSquadLimit, youthTeamLimitError } from '../players/squad-limits';
 
 type Tx = Prisma.TransactionClient;
 const facilitySelection = {
@@ -155,11 +156,17 @@ export class AcademyService implements OnApplicationBootstrap {
         },
         orderBy: [{ ovr: 'desc' }, { id: 'asc' }],
       });
+      const academyLevel = academyRules(context.club.facilities[0]?.facility_levels.level ?? 1).level;
+      const youthLimit = youthSquadLimit(academyLevel);
+      const youthCount = roster.length;
       return {
         season: { id: context.season.id, name: context.season.name, number: context.season.season_number },
-        academyLevel: academyRules(context.club.facilities[0]?.facility_levels.level ?? 1).level,
+        academyLevel,
         intakeLevel: intake.academy_level_snapshot,
         rules: intake.academy_level_snapshot === null ? null : academyRules(intake.academy_level_snapshot),
+        youthLimit,
+        youthCount,
+        isYouthFull: youthCount >= youthLimit,
         totalCandidates: intake.player_count,
         remainingCandidates: available,
         transferOpen: context.transferOpen,
@@ -211,6 +218,14 @@ export class AcademyService implements OnApplicationBootstrap {
       });
       if (!candidate) throw new NotFoundException('Ứng viên không thuộc lứa hiện tại của CLB');
       if (candidate.status !== 'AVAILABLE') throw new ConflictException('Ứng viên đã ký hợp đồng hoặc đã hết hạn');
+      const academyLevel = academyRules(context.club.facilities[0]?.facility_levels.level ?? 1).level;
+      const youthLimit = youthSquadLimit(academyLevel);
+      const numbers = await tx.players.findMany({
+        where: { current_club_id: clubId, squad_type: { in: ['YOUTH_U19', 'YOUTH_U21'] } }, select: { squad_number: true },
+      });
+      if (numbers.length >= youthLimit) {
+        throw new BadRequestException(youthTeamLimitError(numbers.length, youthLimit, academyLevel));
+      }
       const claim = await tx.youth_intake_candidates.updateMany({
         where: { id: candidate.id, status: 'AVAILABLE', signed_player_id: null }, data: { status: 'SIGNED' },
       });
@@ -225,9 +240,6 @@ export class AcademyService implements OnApplicationBootstrap {
       catch (error) { throw new BadRequestException(error.message); }
       const currency = await tx.currencies.findFirst({ where: { type: 'SOFT', is_active: true }, orderBy: { id: 'asc' } });
       if (!currency) throw new BadRequestException('Chưa cấu hình tiền tệ CASH');
-      const numbers = await tx.players.findMany({
-        where: { current_club_id: clubId, squad_type: { in: ['YOUTH_U19', 'YOUTH_U21'] } }, select: { squad_number: true },
-      });
       const used = new Set(numbers.map(player => player.squad_number));
       let squadNumber = 1;
       while (used.has(squadNumber)) squadNumber++;

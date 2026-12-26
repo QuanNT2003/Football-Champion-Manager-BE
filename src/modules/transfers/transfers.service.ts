@@ -2,6 +2,13 @@ import { Injectable, BadRequestException, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '@/prisma/prisma.service';
 import { staff_contracts_role, staff_contracts_squad_type, staff_role_attributes_staff_type, staff_staff_type } from '@prisma/client';
 import { calculateDynamicOvr } from '../players/players.service';
+import {
+  checkTransferOfferCapacity,
+  getClubSquadCapacity,
+  getNextAvailableSquadNumber,
+  incomingSquadBlockedError,
+  resolveIncomingSquad,
+} from '../players/squad-limits';
 
 import { GetMarketFilterDto } from './dto';
 
@@ -475,6 +482,10 @@ export class TransfersService {
     if (isFreeAgent && dto.proposed_wage != null && Number(dto.proposed_wage) <= 0) {
       throw new BadRequestException('Mức lương phải lớn hơn 0');
     }
+    const capacityError = await checkTransferOfferCapacity(this.prisma, fromClubId, player.age, playerId);
+    if (capacityError) {
+      throw new BadRequestException(capacityError);
+    }
     const offer = await this.prisma.transfer_offers.create({
       data: {
         player_id: playerId,
@@ -741,6 +752,19 @@ export class TransfersService {
     const playerName = `${offer.players?.first_name || ''} ${offer.players?.last_name || ''}`.trim() || 'Cầu thủ';
 
     await this.prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${offer.from_club_id} FOR UPDATE`;
+      }
+      const buyerCapacity = await getClubSquadCapacity(tx, offer.from_club_id, offer.player_id);
+      const targetSquad = buyerCapacity
+        ? resolveIncomingSquad(buyerCapacity, offer.players?.age, false)
+        : 'FIRST_TEAM';
+      if (!targetSquad) {
+        throw new BadRequestException(
+          incomingSquadBlockedError(buyerCapacity!, offer.players?.age, buyerClub?.name || undefined, 0, true),
+        );
+      }
+
       // BƯỚC 1: Xử lý giao dịch tài chính nếu có phí chuyển nhượng
       if (amount > 0) {
         // Trừ tiền bên mua, cộng tiền bên bán
@@ -811,14 +835,14 @@ export class TransfersService {
         });
       }
 
-      // BƯỚC 3: Cập nhật CLB hiện tại của cầu thủ -> Tự động đưa vào Youth Squad & gán số áo còn trống
-      const youthSquadNumber = await this.getNextAvailableYouthSquadNumber(tx, offer.from_club_id);
+      // BƯỚC 3: Cập nhật CLB hiện tại của cầu thủ -> Xếp vào Đội Một / Đội Trẻ còn chỗ & gán số áo còn trống
+      const assignedSquadNumber = await getNextAvailableSquadNumber(tx, offer.from_club_id, targetSquad, offer.player_id);
       await tx.players.update({
         where: { id: offer.player_id },
         data: { 
           current_club_id: offer.from_club_id,
-          squad_type: 'YOUTH_U21',
-          squad_number: youthSquadNumber,
+          squad_type: targetSquad,
+          squad_number: assignedSquadNumber,
         },
       });
 
@@ -984,7 +1008,7 @@ export class TransfersService {
             news_type: 'TRANSFER',
             title: `Bản Hợp Đồng Mượn: Chào mừng ${playerName}!`,
             thumbnail_url: playerPhoto,
-            content: `CLB ${buyerClubName} đã chính thức mượn thành công cầu thủ ${playerName} từ ${sellerClubName} đến hết mùa giải. Cầu thủ sẽ hội quân cùng đội trẻ và sẵn sàng thi đấu.`,
+            content: `CLB ${buyerClubName} đã chính thức mượn thành công cầu thủ ${playerName} từ ${sellerClubName} đến hết mùa giải. Cầu thủ sẽ hội quân cùng ${targetSquad === 'FIRST_TEAM' ? 'Đội Một' : 'Đội Trẻ'} và sẵn sàng thi đấu.`,
             published_at: currentContractStartDate,
           },
         });
@@ -1943,14 +1967,25 @@ export class TransfersService {
       });
 
       if (isLoan && contract.parent_club_id) {
-        // Trả cầu thủ về CLB chủ quản gốc -> Tự động đưa vào Youth Squad & gán số áo còn trống
-        const youthSquadNumber = await this.getNextAvailableYouthSquadNumber(tx, contract.parent_club_id);
+        if (typeof tx.$queryRaw === 'function') {
+          await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${contract.parent_club_id} FOR UPDATE`;
+        }
+        const returningPlayer = await tx.players.findUnique({
+          where: { id: playerId },
+          select: { first_name: true, last_name: true, photo_url: true, age: true },
+        });
+        const parentCapacity = await getClubSquadCapacity(tx, contract.parent_club_id, playerId);
+        const returnSquad = parentCapacity
+          ? (resolveIncomingSquad(parentCapacity, returningPlayer?.age, true) || 'FIRST_TEAM')
+          : 'YOUTH_U21';
+        // Trả cầu thủ về CLB chủ quản gốc -> Ưu tiên đội còn chỗ (cho phép tràn tạm nếu cả hai đều đầy)
+        const assignedSquadNumber = await getNextAvailableSquadNumber(tx, contract.parent_club_id, returnSquad, playerId);
         await tx.players.update({
           where: { id: playerId },
           data: {
             current_club_id: contract.parent_club_id,
-            squad_type: 'YOUTH_U21',
-            squad_number: youthSquadNumber,
+            squad_type: returnSquad,
+            squad_number: assignedSquadNumber,
           },
         });
 
@@ -2020,7 +2055,7 @@ export class TransfersService {
               news_type: 'TRANSFER',
               title: `Trở Lại CLB: ${pName} kết thúc hợp đồng mượn`,
               thumbnail_url: p?.photo_url || null,
-              content: `Cầu thủ ${pName} đã chính thức trở lại ${parentClub?.name || 'CLB'} sau khi chấm dứt hợp đồng cho mượn trước hạn với ${borrowerClub?.name || 'đối tác'}. Cầu thủ sẽ gia nhập đội trẻ để tiếp tục rèn luyện.`,
+              content: `Cầu thủ ${pName} đã chính thức trở lại ${parentClub?.name || 'CLB'} sau khi chấm dứt hợp đồng cho mượn trước hạn với ${borrowerClub?.name || 'đối tác'}. Cầu thủ sẽ hội quân cùng ${returnSquad === 'FIRST_TEAM' ? 'Đội Một' : 'Đội Trẻ'}.`,
               published_at: gameDate,
             },
           });
