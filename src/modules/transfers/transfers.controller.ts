@@ -288,6 +288,7 @@ export class TransfersController {
       proposed_wage: body.proposed_wage !== undefined ? Number(body.proposed_wage) : undefined,
       contract_years: body.contract_years !== undefined ? Number(body.contract_years) : undefined,
       signing_bonus: body.signing_bonus !== undefined ? Number(body.signing_bonus) : undefined,
+      compensation_fee: body.compensation_fee !== undefined ? Number(body.compensation_fee) : undefined,
     });
   }
 
@@ -320,6 +321,40 @@ export class TransfersController {
       offerId,
       parseOptionalPositiveBigInt(targetClubId, 'ID CLB'),
     );
+  }
+
+  @Put('staff-offers/:id/respond')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Chấp nhận hoặc từ chối lời đề nghị chiêu mộ nhân sự của CLB (PUT)' })
+  async respondStaffOffer(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: RespondOfferDto,
+  ) {
+    const offerId = parsePositiveBigInt(id, 'ID đề nghị tuyển mộ');
+    const authClubId = parseOptionalPositiveBigInt(user?.clubId, 'ID CLB');
+    const requestedClubId = parseOptionalPositiveBigInt(dto.club_id, 'ID CLB');
+    if (authClubId && requestedClubId && authClubId !== requestedClubId) {
+      throw new ForbiddenException('Bạn chỉ có quyền quyết định đề nghị thuộc CLB của mình');
+    }
+    const sellerClubId = authClubId ?? requestedClubId;
+    if (!sellerClubId) {
+      throw new BadRequestException('Thiếu thông tin CLB quyết định đề nghị (club_id)');
+    }
+    return this.transfersService.respondStaffOffer(offerId, sellerClubId, dto.response);
+  }
+
+  @Post('staff-offers/:id/respond')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Chấp nhận hoặc từ chối lời đề nghị chiêu mộ nhân sự của CLB (POST alias)' })
+  async respondStaffOfferPost(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: RespondOfferDto,
+  ) {
+    return this.respondStaffOffer(user, id, dto);
   }
 
   @Get('club/:clubId/staff')

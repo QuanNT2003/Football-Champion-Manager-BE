@@ -16,7 +16,7 @@ export class FreeAgentTransfersService {
    */
   async settleDay(tx: Prisma.TransactionClient, worldId: bigint) {
     const timeline = await tx.server_timeline.findUnique({ where: { world_id: worldId } });
-    if (!timeline?.is_transfer_window_open || timeline.is_paused) return;
+    if (!timeline || timeline.is_paused) return;
 
     const currency = await tx.currencies.findFirst({ where: { is_active: true, code: 'CASH' } });
     if (!currency) throw new Error('Không tìm thấy tiền tệ CASH cho hợp đồng tự do');
@@ -24,13 +24,16 @@ export class FreeAgentTransfersService {
     const endDate = (years: number) => new Date(startDate.getTime()
       + ((36 - timeline.season_day) + years * 36) * 86400000);
 
-    const players = await tx.players.findMany({
-      where: {
-        world_id: worldId, current_club_id: null,
-        transfer_offers: { some: { status: 'PENDING', to_club_id: null, is_loan: false } },
-      },
-      select: { id: true }, orderBy: { id: 'asc' },
-    });
+    // Free-agent players still settle only while the player transfer window is open.
+    const players = timeline.is_transfer_window_open
+      ? await tx.players.findMany({
+          where: {
+            world_id: worldId, current_club_id: null,
+            transfer_offers: { some: { status: 'PENDING', to_club_id: null, is_loan: false } },
+          },
+          select: { id: true }, orderBy: { id: 'asc' },
+        })
+      : [];
     for (const { id } of players) {
       await tx.$queryRaw`SELECT id FROM players WHERE id = ${id} FOR UPDATE`;
       const player = await tx.players.findUnique({ where: { id } });
@@ -168,9 +171,13 @@ export class FreeAgentTransfersService {
           },
         });
         const years = Math.min(5, Math.max(1, offer.contract_years || 2));
+        const staffSquadType =
+          offer.role_offered === 'HEAD_COACH_YOUTH' || offer.role_offered === 'ASSISTANT_COACH_YOUTH'
+            ? 'YOUTH_U21'
+            : 'FIRST_TEAM';
         await tx.staff_contracts.create({
           data: {
-            staff_id: id, club_id: offer.club_id, role: offer.role_offered, squad_type: 'FIRST_TEAM',
+            staff_id: id, club_id: offer.club_id, role: offer.role_offered, squad_type: staffSquadType,
             salary: offer.proposed_wage, salary_currency_id: currency.id, status: 'ACTIVE',
             start_season_id: BigInt(timeline.season_number), start_season_day: timeline.season_day,
             end_season_id: BigInt(timeline.season_number + years), end_season_day: 36,

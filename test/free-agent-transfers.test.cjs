@@ -119,19 +119,29 @@ for (const kind of ['player', 'staff']) {
   });
 }
 
-test('no offers, closed window, paused world and already employed people are untouched', async () => {
-  for (const setup of [() => {}, f => { f.state.timeline.is_transfer_window_open = false; }, f => { f.state.timeline.is_paused = true; }, f => {
+test('no offers, paused world and already employed people are untouched; closed window blocks players but still settles free-agent staff daily', async () => {
+  for (const setup of [() => {}, f => { f.state.timeline.is_paused = true; }, f => {
     f.state.players[0].current_club_id = 10n;
     f.state.staff_contracts.push({ staff_id: 2n, club_id: 10n, status: 'ACTIVE' });
   }]) {
     const f = fixture(); setup(f);
-    if (f.state.timeline.is_paused || !f.state.timeline.is_transfer_window_open || f.state.players[0].current_club_id) {
+    if (f.state.timeline.is_paused || f.state.players[0].current_club_id) {
       f.offer('player', 1, 20, 1000); f.offer('staff', 2, 20, 1000);
     }
     await f.run();
     assert.equal(f.state.player_contracts.length, 0);
     assert.equal(f.state.staff_contracts.filter(c => c.club_id === 20n).length, 0);
   }
+
+  // Closed player transfer window: free-agent player stays unsigned, free-agent staff still settles daily.
+  const closed = fixture();
+  closed.state.timeline.is_transfer_window_open = false;
+  closed.offer('player', 1, 20, 1000);
+  closed.offer('staff', 2, 20, 1000);
+  await closed.run();
+  assert.equal(closed.state.player_contracts.length, 0);
+  assert.equal(closed.state.staff_contracts.length, 1);
+  assert.equal(closed.state.staff_contracts[0].club_id, 20n);
 });
 
 test('staff signing bonus is paid once; unaffordable offer gives way to the next offer', async () => {
@@ -181,6 +191,7 @@ for (const day of [1, 2, 18, 19]) test(`day ${day} settles before the timeline a
   assert.equal(result.current_day, day + 1);
   assert.deepEqual(events.slice(0, 2), ['settle', 'timeline']);
   assert.equal(events.includes('cancel'), day === 2 || day === 19);
+  assert.equal(events.includes('cancelStaff'), false, 'closing player transfer window must not cancel staff offers');
   assert.equal(events.at(-1), 'licenses');
 });
 

@@ -1504,6 +1504,7 @@ export class TransfersService {
             proposed_wage: Number(existingOffer.proposed_wage),
             contract_years: existingOffer.contract_years,
             signing_bonus: Number(existingOffer.signing_bonus),
+            compensation_fee: Number(existingOffer.compensation_fee || 0),
             status: existingOffer.status,
             createdAt: existingOffer.created_at,
           }
@@ -1518,6 +1519,7 @@ export class TransfersService {
     proposed_wage?: number;
     contract_years?: number;
     signing_bonus?: number;
+    compensation_fee?: number;
   }) {
     const staffId = BigInt(data.staff_id);
     const clubId = BigInt(data.club_id);
@@ -1541,9 +1543,6 @@ export class TransfersService {
       throw new BadRequestException('CLB và nhân sự phải thuộc cùng thế giới');
     }
     const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: staff.world_id } });
-    if (!currentClubId && !timeline?.is_transfer_window_open) {
-      throw new BadRequestException('Thị trường chuyển nhượng đang đóng cửa');
-    }
     if (currentClubId && currentClubId === clubId) {
       throw new BadRequestException('Nhân sự này đã và đang làm việc tại CLB của bạn!');
     }
@@ -1551,7 +1550,21 @@ export class TransfersService {
     const proposedWage = Number(data.proposed_wage) || Math.round((staff.reputation || 5000) * 1.8);
     const contractYears = Math.min(5, Math.max(1, Math.trunc(Number(data.contract_years) || 2)));
     const signingBonus = Math.max(0, Number(data.signing_bonus) || 0);
+    const compensationFee = currentClubId ? Math.max(0, Number(data.compensation_fee) || 0) : 0;
     if (proposedWage <= 0) throw new BadRequestException('Mức lương phải lớn hơn 0');
+
+    const totalUpfrontCost = compensationFee + signingBonus;
+    if (totalUpfrontCost > 0 && typeof this.prisma.financial_accounts?.findFirst === 'function') {
+      const buyerAccount = await this.prisma.financial_accounts.findFirst({ where: { club_id: clubId } });
+      const balanceCash = buyerAccount ? Number(buyerAccount.balance_cash) : 0;
+      if (!buyerAccount || balanceCash < totalUpfrontCost) {
+        throw new BadRequestException({
+          code: 'STAFF_INSUFFICIENT_BUDGET',
+          message: `Ngân sách tiền mặt của CLB không đủ (cần €${totalUpfrontCost.toLocaleString()}, hiện có €${balanceCash.toLocaleString()}).`,
+          params: { required: totalUpfrontCost, balance: balanceCash, otherClub: 0 },
+        });
+      }
+    }
     const requestedRole = data.role_offered?.trim() || staff.staff_type;
     let roleOffered: staff_contracts_role;
     // Older clients can submit a staff category as the contract role.
@@ -1600,10 +1613,12 @@ export class TransfersService {
       const updated = await this.prisma.staff_offers.update({
         where: { id: existing.id },
         data: {
+          current_club_id: currentClubId,
           role_offered: roleOffered,
           proposed_wage: proposedWage,
           contract_years: contractYears,
           signing_bonus: signingBonus,
+          compensation_fee: compensationFee,
           updated_at: new Date(),
         },
       });
@@ -1614,6 +1629,8 @@ export class TransfersService {
           role_offered: updated.role_offered,
           proposed_wage: Number(updated.proposed_wage),
           contract_years: updated.contract_years,
+          signing_bonus: Number(updated.signing_bonus),
+          compensation_fee: Number(updated.compensation_fee || 0),
           status: updated.status,
         },
       };
@@ -1628,6 +1645,7 @@ export class TransfersService {
         proposed_wage: proposedWage,
         contract_years: contractYears,
         signing_bonus: signingBonus,
+        compensation_fee: compensationFee,
         status: 'PENDING',
         season_number: timeline?.season_number,
         season_day: timeline?.season_day,
@@ -1641,8 +1659,271 @@ export class TransfersService {
         role_offered: offer.role_offered,
         proposed_wage: Number(offer.proposed_wage),
         contract_years: offer.contract_years,
+        signing_bonus: Number(offer.signing_bonus),
+        compensation_fee: Number(offer.compensation_fee || 0),
         status: offer.status,
       },
+    };
+  }
+
+  async respondStaffOffer(offerId: bigint, sellerClubId: bigint, response: 'ACCEPTED' | 'REJECTED') {
+    const offer = await this.prisma.staff_offers.findUnique({
+      where: { id: offerId },
+      include: {
+        staff: true,
+        clubs_staff_offers_club_idToclubs: { include: { financial_accounts: true } },
+        clubs_staff_offers_current_club_idToclubs: { include: { financial_accounts: true } },
+      },
+    });
+
+    if (!offer) {
+      throw new NotFoundException('Không tìm thấy lời đề nghị tuyển mộ nhân sự');
+    }
+
+    if (!offer.current_club_id || offer.current_club_id !== sellerClubId) {
+      throw new BadRequestException('Bạn không có quyền quyết định lời đề nghị nhân sự này');
+    }
+
+    if (offer.status !== 'PENDING') {
+      throw new BadRequestException('Lời đề nghị này đã được xử lý trước đó');
+    }
+
+    if (response === 'REJECTED') {
+      await this.prisma.staff_offers.update({
+        where: { id: offerId },
+        data: { status: 'REJECTED', updated_at: new Date() },
+      });
+      return { message: 'Đã từ chối lời đề nghị chuyển nhượng nhân sự' };
+    }
+
+    const buyerClubId = offer.club_id;
+    const buyerClub = offer.clubs_staff_offers_club_idToclubs;
+    const sellerClub = offer.clubs_staff_offers_current_club_idToclubs;
+    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: offer.staff.world_id } });
+    const seasonId = timeline?.season_id ?? 1n;
+    const seasonNumber = Number(timeline?.season_number || 1);
+    const seasonDay = timeline?.season_day || 1;
+    const gameDate = timeline?.real_date ? new Date(timeline.real_date) : this.calculateGameDate(seasonNumber, seasonDay);
+
+    const defaultCurrency =
+      (await this.prisma.currencies.findFirst({ where: { is_active: true, code: 'CASH' } })) ||
+      (await this.prisma.currencies.findFirst({ where: { is_active: true } })) ||
+      (await this.prisma.currencies.findFirst());
+    const currencyId = defaultCurrency ? defaultCurrency.id : 1n;
+
+    const compensationFee = Math.max(0, Number(offer.compensation_fee || 0));
+    const signingBonus = Math.max(0, Number(offer.signing_bonus || 0));
+    const totalBuyerCost = compensationFee + signingBonus;
+    const staffName = offer.staff?.name || 'Nhân sự';
+
+    await this.prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT id FROM staff WHERE id = ${offer.staff_id} FOR UPDATE`;
+        const lockClubs = [buyerClubId, sellerClubId].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        for (const cid of lockClubs) {
+          await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${cid} FOR UPDATE`;
+        }
+      }
+
+      const freshOffer = await tx.staff_offers.findUnique({ where: { id: offerId } });
+      if (!freshOffer || freshOffer.status !== 'PENDING') {
+        throw new BadRequestException('Lời đề nghị này đã được xử lý trước đó');
+      }
+
+      const activeContract = await tx.staff_contracts.findFirst({
+        where: { staff_id: offer.staff_id, club_id: sellerClubId, status: 'ACTIVE' },
+        orderBy: { id: 'desc' },
+      });
+      if (!activeContract) {
+        throw new BadRequestException({
+          code: 'STAFF_NOT_AT_CLUB',
+          message: 'Nhân sự này không còn hợp đồng hiệu lực tại CLB của bạn.',
+          params: {},
+        });
+      }
+
+      if (isSingleSeatStaffRole(offer.role_offered)) {
+        const occupied = await tx.staff_contracts.findFirst({
+          where: {
+            club_id: buyerClubId,
+            role: offer.role_offered,
+            status: 'ACTIVE',
+            staff_id: { not: offer.staff_id },
+          },
+          select: { id: true },
+        });
+        if (occupied) {
+          throw new BadRequestException({
+            code: 'STAFF_ROLE_SLOT_OCCUPIED',
+            message: 'CLB mua đã có nhân sự đảm nhiệm vai trò này.',
+            params: { club: buyerClub?.name || '', otherClub: 1 },
+          });
+        }
+      }
+
+      const buyerFin = await tx.financial_accounts.findFirst({ where: { club_id: buyerClubId } });
+      const sellerFin = await tx.financial_accounts.findFirst({ where: { club_id: sellerClubId } });
+      if ((totalBuyerCost > 0 && !buyerFin) || (compensationFee > 0 && !sellerFin)) {
+        throw new BadRequestException('Tài khoản tài chính của một trong hai CLB không tồn tại');
+      }
+
+      if (totalBuyerCost > 0) {
+        const debit = await tx.financial_accounts.updateMany({
+          where: { id: buyerFin!.id, balance_cash: { gte: totalBuyerCost } },
+          data: { balance_cash: { decrement: totalBuyerCost } },
+        });
+        if (!debit.count) {
+          const currentBalance = Number(buyerFin!.balance_cash);
+          throw new BadRequestException({
+            code: 'STAFF_INSUFFICIENT_BUDGET',
+            message: `${buyerClub?.name || 'CLB mua'} không còn đủ ngân sách tiền mặt để hoàn tất thương vụ (cần €${totalBuyerCost.toLocaleString()}, hiện có €${currentBalance.toLocaleString()}).`,
+            params: {
+              required: totalBuyerCost,
+              balance: currentBalance,
+              club: buyerClub?.name || '',
+              otherClub: 1,
+            },
+          });
+        }
+      }
+
+      if (compensationFee > 0) {
+        await tx.financial_accounts.update({
+          where: { id: sellerFin!.id },
+          data: { balance_cash: { increment: compensationFee } },
+        });
+
+        await tx.financial_transactions.create({
+          data: {
+            club_id: buyerClubId,
+            financial_account_id: buyerFin!.id,
+            type: 'EXPENSE',
+            category: 'TRANSFER_FEE',
+            amount: compensationFee,
+            currency_type: 'CASH',
+            reference_type: 'staff_offers',
+            reference_id: offer.id,
+            description: `Phí bồi thường chiêu mộ nhân sự ${staffName} từ ${sellerClub?.name || 'CLB đối tác'}`,
+            season_id: seasonId,
+            season_day: seasonDay,
+            transaction_date: gameDate,
+          },
+        });
+
+        await tx.financial_transactions.create({
+          data: {
+            club_id: sellerClubId,
+            financial_account_id: sellerFin!.id,
+            type: 'INCOME',
+            category: 'TRANSFER_FEE',
+            amount: compensationFee,
+            currency_type: 'CASH',
+            reference_type: 'staff_offers',
+            reference_id: offer.id,
+            description: `Thu về phí bồi thường chuyển nhượng nhân sự ${staffName} sang ${buyerClub?.name || 'CLB đối tác'}`,
+            season_id: seasonId,
+            season_day: seasonDay,
+            transaction_date: gameDate,
+          },
+        });
+      }
+
+      if (signingBonus > 0) {
+        await tx.financial_transactions.create({
+          data: {
+            club_id: buyerClubId,
+            financial_account_id: buyerFin!.id,
+            type: 'EXPENSE',
+            category: 'SIGNING_BONUS',
+            amount: signingBonus,
+            currency_type: 'CASH',
+            reference_type: 'staff_offers',
+            reference_id: offer.id,
+            description: `Phí lót tay ký hợp đồng nhân sự ${staffName}`,
+            season_id: seasonId,
+            season_day: seasonDay,
+            transaction_date: gameDate,
+          },
+        });
+      }
+
+      // Chấm dứt hợp đồng cũ tại CLB chủ quản
+      await tx.staff_contracts.updateMany({
+        where: { staff_id: offer.staff_id, status: 'ACTIVE' },
+        data: {
+          status: 'TERMINATED',
+          end_date: gameDate,
+          departure_season_number: seasonNumber,
+          departure_season_day: seasonDay,
+        },
+      });
+
+      // Tạo hợp đồng mới tại CLB mua
+      const contractYears = Math.min(5, Math.max(1, offer.contract_years || 2));
+      const endSeason = seasonNumber + contractYears;
+      const endDate = this.calculateGameDate(endSeason, 36);
+      await tx.staff_contracts.create({
+        data: {
+          staff_id: offer.staff_id,
+          club_id: buyerClubId,
+          role: offer.role_offered,
+          squad_type: staffRoleSquadType(offer.role_offered),
+          salary: offer.proposed_wage,
+          salary_currency_id: currencyId,
+          status: 'ACTIVE',
+          start_season_id: BigInt(seasonNumber),
+          start_season_day: seasonDay,
+          end_season_id: BigInt(endSeason),
+          end_season_day: 36,
+          start_date: gameDate,
+          end_date: endDate,
+        },
+      });
+
+      await tx.staff_offers.update({
+        where: { id: offerId },
+        data: { status: 'ACCEPTED', updated_at: new Date() },
+      });
+
+      await tx.staff_offers.updateMany({
+        where: { staff_id: offer.staff_id, status: 'PENDING', id: { not: offerId } },
+        data: { status: 'REJECTED', updated_at: new Date() },
+      });
+
+      // Ghi tin tức CLB cho cả hai bên
+      const buyerClubName = buyerClub?.name || 'CLB';
+      const sellerClubName = sellerClub?.name || 'CLB';
+      const feeText = compensationFee > 0 ? `€${compensationFee.toLocaleString()}` : 'miễn phí';
+      const staffPhoto = offer.staff?.photo_url || null;
+
+      await tx.club_news.create({
+        data: {
+          club_id: buyerClubId,
+          season_id: seasonId,
+          news_type: 'TRANSFER',
+          title: `Nhân Sự Mới: ${buyerClubName} chiêu mộ ${staffName}`,
+          thumbnail_url: staffPhoto,
+          content: `CLB ${buyerClubName} đã hoàn tất thỏa thuận chiêu mộ ${staffName} từ ${sellerClubName} với phí bồi thường ${feeText}, hợp đồng ${contractYears} mùa giải.`,
+          published_at: gameDate,
+        },
+      });
+
+      await tx.club_news.create({
+        data: {
+          club_id: sellerClubId,
+          season_id: seasonId,
+          news_type: 'TRANSFER',
+          title: `Chia Tay Nhân Sự: ${staffName} gia nhập ${buyerClubName}`,
+          thumbnail_url: staffPhoto,
+          content: `CLB ${sellerClubName} đã đồng ý để ${staffName} chuyển sang ${buyerClubName} với khoản phí bồi thường ${feeText}.`,
+          published_at: gameDate,
+        },
+      });
+    });
+
+    return {
+      success: true,
+      message: `Đã hoàn tất chuyển nhượng nhân sự ${staffName} sang ${buyerClub?.name || 'CLB đối tác'}!`,
     };
   }
 

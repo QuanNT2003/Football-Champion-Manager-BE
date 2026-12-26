@@ -35,4 +35,10 @@ export class MakeStaffOfferDto {
   @Type(() => Number)
   @IsNumber()
   signing_bonus?: number;
+
+  @ApiPropertyOptional({ description: 'Phí bồi thường trả cho CLB chủ quản khi nhân sự đang có hợp đồng', example: 250000 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  compensation_fee?: number;
 }

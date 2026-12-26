@@ -162,6 +162,12 @@ export class GameWorldService implements OnApplicationBootstrap {
         `🏁 Mùa ${season.season_number} đã kết thúc ${season.total_days} ngày! Bắt đầu chuyển giao sang Mùa ${nextSeasonNumber} Day 1...`,
       );
 
+      // Chốt các đề nghị nhân sự tự do của ngày cuối mùa trước khi chuyển giao mùa mới
+      await this.prisma.$transaction(tx => this.freeAgentTransfers.settleDay(tx, worldId), {
+        timeout: 120000,
+        isolationLevel: 'ReadCommitted',
+      });
+
       // 1. Chuyển giao mùa giải toàn diện:
       // - Quét BXH thăng / xuống hạng Tier 1 -> 5
       // - Phân bổ suất Cúp C1 / C2 Châu Lục
@@ -207,16 +213,12 @@ export class GameWorldService implements OnApplicationBootstrap {
         await settleDailyFinances(tx, worldId, season.id, nextDay);
       }, { timeout: 120000, isolationLevel: 'ReadCommitted' });
 
-      // Ở các ngày sau kỳ chuyển nhượng: Tự động hủy các offer chưa có kết quả (PENDING -> CANCELLED)
+      // Ở các ngày ngoài kỳ chuyển nhượng: Chỉ tự động hủy đề nghị CẦU THỦ chưa có kết quả (staff không phụ thuộc kỳ chuyển nhượng)
       if (!isTransferWindowOpen) {
         try {
           await this.prisma.transfer_offers.updateMany({
             where: { status: 'PENDING', players: { world_id: worldId } },
             data: { status: 'CANCELLED' },
-          });
-          await this.prisma.staff_offers.updateMany({
-            where: { status: 'PENDING', staff: { world_id: worldId } },
-            data: { status: 'CANCELLED', updated_at: new Date() },
           });
         } catch (err) {
           this.logger.warn('Lỗi khi tự động hủy các offer pending khi đóng cửa thị trường:', err);
