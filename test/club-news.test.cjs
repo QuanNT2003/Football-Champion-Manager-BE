@@ -101,3 +101,31 @@ test('only the owning manager can mark news belonging to that club', async () =>
   assert.equal(rows[34].read_at, null);
   assert.equal(rows[35].read_at, null);
 });
+
+test('markAllClubNewsRead marks every unread item for the club, preserves existing read_at, and leaves other clubs untouched', async () => {
+  const { service, rows } = fixture();
+  const originalReadAt = rows[0].read_at;
+  const first = await service.markAllClubNewsRead(100n, 1n);
+  assert.equal(first.markedCount, 31);
+  assert.equal(first.unreadTotal, 0);
+  assert.ok(first.read_at instanceof Date);
+  assert.equal(rows[0].read_at, originalReadAt, 'already-read item preserves its original read timestamp');
+  assert.ok(rows.slice(0, 35).every(row => row.read_at instanceof Date));
+  assert.equal(rows[35].read_at, null, 'other club remains unread');
+
+  const second = await service.markAllClubNewsRead(100n, 1n);
+  assert.equal(second.markedCount, 0);
+  assert.equal(second.unreadTotal, 0);
+  assert.equal(rows[34].read_at, first.read_at, 'second call does not overwrite read_at');
+
+  const unreadList = await service.getClubNews(1n, 1, 15, undefined, undefined, 'unread');
+  assert.equal(unreadList.total, 0);
+  assert.equal(unreadList.unreadTotal, 0);
+});
+
+test('only the owning manager can mark all news read for an existing club', async () => {
+  const { service, rows } = fixture();
+  await assert.rejects(service.markAllClubNewsRead(200n, 1n), error => error.getStatus() === 403);
+  await assert.rejects(service.markAllClubNewsRead(100n, 99n), error => error.getStatus() === 404);
+  assert.equal(rows[34].read_at, null);
+});

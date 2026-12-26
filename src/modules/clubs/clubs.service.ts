@@ -844,6 +844,19 @@ export class ClubsService {
     return { id: newsId.toString(), is_read: true, read_at: updated.read_at, unreadTotal };
   }
 
+  async markAllClubNewsRead(userId: bigint, clubId: bigint) {
+    const club = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { owner_user_id: true } });
+    if (!club) throw new NotFoundException('Không tìm thấy CLB');
+    if (club.owner_user_id !== userId) throw new ForbiddenException('Bạn không có quyền quản lý CLB này');
+    const now = new Date();
+    const result = await this.prisma.club_news.updateMany({
+      where: { club_id: clubId, read_at: null },
+      data: { read_at: now },
+    });
+    const unreadTotal = await this.prisma.club_news.count({ where: { club_id: clubId, read_at: null } });
+    return { markedCount: result.count, read_at: now, unreadTotal };
+  }
+
   /**
    * 1. TAB PLAYERS: Lấy danh sách cầu thủ gồm 2 list Đội 1 và Đội Trẻ
    */

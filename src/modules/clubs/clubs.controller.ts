@@ -96,6 +96,14 @@ export class ClubsController {
     return this.clubsService.getClubNews(BigInt(id), Number(page), Number(limit), newsType, search, readStatus);
   }
 
+  @Post(':id/news/read-all')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Đánh dấu tất cả thông báo CLB đã đọc' })
+  async markAllClubNewsRead(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.clubsService.markAllClubNewsRead(BigInt(user.id), BigInt(id));
+  }
+
   @Post(':id/news/:newsId/read')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
