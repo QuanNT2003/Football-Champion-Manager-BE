@@ -29,7 +29,7 @@ export class StaffLicenseService {
     const [timeline, contracts, courses] = await Promise.all([
       this.prisma.server_timeline.findUnique({ where: { world_id: club.world_id } }),
       this.prisma.staff_contracts.findMany({
-        where: { club_id: clubId, status: 'ACTIVE' },
+        where: { club_id: clubId, status: 'ACTIVE', staff: { id: { gt: 0n } } },
         select: { staff: { select: { id: true, coaching_license: true, ovr: true, potential: true } } },
       }),
       this.prisma.staff_license_courses.findMany({ where: { club_id: clubId }, orderBy: { id: 'desc' }, distinct: ['staff_id'] }),

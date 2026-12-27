@@ -60,7 +60,7 @@ export class MatchLineupService {
     let coachStyle = 'BALANCED';
     if (!formation) {
       const contracts = await tx.staff_contracts.findMany({
-        where: { club_id: clubId, status: 'ACTIVE', role: { in: ['HEAD_COACH', 'HEAD_COACH_YOUTH'] } },
+        where: { club_id: clubId, status: 'ACTIVE', role: { in: ['HEAD_COACH', 'HEAD_COACH_YOUTH'] }, staff: { id: { gt: 0n } } },
         include: { staff: true }, orderBy: { id: 'asc' },
       });
       const coach = (squadType !== 'FIRST_TEAM'

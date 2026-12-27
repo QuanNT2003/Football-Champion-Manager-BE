@@ -2015,7 +2015,7 @@ export class TransfersService {
         orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       }),
       this.prisma.staff_contracts.findMany({
-        where: { club_id: clubId },
+        where: { club_id: clubId, staff: { id: { gt: 0n } } },
         include: { staff: { select: staffSummary } },
         orderBy: [{ start_date: 'desc' }, { id: 'desc' }],
       }),
@@ -2090,6 +2090,7 @@ export class TransfersService {
       where: {
         club_id: clubId,
         status: 'ACTIVE',
+        staff: { id: { gt: 0n } },
       },
       include: {
         staff: {

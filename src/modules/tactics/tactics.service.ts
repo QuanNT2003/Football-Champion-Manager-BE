@@ -60,6 +60,7 @@ export class TacticsService {
           club_id: clubId,
           status: 'ACTIVE',
           role: isYouthSquad ? 'HEAD_COACH_YOUTH' : 'HEAD_COACH',
+          staff: { id: { gt: 0n } },
         },
         include: {
           staff: {
@@ -93,6 +94,7 @@ export class TacticsService {
           club_id: clubId,
           role: isYouthSquad ? 'ASSISTANT_COACH_YOUTH' : 'ASSISTANT_COACH',
           status: 'ACTIVE',
+          staff: { id: { gt: 0n } },
         },
       include: {
         staff: {

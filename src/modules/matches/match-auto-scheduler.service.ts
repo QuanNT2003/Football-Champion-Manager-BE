@@ -4,7 +4,14 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { MatchSimulatorService } from './match-simulator.service';
 
-const MAX_CONCURRENT_MATCHES = 50;
+const BATCH_SIZE = 50;
+const MAX_CONCURRENT_MATCHES = 8;
+const DUE_MATCH_STATUSES = ['SCHEDULED', 'NOT_STARTED', 'WAITING', ''] as const;
+
+export function formatUtcClock(now: Date): string {
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${pad(now.getUTCHours())}:${pad(now.getUTCMinutes())}:${pad(now.getUTCSeconds())}`;
+}
 
 @Injectable()
 export class MatchAutoSchedulerService implements OnApplicationBootstrap {
@@ -13,8 +20,8 @@ export class MatchAutoSchedulerService implements OnApplicationBootstrap {
 
   constructor(private readonly prisma: PrismaService, private readonly simulator: MatchSimulatorService) {}
 
-  async onApplicationBootstrap() {
-    await this.processDueMatches();
+  onApplicationBootstrap() {
+    void this.processDueMatches();
   }
 
   @Cron(CronExpression.EVERY_MINUTE, { timeZone: 'UTC' })
@@ -30,41 +37,50 @@ export class MatchAutoSchedulerService implements OnApplicationBootstrap {
       const runningSeasons = activeSeasons.filter(season => !season.server_timeline.some(timeline => timeline.is_paused));
       if (!runningSeasons.length) return;
 
-      const currentUtcClock = new Date(Date.UTC(1970, 0, 1, now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds()));
-      const baseWhere: Prisma.matchesWhereInput = {
-        status: { in: ['SCHEDULED', 'NOT_STARTED', 'WAITING', ''] },
-        home_club_id: { not: null },
-        away_club_id: { not: null },
-        OR: runningSeasons.map(season => ({
-          season_id: season.id,
-          OR: [
-            { season_day: { lt: season.current_day } },
-            { season_day: season.current_day, kickoff_time: { lte: currentUtcClock } },
-          ],
-        })),
-      };
-      const attemptedIds: bigint[] = [];
+      const utcClock = formatUtcClock(now);
+      const seasonConditions = runningSeasons.map(
+        season => Prisma.sql`(season_id = ${season.id} AND (season_day < ${season.current_day} OR (season_day = ${season.current_day} AND kickoff_time <= CAST(${utcClock} AS TIME))))`,
+      );
+      const skipIds: bigint[] = [];
+      const seenIds = new Set<bigint>();
       let totalDue = 0;
       let totalFailed = 0;
 
       while (true) {
-        const dueMatches = await this.prisma.matches.findMany({
-          where: { ...baseWhere, ...(attemptedIds.length ? { id: { notIn: attemptedIds } } : {}) },
-          select: { id: true },
-          orderBy: [{ season_day: 'asc' }, { kickoff_time: 'asc' }, { id: 'asc' }],
-          take: MAX_CONCURRENT_MATCHES,
-        });
-        if (!dueMatches.length) break;
+        const whereParts: Prisma.Sql[] = [
+          Prisma.sql`status IN (${Prisma.join(DUE_MATCH_STATUSES)})`,
+          Prisma.sql`home_club_id IS NOT NULL`,
+          Prisma.sql`away_club_id IS NOT NULL`,
+          Prisma.sql`(${Prisma.join(seasonConditions, ' OR ')})`,
+        ];
+        if (skipIds.length) {
+          whereParts.push(Prisma.sql`id NOT IN (${Prisma.join(skipIds)})`);
+        }
 
-        attemptedIds.push(...dueMatches.map(match => match.id));
-        totalDue += dueMatches.length;
-        const outcomes = await Promise.allSettled(dueMatches.map(match => this.simulator.simulateMatch(match.id)));
-        outcomes.forEach((outcome, index) => {
-          if (outcome.status === 'rejected') {
-            totalFailed++;
-            this.logger.error(`Không thể tự động mô phỏng trận ${dueMatches[index].id}; sẽ thử lại ở lượt quét sau`, outcome.reason);
-          }
-        });
+        const dueMatches = await this.prisma.$queryRaw<Array<{ id: bigint | number | string }>>(Prisma.sql`
+          SELECT id
+          FROM matches
+          WHERE ${Prisma.join(whereParts, ' AND ')}
+          ORDER BY season_day ASC, kickoff_time ASC, id ASC
+          LIMIT ${BATCH_SIZE}
+        `);
+        const batchIds = dueMatches.map(match => BigInt(match.id)).filter(id => !seenIds.has(id));
+        if (!batchIds.length) break;
+
+        batchIds.forEach(id => seenIds.add(id));
+        totalDue += batchIds.length;
+
+        for (let offset = 0; offset < batchIds.length; offset += MAX_CONCURRENT_MATCHES) {
+          const chunk = batchIds.slice(offset, offset + MAX_CONCURRENT_MATCHES);
+          const outcomes = await Promise.allSettled(chunk.map(matchId => this.simulator.simulateMatch(matchId)));
+          outcomes.forEach((outcome, index) => {
+            if (outcome.status === 'rejected') {
+              totalFailed++;
+              skipIds.push(chunk[index]);
+              this.logger.error(`Không thể tự động mô phỏng trận ${chunk[index]}; sẽ thử lại ở lượt quét sau`, outcome.reason);
+            }
+          });
+        }
       }
 
       if (totalDue) this.logger.log(`Đã quét ${totalDue} trận đến giờ; lỗi cần thử lại: ${totalFailed}`);

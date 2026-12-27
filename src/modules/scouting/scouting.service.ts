@@ -46,12 +46,12 @@ export class ScoutingService implements OnApplicationBootstrap {
   }
 
   private async scouts(tx: Prisma.TransactionClient, clubId: bigint) {
-    const contracts = await tx.staff_contracts.findMany({ where: { club_id: clubId, status: 'ACTIVE', role: { in: [...scoutRoles] } }, include: { staff: { include: { staff_attributes: true } } }, orderBy: { id: 'desc' } });
+    const contracts = await tx.staff_contracts.findMany({ where: { club_id: clubId, status: 'ACTIVE', role: { in: [...scoutRoles] }, staff: { id: { gt: 0n } } }, include: { staff: { include: { staff_attributes: true } } }, orderBy: { id: 'desc' } });
     return [...new Map(contracts.map(c => [c.staff_id, { id: c.staff_id.toString(), name: c.staff.name, role: c.role, ...scoutQuality(c.staff.staff_attributes) }])).values()];
   }
 
   private async recommendations(tx: Prisma.TransactionClient, clubId: bigint) {
-    const coach = await tx.staff_contracts.findFirst({ where: { club_id: clubId, status: 'ACTIVE', role: 'HEAD_COACH', squad_type: 'FIRST_TEAM' }, include: { staff: {
+    const coach = await tx.staff_contracts.findFirst({ where: { club_id: clubId, status: 'ACTIVE', role: 'HEAD_COACH', squad_type: 'FIRST_TEAM', staff: { id: { gt: 0n } } }, include: { staff: {
       include: { preferred_formation: true, secondary_formation: true },
     } }, orderBy: { id: 'desc' } });
     if (!coach) return { coach: null, formation: null, needs: [] };
