@@ -131,6 +131,40 @@ export class CompetitionsController {
     return this.competitionsService.getCompetitionTeams(BigInt(id), countryId, groupId);
   }
 
+  @Get(':id/fixtures')
+  @ApiOperation({ summary: 'Lấy lịch thi đấu theo vòng của giải đấu (mặc định vòng hiện tại)' })
+  @ApiQuery({ name: 'seasonId', required: false })
+  @ApiQuery({ name: 'countryId', required: false })
+  @ApiQuery({ name: 'groupId', required: false })
+  @ApiQuery({ name: 'roundNo', required: false })
+  async getCompetitionFixtures(
+    @Param('id') id: string,
+    @Query('seasonId') seasonId?: string,
+    @Query('countryId') countryId?: string,
+    @Query('groupId') groupId?: string,
+    @Query('roundNo') roundNo?: string,
+  ) {
+    const parsedRound = roundNo != null && roundNo !== '' && !Number.isNaN(Number(roundNo))
+      ? Number(roundNo)
+      : undefined;
+    return this.competitionsService.getCompetitionFixtures(BigInt(id), {
+      seasonId: seasonId ? BigInt(seasonId) : undefined,
+      countryId,
+      groupId,
+      roundNo: parsedRound,
+    });
+  }
+
+  @Get(':id/history')
+  @ApiOperation({ summary: 'Lấy lịch sử các nhà vô địch của giải đấu qua từng mùa giải' })
+  @ApiQuery({ name: 'countryId', required: false })
+  async getCompetitionHistory(
+    @Param('id') id: string,
+    @Query('countryId') countryId?: string,
+  ) {
+    return this.competitionsService.getCompetitionHistory(BigInt(id), countryId);
+  }
+
   @Post('initialize-season')
   @ApiOperation({ summary: 'Khởi tạo mùa giải mới: kích hoạt giải đấu, phân bổ CLB và sinh lịch thi đấu' })
   async initializeSeason(@Body() dto: InitializeSeasonDto) {

@@ -8,6 +8,13 @@ import {
 } from '@/common/match-schedule';
 import { SeasonTrophiesService } from './season-trophies.service';
 import { AiClubMaintenanceService } from './ai-club-maintenance.service';
+import {
+  buildCompetitionHistorySummary,
+  buildStandingsQualificationRules,
+  CompetitionSeasonHistoryItem,
+  ContinentalSlotsInfo,
+  selectDefaultRoundNo,
+} from './competition-standings-rules';
 import { AcademyService } from '../academy/academy.service';
 import { BadRequestException, Injectable, NotFoundException, OnModuleInit, Optional, Logger } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -375,6 +382,11 @@ export class CompetitionsService implements OnModuleInit {
       where: whereCs,
       orderBy: { id: 'desc' },
       include: {
+        competition_season_qualification_rules: {
+          include: {
+            competition_qualification_rules: true,
+          },
+        },
         competition_stages: {
           include: {
             stage_groups: {
@@ -409,6 +421,11 @@ export class CompetitionsService implements OnModuleInit {
         where: { competition_id: competitionId },
         orderBy: { id: 'desc' },
         include: {
+          competition_season_qualification_rules: {
+            include: {
+              competition_qualification_rules: true,
+            },
+          },
           competition_stages: {
             include: {
               stage_groups: {
@@ -498,12 +515,55 @@ export class CompetitionsService implements OnModuleInit {
       }))
       .filter((g) => g.standings.length > 0);
 
+    // Resolve dynamic qualification / promotion / relegation rules for this competition & country
+    const effectiveCountryId = compSeason?.country_id ?? (countryId ? BigInt(countryId) : null);
+    let continentalSlots: ContinentalSlotsInfo | null = null;
+    if (isDomestic && comp?.tier === 1 && effectiveCountryId) {
+      try {
+        continentalSlots = await this.getContinentalSlotsByCountry(effectiveCountryId);
+      } catch {
+        continentalSlots = null;
+      }
+    }
+    const dbRules = ((compSeason as any)?.competition_season_qualification_rules || [])
+      .map((item: any) => item.competition_qualification_rules)
+      .filter(Boolean);
+
+    const activeGroup = groupId ? groups.find((g) => g.id === groupId) : groups[0];
+    const teamCountForRules =
+      activeGroup?.standings?.length ||
+      standings.length ||
+      comp?.total_teams ||
+      16;
+
+    const qualificationRules = buildStandingsQualificationRules({
+      competitionType: comp?.competition_type,
+      formatType,
+      tier: comp?.tier ?? null,
+      teamCount: teamCountForRules,
+      continentalSlots,
+      dbRules,
+    });
+
+    const qualificationMeta = {
+      tier: comp?.tier ?? null,
+      teamCount: teamCountForRules,
+      countryRank: continentalSlots?.rank ?? null,
+      confedCode: continentalSlots?.confedCode ?? null,
+      slots: continentalSlots
+        ? { c1: continentalSlots.c1, c2: continentalSlots.c2, c3: continentalSlots.c3 }
+        : null,
+    };
+
     if (standings.length > 0 || groups.length > 0) {
       return {
         competitionId: competitionId.toString(),
+        seasonId: compSeason?.season_id?.toString() ?? null,
         stageName: stage?.name || 'Group Stage',
         formatType,
         formatLabel,
+        qualificationRules,
+        qualificationMeta,
         groups: groups.length > 0 ? groups : undefined,
         standings: standings.map((s, idx) => ({
           id: s.id.toString(),
@@ -531,11 +591,517 @@ export class CompetitionsService implements OnModuleInit {
     // Nếu giải đấu không tổ chức hoặc chưa có dữ liệu bảng điểm trong mùa này:
     return {
       competitionId: competitionId.toString(),
+      seasonId: compSeason?.season_id?.toString() ?? null,
       stageName: stage?.name || 'Upcoming',
       formatType,
       formatLabel,
+      qualificationRules,
+      qualificationMeta,
       groups: undefined,
       standings: [],
+    };
+  }
+
+  /**
+   * Lấy lịch thi đấu theo vòng (mặc định trả về vòng hiện tại dựa theo server_timeline / vòng chưa đá gần nhất).
+   */
+  async getCompetitionFixtures(
+    competitionId: bigint,
+    options?: { seasonId?: bigint; countryId?: string; groupId?: string; roundNo?: number },
+  ) {
+    const comp = await this.prisma.competitions.findUnique({ where: { id: competitionId } });
+    const isDomestic = comp?.scope === 'DOMESTIC';
+    const isContinental = comp?.scope === 'CONTINENTAL' || comp?.scope === 'REGIONAL';
+
+    const whereCs: any = {
+      competition_id: competitionId,
+      ...(options?.seasonId ? { season_id: options.seasonId } : {}),
+    };
+    if (isDomestic && options?.countryId) {
+      whereCs.country_id = BigInt(options.countryId);
+    } else if (isContinental && options?.countryId) {
+      const country = await this.prisma.countries.findUnique({
+        where: { id: BigInt(options.countryId) },
+        select: { confederation_id: true },
+      });
+      if (country?.confederation_id) {
+        whereCs.confederation_id = country.confederation_id;
+      }
+    }
+
+    let compSeason = await this.prisma.competition_seasons.findFirst({
+      where: whereCs,
+      orderBy: { id: 'desc' },
+      include: {
+        seasons: { select: { id: true, world_id: true, season_number: true, name: true } },
+        competition_stages: {
+          orderBy: { order_no: 'asc' },
+          include: {
+            stage_rounds: { orderBy: [{ round_season_day: 'asc' }, { round_no: 'asc' }] },
+          },
+        },
+      },
+    });
+    if (!compSeason && !options?.seasonId && !isContinental) {
+      compSeason = await this.prisma.competition_seasons.findFirst({
+        where: { competition_id: competitionId },
+        orderBy: { id: 'desc' },
+        include: {
+          seasons: { select: { id: true, world_id: true, season_number: true, name: true } },
+          competition_stages: {
+            orderBy: { order_no: 'asc' },
+            include: {
+              stage_rounds: { orderBy: [{ round_season_day: 'asc' }, { round_no: 'asc' }] },
+            },
+          },
+        },
+      });
+    }
+
+    if (!compSeason) {
+      return {
+        competitionId: competitionId.toString(),
+        seasonId: null,
+        seasonNumber: null,
+        currentSeasonDay: null,
+        currentRoundNo: null,
+        selectedRoundNo: null,
+        rounds: [],
+        matches: [],
+      };
+    }
+
+    const timeline =
+      typeof this.prisma.server_timeline?.findUnique === 'function' && compSeason.seasons?.world_id
+        ? await this.prisma.server_timeline.findUnique({
+            where: { world_id: compSeason.seasons.world_id },
+            select: { season_day: true },
+          })
+        : null;
+    const currentSeasonDay = timeline?.season_day ?? null;
+
+    const matchBaseWhere: any = {
+      competition_season_id: compSeason.id,
+      ...(options?.groupId ? { group_id: BigInt(options.groupId) } : {}),
+    };
+
+    // Load lightweight match round/status index to compute accurate round list & counts
+    const matchIndex = await this.prisma.matches.findMany({
+      where: matchBaseWhere,
+      select: {
+        id: true,
+        round_id: true,
+        season_day: true,
+        status: true,
+        stage_rounds: { select: { id: true, round_no: true, name: true, round_season_day: true } },
+        competition_stages: { select: { name: true, stage_type: true, order_no: true } },
+      },
+      orderBy: [{ season_day: 'asc' }, { id: 'asc' }],
+    });
+
+    // Build sequential round list (unique by stage+round_no or round_id, ordered chronologically)
+    const roundMap = new Map<
+      string,
+      {
+        key: string;
+        id: string;
+        roundIds: bigint[];
+        roundNo: number;
+        rawRoundNo: number;
+        name: string;
+        seasonDay: number;
+        stageName: string;
+        stageType: string;
+        stageOrder: number;
+        matchCount: number;
+        finishedCount: number;
+      }
+    >();
+
+    for (const m of matchIndex) {
+      const stageOrder = m.competition_stages?.order_no ?? 1;
+      const stageName = m.competition_stages?.name || 'Regular Season';
+      const stageType = m.competition_stages?.stage_type || 'LEAGUE';
+      const rawRoundNo = m.stage_rounds?.round_no ?? 1;
+      const roundName = m.stage_rounds?.name || `Round ${rawRoundNo}`;
+      const seasonDay = m.stage_rounds?.round_season_day ?? m.season_day ?? 1;
+      const key = `${stageOrder}:${rawRoundNo}:${roundName}`;
+
+      let entry = roundMap.get(key);
+      if (!entry) {
+        entry = {
+          key,
+          id: m.stage_rounds?.id?.toString() || key,
+          roundIds: [],
+          roundNo: rawRoundNo,
+          rawRoundNo,
+          name: roundName,
+          seasonDay,
+          stageName,
+          stageType,
+          stageOrder,
+          matchCount: 0,
+          finishedCount: 0,
+        };
+        roundMap.set(key, entry);
+      }
+      if (m.round_id && !entry.roundIds.includes(m.round_id)) {
+        entry.roundIds.push(m.round_id);
+      }
+      entry.matchCount++;
+      if (isFinishedMatch(m as any)) {
+        entry.finishedCount++;
+      }
+    }
+
+    const sortedRounds = Array.from(roundMap.values()).sort(
+      (a, b) => a.stageOrder - b.stageOrder || a.seasonDay - b.seasonDay || a.rawRoundNo - b.rawRoundNo,
+    );
+    // Assign unique sequential display/query round numbers (1..N) across multi-stage cups
+    const hasDuplicateRawNo = new Set(sortedRounds.map((r) => r.rawRoundNo)).size !== sortedRounds.length;
+    sortedRounds.forEach((r, idx) => {
+      if (hasDuplicateRawNo) r.roundNo = idx + 1;
+    });
+
+    const currentRoundNo = selectDefaultRoundNo(sortedRounds, currentSeasonDay);
+    const requestedRound =
+      options?.roundNo != null && sortedRounds.some((r) => r.roundNo === options.roundNo)
+        ? options.roundNo
+        : currentRoundNo;
+    const selectedRoundEntry = sortedRounds.find((r) => r.roundNo === requestedRound) || null;
+
+    let roundMatches: any[] = [];
+    if (selectedRoundEntry) {
+      const roundMatchWhere: any = {
+        ...matchBaseWhere,
+        ...(selectedRoundEntry.roundIds.length > 0
+          ? { round_id: { in: selectedRoundEntry.roundIds } }
+          : { season_day: selectedRoundEntry.seasonDay }),
+      };
+
+      const rows = await this.prisma.matches.findMany({
+        where: roundMatchWhere,
+        include: {
+          clubs_matches_home_club_idToclubs: {
+            select: { id: true, name: true, short_name: true, logo_url: true },
+          },
+          clubs_matches_away_club_idToclubs: {
+            select: { id: true, name: true, short_name: true, logo_url: true },
+          },
+          stadiums: { select: { id: true, name: true } },
+          stage_groups: { select: { id: true, name: true } },
+          stage_rounds: { select: { round_no: true, name: true } },
+          competition_stages: { select: { name: true } },
+        },
+        orderBy: [{ match_date: 'asc' }, { kickoff_time: 'asc' }, { id: 'asc' }],
+      });
+
+      roundMatches = rows.map((m) => ({
+        id: m.id.toString(),
+        seasonDay: m.season_day,
+        matchDate: m.match_date instanceof Date ? m.match_date.toISOString().slice(0, 10) : String(m.match_date || ''),
+        kickoffTime: m.kickoff_time instanceof Date ? formatKickoffTime(m.kickoff_time) : String(m.kickoff_time || '20:00:00'),
+        status: m.status,
+        roundNo: selectedRoundEntry.roundNo,
+        roundName: m.stage_rounds?.name || selectedRoundEntry.name,
+        stageName: m.competition_stages?.name || selectedRoundEntry.stageName,
+        groupId: m.group_id?.toString() ?? null,
+        groupName: m.stage_groups?.name ?? null,
+        homeScore: m.home_score,
+        awayScore: m.away_score,
+        homePenaltyScore: m.home_penalty_score,
+        awayPenaltyScore: m.away_penalty_score,
+        resultType: m.result_type,
+        homeClub: m.clubs_matches_home_club_idToclubs
+          ? {
+              id: m.clubs_matches_home_club_idToclubs.id.toString(),
+              name: m.clubs_matches_home_club_idToclubs.name,
+              short_name: m.clubs_matches_home_club_idToclubs.short_name,
+              logo_url: m.clubs_matches_home_club_idToclubs.logo_url,
+            }
+          : null,
+        awayClub: m.clubs_matches_away_club_idToclubs
+          ? {
+              id: m.clubs_matches_away_club_idToclubs.id.toString(),
+              name: m.clubs_matches_away_club_idToclubs.name,
+              short_name: m.clubs_matches_away_club_idToclubs.short_name,
+              logo_url: m.clubs_matches_away_club_idToclubs.logo_url,
+            }
+          : null,
+        stadium: m.stadiums
+          ? { id: m.stadiums.id.toString(), name: m.stadiums.name }
+          : null,
+      }));
+    }
+
+    return {
+      competitionId: competitionId.toString(),
+      seasonId: compSeason.season_id.toString(),
+      seasonNumber: compSeason.seasons?.season_number ?? null,
+      currentSeasonDay,
+      currentRoundNo,
+      selectedRoundNo: requestedRound,
+      rounds: sortedRounds.map((r) => ({
+        id: r.id,
+        roundNo: r.roundNo,
+        name: r.name,
+        seasonDay: r.seasonDay,
+        stageName: r.stageName,
+        stageType: r.stageType,
+        matchCount: r.matchCount,
+        finishedCount: r.finishedCount,
+      })),
+      matches: roundMatches,
+    };
+  }
+
+  /**
+   * Lấy lịch sử các nhà vô địch của giải đấu qua từng mùa giải.
+   * Kết hợp `club_trophies` (đã trao cúp) và `competition_seasons` đã hoàn tất (standings/chung kết)
+   * để đảm bảo đầy đủ cho cả 112 quốc gia, các bảng Tier 2..4 và Cúp Châu Lục.
+   */
+  async getCompetitionHistory(competitionId: bigint, countryId?: string) {
+    const comp = await this.prisma.competitions.findUnique({ where: { id: competitionId } });
+    if (!comp) {
+      return {
+        competitionId: competitionId.toString(),
+        competitionName: '',
+        seasons: [],
+        mostTitles: [],
+      };
+    }
+
+    const isDomestic = comp.scope === 'DOMESTIC';
+    const isContinental = comp.scope === 'CONTINENTAL' || comp.scope === 'REGIONAL';
+    let confederationId: bigint | null = null;
+
+    if (isContinental && countryId) {
+      const country = await this.prisma.countries.findUnique({
+        where: { id: BigInt(countryId) },
+        select: { confederation_id: true },
+      });
+      confederationId = country?.confederation_id ?? null;
+    }
+
+    const seasonMap = new Map<string, CompetitionSeasonHistoryItem>();
+
+    // 1. Primary source: club_trophies filtered by competition + country/confederation scope
+    if (typeof this.prisma.club_trophies?.findMany === 'function') {
+      const trophyWhere: any = {
+        competition_id: competitionId,
+        title_type: { in: ['CHAMPION', 'RUNNER_UP', 'THIRD_PLACE'] },
+      };
+      if (isDomestic && countryId) {
+        trophyWhere.clubs = { country_id: BigInt(countryId) };
+      } else if (isContinental && confederationId) {
+        trophyWhere.clubs = { countries: { confederation_id: confederationId } };
+      }
+
+      const trophies = await this.prisma.club_trophies.findMany({
+        where: trophyWhere,
+        include: {
+          clubs: { select: { id: true, name: true, short_name: true, logo_url: true } },
+          seasons: { select: { id: true, name: true, season_number: true } },
+        },
+        orderBy: [{ season_number: 'desc' }, { rank_position: 'asc' }],
+      });
+
+      for (const tr of trophies) {
+        const key = `${tr.season_id.toString()}:MAIN`;
+        let entry = seasonMap.get(key);
+        if (!entry) {
+          entry = {
+            seasonId: tr.season_id.toString(),
+            seasonNumber: tr.seasons?.season_number ?? tr.season_number,
+            seasonName: tr.seasons?.name || `Season ${tr.season_number}`,
+            groupName: null,
+            achievedAt: tr.achieved_at ? tr.achieved_at.toISOString() : null,
+            champion: null,
+            runnerUp: null,
+            thirdPlace: null,
+            finalScore: null,
+          };
+          seasonMap.set(key, entry);
+        }
+        const clubBrief = tr.clubs
+          ? {
+              id: tr.clubs.id.toString(),
+              name: tr.clubs.name,
+              short_name: tr.clubs.short_name,
+              logo_url: tr.clubs.logo_url,
+            }
+          : null;
+        if (tr.title_type === 'CHAMPION') entry.champion = clubBrief;
+        else if (tr.title_type === 'RUNNER_UP') entry.runnerUp = clubBrief;
+        else if (tr.title_type === 'THIRD_PLACE') entry.thirdPlace = clubBrief;
+      }
+    }
+
+    // 2. Supplement from completed competition_seasons (covers multi-country/multi-group leagues & completed cups)
+    const csWhere: any = {
+      competition_id: competitionId,
+      OR: [
+        { is_trophies_awarded: true },
+        { status: 'COMPLETED' },
+        { seasons: { status: 'COMPLETED' } },
+      ],
+    };
+    if (isDomestic && countryId) {
+      csWhere.country_id = BigInt(countryId);
+    } else if (isContinental && confederationId) {
+      csWhere.confederation_id = confederationId;
+    }
+
+    const completedSeasons = await this.prisma.competition_seasons.findMany({
+      where: csWhere,
+      include: {
+        seasons: { select: { id: true, name: true, season_number: true, end_date: true } },
+        competition_stages: {
+          orderBy: { order_no: 'asc' },
+          include: {
+            stage_groups: {
+              orderBy: { order_no: 'asc' },
+              include: {
+                stage_standings: {
+                  include: { clubs: { select: { id: true, name: true, short_name: true, logo_url: true } } },
+                  orderBy: [{ points: 'desc' }, { goal_difference: 'desc' }, { goals_for: 'desc' }],
+                  take: 3,
+                },
+              },
+            },
+            stage_standings: {
+              include: { clubs: { select: { id: true, name: true, short_name: true, logo_url: true } } },
+              orderBy: [{ points: 'desc' }, { goal_difference: 'desc' }, { goals_for: 'desc' }],
+              take: 3,
+            },
+          },
+        },
+      },
+      orderBy: { id: 'desc' },
+    });
+
+    const isLeagueComp = comp.competition_type === 'DOMESTIC_LEAGUE';
+    for (const cs of completedSeasons) {
+      const seasonIdStr = cs.season_id.toString();
+      const seasonNumber = cs.seasons?.season_number ?? 1;
+      const seasonName = cs.seasons?.name || `Season ${seasonNumber}`;
+      const achievedAt = cs.seasons?.end_date ? cs.seasons.end_date.toISOString() : null;
+
+      if (isLeagueComp) {
+        const stage = cs.competition_stages?.[0];
+        if (!stage) continue;
+        const groupsWithStandings = (stage.stage_groups || []).filter((g) => (g.stage_standings || []).length > 0);
+        const hasMultipleGroups = groupsWithStandings.length > 1;
+
+        const buckets = hasMultipleGroups
+          ? groupsWithStandings.map((g) => ({ key: `${seasonIdStr}:${g.code || g.id.toString()}`, groupName: g.name, rows: g.stage_standings }))
+          : [{ key: `${seasonIdStr}:MAIN`, groupName: null as string | null, rows: groupsWithStandings[0]?.stage_standings || stage.stage_standings || [] }];
+
+        for (const b of buckets) {
+          if (!b.rows.length || seasonMap.has(b.key)) continue;
+          const toBrief = (row: any) =>
+            row?.clubs
+              ? {
+                  id: row.clubs.id.toString(),
+                  name: row.clubs.name,
+                  short_name: row.clubs.short_name,
+                  logo_url: row.clubs.logo_url,
+                  points: row.points,
+                }
+              : null;
+          seasonMap.set(b.key, {
+            seasonId: seasonIdStr,
+            seasonNumber,
+            seasonName,
+            groupName: b.groupName,
+            achievedAt,
+            champion: toBrief(b.rows[0]),
+            runnerUp: toBrief(b.rows[1]),
+            thirdPlace: toBrief(b.rows[2]),
+            finalScore: null,
+          });
+        }
+      } else {
+        const key = `${seasonIdStr}:MAIN`;
+        const existing = seasonMap.get(key);
+        if (existing?.champion && existing?.finalScore) continue;
+
+        const finishedMatches = await this.prisma.matches.findMany({
+          where: {
+            competition_season_id: cs.id,
+            status: { in: ['FINISHED', 'COMPLETED'] },
+            home_score: { not: null },
+            away_score: { not: null },
+          },
+          include: {
+            stage_rounds: { select: { name: true } },
+            competition_stages: { select: { name: true } },
+            clubs_matches_home_club_idToclubs: { select: { id: true, name: true, short_name: true, logo_url: true } },
+            clubs_matches_away_club_idToclubs: { select: { id: true, name: true, short_name: true, logo_url: true } },
+          },
+          orderBy: [{ season_day: 'desc' }, { kickoff_time: 'desc' }],
+          take: 10,
+        });
+
+        const finalMatch =
+          finishedMatches.find((m) => {
+            const rn = (m.stage_rounds?.name || '').toLowerCase();
+            const sn = (m.competition_stages?.name || '').toLowerCase();
+            return rn.includes('final') || rn.includes('chung kết') || sn.includes('final') || sn.includes('chung kết');
+          }) || finishedMatches[0];
+
+        if (!finalMatch || !finalMatch.home_club_id || !finalMatch.away_club_id) continue;
+        const winnerId = singleMatchWinner(finalMatch as any);
+        const homeBrief = finalMatch.clubs_matches_home_club_idToclubs
+          ? {
+              id: finalMatch.clubs_matches_home_club_idToclubs.id.toString(),
+              name: finalMatch.clubs_matches_home_club_idToclubs.name,
+              short_name: finalMatch.clubs_matches_home_club_idToclubs.short_name,
+              logo_url: finalMatch.clubs_matches_home_club_idToclubs.logo_url,
+            }
+          : null;
+        const awayBrief = finalMatch.clubs_matches_away_club_idToclubs
+          ? {
+              id: finalMatch.clubs_matches_away_club_idToclubs.id.toString(),
+              name: finalMatch.clubs_matches_away_club_idToclubs.name,
+              short_name: finalMatch.clubs_matches_away_club_idToclubs.short_name,
+              logo_url: finalMatch.clubs_matches_away_club_idToclubs.logo_url,
+            }
+          : null;
+        const isHomeWinner = winnerId === finalMatch.home_club_id;
+        const penSuffix =
+          finalMatch.home_penalty_score != null && finalMatch.away_penalty_score != null
+            ? ` (pen ${finalMatch.home_penalty_score}-${finalMatch.away_penalty_score})`
+            : '';
+        const finalScore = `${finalMatch.home_score} - ${finalMatch.away_score}${penSuffix}`;
+
+        if (existing) {
+          existing.finalScore = finalScore;
+          if (!existing.champion && winnerId) existing.champion = isHomeWinner ? homeBrief : awayBrief;
+          if (!existing.runnerUp && winnerId) existing.runnerUp = isHomeWinner ? awayBrief : homeBrief;
+        } else if (winnerId) {
+          seasonMap.set(key, {
+            seasonId: seasonIdStr,
+            seasonNumber,
+            seasonName,
+            groupName: null,
+            achievedAt: finalMatch.match_date ? finalMatch.match_date.toISOString() : achievedAt,
+            champion: isHomeWinner ? homeBrief : awayBrief,
+            runnerUp: isHomeWinner ? awayBrief : homeBrief,
+            thirdPlace: null,
+            finalScore,
+          });
+        }
+      }
+    }
+
+    const { seasons, mostTitles } = buildCompetitionHistorySummary(Array.from(seasonMap.values()));
+
+    return {
+      competitionId: competitionId.toString(),
+      competitionName: comp.name,
+      seasons,
+      mostTitles,
     };
   }
 
