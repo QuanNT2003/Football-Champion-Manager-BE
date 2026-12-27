@@ -13,13 +13,35 @@ import { TransformInterceptor } from './common/interceptors/transform.intercepto
 
 export function resolveAllowedCorsOrigins(): string[] {
   const raw = (process.env.CORS_ORIGIN || '').trim();
+  const developmentOrigins = [
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:5174',
+    'http://127.0.0.1:5174',
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+  ];
+
   if (raw) {
-    return raw
+    const configuredOrigins = raw
       .split(',')
       .map((s) => s.trim())
       .filter((s) => s.length > 0 && s !== '*');
+
+    if (configuredOrigins.length > 0) {
+      return configuredOrigins;
+    }
+
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error(
+        'CORS_ORIGIN must contain one or more explicit origins in production; wildcard origins are not allowed with credentials.',
+      );
+    }
+
+    return developmentOrigins;
   }
-  return ['http://localhost:5173', 'http://localhost:5174', 'http://localhost:3000'];
+
+  return process.env.NODE_ENV === 'production' ? [] : developmentOrigins;
 }
 
 async function bootstrap() {
@@ -48,6 +70,7 @@ async function bootstrap() {
 
   // Enable CORS with explicit allowlist (never wildcard '*' + credentials: true)
   const allowedOrigins = resolveAllowedCorsOrigins();
+  logger.log(`CORS allowed origins: ${allowedOrigins.join(', ') || '(none)'}`);
   app.enableCors({
     origin: (origin, callback) => {
       if (!origin || allowedOrigins.includes(origin)) {
