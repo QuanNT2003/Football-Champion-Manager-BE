@@ -11,6 +11,10 @@ import {
   evaluatePlayerWageFromDb,
   evaluateStaffWageFromDb,
 } from '@/common/wage-valuation';
+import {
+  MAX_MARKET_PLAYER_AGE,
+  MAX_MARKET_STAFF_AGE,
+} from '../competitions/ai-club-maintenance.rules';
 
 @Injectable()
 export class FreeAgentTransfersService {
@@ -43,6 +47,17 @@ export class FreeAgentTransfersService {
       await tx.$queryRaw`SELECT id FROM players WHERE id = ${id} FOR UPDATE`;
       const player = await tx.players.findUnique({ where: { id } });
       if (!player || player.current_club_id !== null) continue;
+      const playerRetiredByAge = typeof (player as any).age === 'number' && Number((player as any).age) > MAX_MARKET_PLAYER_AGE;
+      const retiredPlayerContract = !playerRetiredByAge
+        ? await tx.player_contracts.findFirst({ where: { player_id: id, status: 'RETIRED' } })
+        : null;
+      if (playerRetiredByAge || (retiredPlayerContract && retiredPlayerContract.status === 'RETIRED')) {
+        await tx.transfer_offers.updateMany({
+          where: { player_id: id, status: 'PENDING', to_club_id: null, is_loan: false },
+          data: { status: 'REJECTED' },
+        });
+        continue;
+      }
       if (await tx.player_contracts.findFirst({ where: { player_id: id, status: 'ACTIVE' } })) continue;
       const playerWage = await evaluatePlayerWageFromDb(tx, id, { isFreeAgent: true });
       const offers = await tx.transfer_offers.findMany({
@@ -145,6 +160,20 @@ export class FreeAgentTransfersService {
     });
     for (const { id } of staffMembers) {
       await tx.$queryRaw`SELECT id FROM staff WHERE id = ${id} FOR UPDATE`;
+      const staffMember = typeof tx.staff?.findUnique === 'function'
+        ? await tx.staff.findUnique({ where: { id } })
+        : null;
+      const staffRetiredByAge = typeof (staffMember as any)?.age === 'number' && Number((staffMember as any).age) > MAX_MARKET_STAFF_AGE;
+      const retiredStaffContract = !staffRetiredByAge
+        ? await tx.staff_contracts.findFirst({ where: { staff_id: id, status: 'RETIRED' } })
+        : null;
+      if (staffRetiredByAge || (retiredStaffContract && retiredStaffContract.status === 'RETIRED')) {
+        await tx.staff_offers.updateMany({
+          where: { staff_id: id, status: 'PENDING', current_club_id: null },
+          data: { status: 'REJECTED', updated_at: new Date() },
+        });
+        continue;
+      }
       if (await tx.staff_contracts.findFirst({ where: { staff_id: id, status: 'ACTIVE' } })) continue;
       const staffWage = await evaluateStaffWageFromDb(tx, id, { isFreeAgent: true });
       const offers = await tx.staff_offers.findMany({

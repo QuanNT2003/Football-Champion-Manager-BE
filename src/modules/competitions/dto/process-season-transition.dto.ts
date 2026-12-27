@@ -51,5 +51,10 @@ export class ProcessSeasonTransitionDto {
   @IsOptional()
   @IsBoolean()
   processAwards?: boolean;
+
+  @ApiProperty({ description: 'Tự động duy trì CLB không có chủ (đôn U21, sinh cầu thủ trẻ mới khi hụt, bổ sung nhân sự & tài trợ cơ bản)', example: true, required: false })
+  @IsOptional()
+  @IsBoolean()
+  maintainAiClubs?: boolean;
 }
 

@@ -7,14 +7,9 @@ import {
   getMatchScheduleFromLocalSlot, formatKickoffTime,
 } from '@/common/match-schedule';
 import { SeasonTrophiesService } from './season-trophies.service';
+import { AiClubMaintenanceService } from './ai-club-maintenance.service';
 import { AcademyService } from '../academy/academy.service';
-import { academyContractExpirationWhere } from '../academy/academy.rules';
-import {
-  getClubSquadCapacity,
-  getNextAvailableSquadNumber,
-  resolveIncomingSquad,
-} from '../players/squad-limits';
-import { BadRequestException, Injectable, NotFoundException, OnModuleInit, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, OnModuleInit, Optional, Logger } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import { GenerateFixturesDto } from './dto/generate-fixtures.dto';
 import { InitializeSeasonDto } from './dto/initialize-season.dto';
@@ -30,7 +25,12 @@ export class CompetitionsService implements OnModuleInit {
     private readonly continentalCoefficientService: ContinentalCoefficientService,
     private readonly seasonTrophiesService: SeasonTrophiesService,
     private readonly academyService: AcademyService,
+    @Optional() private readonly aiClubMaintenanceService?: AiClubMaintenanceService,
   ) {}
+
+  private getAiClubMaintenanceService(): AiClubMaintenanceService {
+    return this.aiClubMaintenanceService ?? new AiClubMaintenanceService(this.prisma);
+  }
 
   async onModuleInit() {
     try {
@@ -2623,178 +2623,14 @@ export class CompetitionsService implements OnModuleInit {
   }
 
   // =========================================================================
-  // 2. KHÂU HỢP ĐỒNG CẦU THỦ, CHO MƯỢN & GIẢI NGHỆ (MỤC 1)
+  // 2. KHÂU HỢP ĐỒNG CẦU THỦ & NHÂN SỰ, CHO MƯỢN, AUTO-RENEW CLB AI & GIẢI NGHỆ
   // =========================================================================
-  async processContractsAndRetirements(worldId: bigint, completedSeasonId: bigint) {
-    let expiredLoansCount = 0;
-    let expiredContractsCount = 0;
-    let retiredPlayersCount = 0;
-    const completedSeason = await this.prisma.seasons.findFirst({
-      where: { id: completedSeasonId, world_id: worldId }, select: { season_number: true },
-    });
-    if (!completedSeason) throw new NotFoundException('Không tìm thấy mùa giải trong thế giới này');
-
-    // 1. Cầu thủ hết hạn hợp đồng cho mượn (trả về CLB mẹ parent_club_id)
-    const expiredLoanContracts = await this.prisma.player_contracts.findMany({
-      where: {
-        is_loan_contract: true,
-        status: 'ACTIVE',
-        end_season_id: { lte: completedSeasonId },
-      },
-    });
-
-    for (const contract of expiredLoanContracts) {
-      await this.prisma.player_contracts.update({
-        where: { id: contract.id },
-        data: { status: 'EXPIRED', end_date: new Date() },
-      });
-
-      if (contract.parent_club_id) {
-        const returningPlayer = await this.prisma.players.findUnique({
-          where: { id: contract.player_id },
-          select: { first_name: true, last_name: true, photo_url: true, age: true },
-        });
-        const parentCapacity = await getClubSquadCapacity(this.prisma, contract.parent_club_id, contract.player_id);
-        const returnSquad = parentCapacity
-          ? (resolveIncomingSquad(parentCapacity, returningPlayer?.age, true) || 'FIRST_TEAM')
-          : 'YOUTH_U21';
-        const assignedSquadNumber = await getNextAvailableSquadNumber(
-          this.prisma,
-          contract.parent_club_id,
-          returnSquad,
-          contract.player_id,
-        );
-        await this.prisma.players.update({
-          where: { id: contract.player_id },
-          data: { 
-            current_club_id: contract.parent_club_id,
-            squad_type: returnSquad,
-            squad_number: assignedSquadNumber,
-          },
-        });
-
-        // Lưu tin tức CLB khi cầu thủ hết hạn cho mượn (cho cả CLB chủ quản và CLB mượn)
-        try {
-          const parentClub = await this.prisma.clubs.findUnique({
-            where: { id: contract.parent_club_id },
-            select: { name: true },
-          });
-          const borrowerClub = await this.prisma.clubs.findUnique({
-            where: { id: contract.club_id },
-            select: { name: true },
-          });
-          const p = returningPlayer;
-          const pName = `${p?.first_name || ''} ${p?.last_name || ''}`.trim() || 'Cầu thủ';
-
-          // Tin tức CLB chủ quản đón trở về
-          await this.prisma.club_news.create({
-            data: {
-              club_id: contract.parent_club_id,
-              season_id: completedSeasonId,
-              news_type: 'TRANSFER',
-              title: `Hết Hạn Mượn: ${pName} trở về CLB`,
-              thumbnail_url: p?.photo_url || null,
-              content: `Cầu thủ ${pName} đã hoàn tất thời hạn cho mượn tại ${borrowerClub?.name || 'đối tác'} và chính thức trở về hội quân cùng ${returnSquad === 'FIRST_TEAM' ? 'Đội Một' : 'Đội Trẻ'} của ${parentClub?.name || 'CLB'} cho mùa giải mới.`,
-              published_at: new Date(),
-            },
-          });
-
-          // Tin tức CLB mượn chia tay cầu thủ
-          await this.prisma.club_news.create({
-            data: {
-              club_id: contract.club_id,
-              season_id: completedSeasonId,
-              news_type: 'TRANSFER',
-              title: `Hết Hạn Mượn: Chia tay ${pName}`,
-              thumbnail_url: p?.photo_url || null,
-              content: `Hợp đồng mượn cầu thủ ${pName} đã đáo hạn. Cầu thủ chính thức chia tay ${borrowerClub?.name || 'CLB'} để trở về hội quân cùng ${parentClub?.name || 'CLB chủ quản'}.`,
-              published_at: new Date(),
-            },
-          });
-        } catch (e) {
-          // Bỏ qua nếu lỗi
-        }
-      }
-      expiredLoansCount++;
-    }
-
-    // 2. Cầu thủ hết hạn hợp đồng chính thức (chuyển thành tự do)
-    const expiredRegularContracts = await this.prisma.player_contracts.findMany({
-      where: academyContractExpirationWhere(worldId, completedSeasonId, completedSeason.season_number),
-    });
-
-    for (const contract of expiredRegularContracts) {
-      await this.prisma.player_contracts.update({
-        where: { id: contract.id },
-        data: { status: 'EXPIRED', end_date: new Date() },
-      });
-
-      await this.prisma.players.update({
-        where: { id: contract.player_id },
-        data: { current_club_id: null, squad_number: null },
-      });
-
-      // Lưu tin tức CLB chia tay cầu thủ hết hạn hợp đồng
-      try {
-        const club = await this.prisma.clubs.findUnique({
-          where: { id: contract.club_id },
-          select: { name: true },
-        });
-        const p = await this.prisma.players.findUnique({
-          where: { id: contract.player_id },
-          select: { first_name: true, last_name: true, photo_url: true },
-        });
-        const pName = `${p?.first_name || ''} ${p?.last_name || ''}`.trim() || 'Cầu thủ';
-
-        await this.prisma.club_news.create({
-          data: {
-            club_id: contract.club_id,
-            season_id: completedSeasonId,
-            news_type: 'TRANSFER',
-            title: `Hết Hạn Hợp Đồng: Chia tay ${pName}`,
-            thumbnail_url: p?.photo_url || null,
-            content: `Hợp đồng giữa ${club?.name || 'CLB'} và cầu thủ ${pName} đã chính thức đáo hạn sau khi mùa giải kết thúc. Cầu thủ rời đội theo diện chuyển nhượng tự do. Cảm ơn những đóng góp của anh cho CLB.`,
-            published_at: new Date(),
-          },
-        });
-      } catch (e) {
-        // Bỏ qua nếu lỗi
-      }
-
-      expiredContractsCount++;
-    }
-
-    // 3. Cầu thủ giải nghệ do tuổi cao (age >= 38)
-    const veteranPlayers = await this.prisma.players.findMany({
-      where: {
-        world_id: worldId,
-        age: { gte: 38 },
-        current_club_id: { not: null },
-      },
-      select: { id: true, age: true },
-    });
-
-    for (const p of veteranPlayers) {
-      const shouldRetire = p.age >= 40 || Math.random() < 0.4;
-      if (shouldRetire) {
-        await this.prisma.players.update({
-          where: { id: p.id },
-          data: { current_club_id: null },
-        });
-
-        await this.prisma.player_contracts.updateMany({
-          where: { player_id: p.id, status: 'ACTIVE' },
-          data: { status: 'TERMINATED', end_date: new Date() },
-        });
-        retiredPlayersCount++;
-      }
-    }
-
-    return {
-      expiredLoansCount,
-      expiredContractsCount,
-      retiredPlayersCount,
-    };
+  async processContractsAndRetirements(worldId: bigint, completedSeasonId: bigint, countryId?: string) {
+    return this.getAiClubMaintenanceService().processContractsAndRetirements(
+      worldId,
+      completedSeasonId,
+      countryId,
+    );
   }
 
   // =========================================================================
@@ -3177,10 +3013,22 @@ export class CompetitionsService implements OnModuleInit {
     const promoResult = await this.processPromotionsAndRelegations(completedSeason.id, dto.countryId);
     const { promotions, relegations, continentalQualifications, domesticCompSeasons } = promoResult;
 
-    // 4. Khâu 2: Xử lý Hợp đồng cầu thủ, Trả mượn & Giải nghệ (Mục 1)
-    let contractResult: any = { expiredLoansCount: 0, expiredContractsCount: 0, retiredPlayersCount: 0 };
+    // 4. Khâu 2: Xử lý Hợp đồng cầu thủ & nhân sự, Trả mượn, Auto-renew CLB AI & Giải nghệ (Mục 1)
+    let contractResult: any = {
+      expiredLoansCount: 0,
+      expiredContractsCount: 0,
+      retiredPlayersCount: 0,
+      retiredPlayersConvertedToStaffCount: 0,
+      ownedExpiredPlayerContracts: 0,
+      ownedExpiredStaffContracts: 0,
+      aiRenewedPlayerContracts: 0,
+      aiReleasedOutgrownPlayers: 0,
+      aiReleasedOtherPlayers: 0,
+      aiRenewedStaffContracts: 0,
+      retiredStaffCount: 0,
+    };
     if (dto.processContracts !== false) {
-      contractResult = await this.processContractsAndRetirements(worldId, completedSeason.id);
+      contractResult = await this.processContractsAndRetirements(worldId, completedSeason.id, dto.countryId);
     }
 
     // 5. Khâu 3: Xử lý Lịch sử Án treo giò (Mục 3)
@@ -3189,15 +3037,18 @@ export class CompetitionsService implements OnModuleInit {
       suspensionResult = await this.cleanPlayerSuspensions(completedSeason.id);
     }
 
-    // 6. Khâu 4: Lão hóa cầu thủ (+1 tuổi)
+    // 6. Khâu 4: Lão hóa cầu thủ & nhân sự (+1 tuổi)
     let playersAgedCount = 0;
+    let staffAgedCount = 0;
     if (dto.agePlayers !== false) {
       const updateResult = await this.prisma.$executeRaw`
         UPDATE players 
         SET age = age + 1
         WHERE world_id = ${worldId}
+          AND age < 45
       `;
       playersAgedCount = Number(updateResult);
+      staffAgedCount = await this.getAiClubMaintenanceService().ageWorldStaff(worldId);
     }
 
     // 6. Khâu 5: Lễ trao giải cá nhân Day 39 & Vinh danh (Mục 5)
@@ -3226,16 +3077,23 @@ export class CompetitionsService implements OnModuleInit {
       console.warn('[processSeasonTransition] Lỗi dọn dẹp player_attribute_history:', err);
     }
 
-    // 6.7. Xóa toàn bộ các đề nghị chuyển nhượng REJECTED và CANCELLED của mùa cũ khi chuyển giao sang mùa giải mới
+    // 6.7. Xóa toàn bộ các đề nghị chuyển nhượng & nhân sự REJECTED và CANCELLED của mùa cũ khi chuyển giao sang mùa giải mới
     try {
       await this.prisma.transfer_offers.deleteMany({
         where: {
           status: { in: ['REJECTED', 'CANCELLED'] },
         },
       });
-      this.logger.log('🧹 [processSeasonTransition] Đã xóa toàn bộ đề nghị chuyển nhượng REJECTED và CANCELLED của mùa cũ khi chuyển sang mùa mới.');
+      if (typeof this.prisma.staff_offers?.deleteMany === 'function') {
+        await this.prisma.staff_offers.deleteMany({
+          where: {
+            status: { in: ['REJECTED', 'CANCELLED'] },
+          },
+        });
+      }
+      this.logger.log('🧹 [processSeasonTransition] Đã xóa toàn bộ đề nghị chuyển nhượng & nhân sự REJECTED và CANCELLED của mùa cũ khi chuyển sang mùa mới.');
     } catch (err) {
-      console.warn('[processSeasonTransition] Lỗi dọn dẹp transfer_offers mùa cũ:', err);
+      console.warn('[processSeasonTransition] Lỗi dọn dẹp transfer_offers/staff_offers mùa cũ:', err);
     }
 
     // 7. Đóng mùa giải cũ
@@ -3284,6 +3142,21 @@ export class CompetitionsService implements OnModuleInit {
     const financeHistoryCleanup = newSeasonResult?.season?.id
       ? await purgePreviousSeasonFinances(this.prisma, worldId, BigInt(newSeasonResult.season.id)) : { count: 0 };
 
+    // 10. Khâu 7: Duy trì CLB không có chủ (đôn U21 quá tuổi, bổ sung Đội 1, sinh cầu thủ trẻ mới khi hụt, đủ 5 HLV, tài trợ & nền tài chính)
+    let aiMaintenanceResult: any = null;
+    if (dto.maintainAiClubs !== false && newSeasonResult?.season?.id) {
+      aiMaintenanceResult = await this.getAiClubMaintenanceService().maintainUnownedClubsForNewSeason(
+        worldId,
+        {
+          id: BigInt(newSeasonResult.season.id),
+          season_number: Number(newSeasonResult.season.seasonNumber || nextSeasonNumber),
+          start_date: newSeasonResult.season.startDate ? new Date(newSeasonResult.season.startDate) : new Date(),
+          total_days: Number(newSeasonResult.season.totalDays || 36),
+        },
+        dto.countryId,
+      );
+    }
+
     return {
       success: true,
       message: `Chuyển giao thành công từ Mùa ${completedSeason.season_number} sang Mùa ${nextSeasonNumber}`,
@@ -3299,10 +3172,12 @@ export class CompetitionsService implements OnModuleInit {
       relegations,
       continentalQualifications,
       playersAgedCount,
+      staffAgedCount,
       contractResult,
       suspensionResult,
       financeResult,
       financeHistoryCleanup,
+      aiMaintenanceResult,
       awardResult,
       trophyAwardsResult,
       newSeasonResult,

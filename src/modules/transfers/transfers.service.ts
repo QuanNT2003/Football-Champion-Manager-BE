@@ -15,6 +15,7 @@ import {
   evaluateStaffWageFromDb,
 } from '@/common/wage-valuation';
 
+import { MAX_MARKET_PLAYER_AGE, MAX_MARKET_STAFF_AGE } from '../competitions/ai-club-maintenance.rules';
 import { GetMarketFilterDto } from './dto';
 
 const defaultStaffRoles: Record<staff_staff_type, staff_contracts_role> = {
@@ -160,7 +161,14 @@ export class TransfersService {
     const skip = (p - 1) * l;
 
     // Only search the manager's world, not every world's player pool.
-    const where: any = { world_id: club.world_id };
+    // Only search active (non-retired) players in the manager's world.
+    const where: any = {
+      world_id: club.world_id,
+      AND: [
+        { age: { lte: MAX_MARKET_PLAYER_AGE } },
+        { player_contracts: { none: { status: 'RETIRED' } } },
+      ],
+    };
 
     // 1. Lọc theo Tình trạng (status)
     if (params.status === 'FREE') {
@@ -403,6 +411,18 @@ export class TransfersService {
 
     if (!player) {
       throw new NotFoundException('Không tìm thấy cầu thủ');
+    }
+
+    const playerRetiredByAge = typeof (player as any).age === 'number' && Number((player as any).age) > MAX_MARKET_PLAYER_AGE;
+    const retiredPlayerContract =
+      !playerRetiredByAge && typeof this.prisma.player_contracts?.findFirst === 'function'
+        ? await this.prisma.player_contracts.findFirst({ where: { player_id: playerId, status: 'RETIRED' } })
+        : null;
+    if (playerRetiredByAge || (retiredPlayerContract && (retiredPlayerContract as any).status === 'RETIRED')) {
+      throw new BadRequestException({
+        code: 'PLAYER_RETIRED',
+        message: 'Cầu thủ này đã giải nghệ và không thể tham gia chuyển nhượng.',
+      });
     }
 
     const isFreeAgent = player.current_club_id === null;
@@ -1126,13 +1146,12 @@ export class TransfersService {
     const l = Math.max(1, Number(params.limit) || 20);
     const skip = (p - 1) * l;
 
-    // Chỉ lấy staff đang tự do không có câu lạc bộ (không có hợp đồng ACTIVE)
+    // Chỉ lấy staff đang tự do không có câu lạc bộ (không có hợp đồng ACTIVE và chưa giải nghệ)
     const where: any = {
-      staff_contracts: {
-        none: {
-          status: 'ACTIVE',
-        },
-      },
+      AND: [
+        { age: { lte: MAX_MARKET_STAFF_AGE } },
+        { staff_contracts: { none: { status: { in: ['ACTIVE', 'RETIRED'] } } } },
+      ],
     };
 
     if (params.role && params.role !== 'ALL') {
@@ -1580,6 +1599,18 @@ export class TransfersService {
 
     if (!staff) {
       throw new NotFoundException('Không tìm thấy thông tin nhân viên');
+    }
+
+    const staffRetiredByAge = typeof (staff as any).age === 'number' && Number((staff as any).age) > MAX_MARKET_STAFF_AGE;
+    const retiredStaffContract =
+      !staffRetiredByAge && typeof this.prisma.staff_contracts?.findFirst === 'function'
+        ? await this.prisma.staff_contracts.findFirst({ where: { staff_id: staffId, status: 'RETIRED' } })
+        : null;
+    if (staffRetiredByAge || (retiredStaffContract && (retiredStaffContract as any).status === 'RETIRED')) {
+      throw new BadRequestException({
+        code: 'STAFF_RETIRED',
+        message: 'Nhân sự này đã giải nghệ và không thể tuyển dụng.',
+      });
     }
 
     const currentClubId = staff.staff_contracts[0]?.club_id || null;
