@@ -18,14 +18,17 @@ export class AuthService {
   ) {}
 
   async register(dto: RegisterDto) {
+    const username = dto.username.trim();
+    const email = dto.email.trim().toLowerCase();
+
     const existing = await this.prisma.users.findFirst({
       where: {
-        OR: [{ username: dto.username }, { email: dto.email }],
+        OR: [{ username }, { email }],
       },
     });
 
     if (existing) {
-      if (existing.username === dto.username) {
+      if (existing.username === username) {
         throw new ConflictException('Tên đăng nhập đã được sử dụng');
       }
       throw new ConflictException('Email này đã được đăng ký');
@@ -34,14 +37,23 @@ export class AuthService {
     const saltRounds = 10;
     const passwordHash = await bcrypt.hash(dto.password, saltRounds);
 
-    const user = await this.prisma.users.create({
-      data: {
-        username: dto.username,
-        email: dto.email,
-        password_hash: passwordHash,
-        status: 'ACTIVE',
-      },
-    });
+    let user: users;
+    try {
+      user = await this.prisma.users.create({
+        data: {
+          username,
+          email,
+          password_hash: passwordHash,
+          role: 'USER',
+          status: 'ACTIVE',
+        },
+      });
+    } catch (error: any) {
+      if (error?.code === 'P2002') {
+        throw new ConflictException('Tên đăng nhập hoặc email đã được sử dụng');
+      }
+      throw error;
+    }
 
     const token = this.generateToken(user.id, user.username);
 
@@ -52,16 +64,19 @@ export class AuthService {
         id: user.id.toString(),
         username: user.username,
         email: user.email,
+        role: user.role || 'USER',
       },
     };
   }
 
   async login(dto: LoginDto) {
+    const rawIdentifier = dto.usernameOrEmail.trim();
+    const lowerIdentifier = rawIdentifier.toLowerCase();
     const user = await this.prisma.users.findFirst({
       where: {
         OR: [
-          { username: dto.usernameOrEmail },
-          { email: dto.usernameOrEmail },
+          { username: rawIdentifier },
+          { email: lowerIdentifier },
         ],
       },
     });
@@ -85,6 +100,7 @@ export class AuthService {
 
     const club = await this.prisma.clubs.findFirst({
       where: { owner_user_id: user.id },
+      orderBy: { id: 'asc' },
       select: { id: true, name: true, logo_url: true },
     });
 
@@ -97,6 +113,7 @@ export class AuthService {
         id: user.id.toString(),
         username: user.username,
         email: user.email,
+        role: (user as any).role || 'USER',
         avatar_url: user.avatar_url,
         display_name: user.display_name,
         club: club ? {
@@ -115,6 +132,7 @@ export class AuthService {
         id: true,
         username: true,
         email: true,
+        role: true,
         avatar_url: true,
         display_name: true,
         status: true,
@@ -128,10 +146,11 @@ export class AuthService {
 
     const club = await this.prisma.clubs.findFirst({
       where: { owner_user_id: userId },
+      orderBy: { id: 'asc' },
       include: {
         countries: true,
         stadiums: true,
-        financial_accounts: true,
+        financial_accounts: { orderBy: { id: 'asc' }, take: 1 },
       },
     });
 

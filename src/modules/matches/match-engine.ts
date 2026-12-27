@@ -91,7 +91,7 @@ export interface EngineResult {
   homeScore: number; awayScore: number; homeRegularScore: number; awayRegularScore: number;
   homeExtraScore: number | null; awayExtraScore: number | null;
   homePenaltyScore: number | null; awayPenaltyScore: number | null;
-  resultType: 'REGULAR' | 'EXTRA_TIME' | 'PENALTIES'; winnerClubId: string | null;
+  resultType: 'REGULAR' | 'EXTRA_TIME' | 'PENALTIES' | 'WALKOVER'; winnerClubId: string | null;
   aggregateHome: number; aggregateAway: number; motmPlayerId: string;
   events: EngineEvent[]; home: EngineTeamResult; away: EngineTeamResult;
 }
@@ -208,6 +208,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
   const bonus = clamp(input.config?.userAttributeBonus ?? USER_CLUB_ATTRIBUTE_BONUS, 0, 30);
   let minute = 0, addedTime = 0, elapsed = 0;
   let phase: MatchPhase = 'FIRST_HALF';
+  let abandoned = false;
   const emit = (eventType: string, team?: RuntimeTeam, player?: RuntimePlayer, related?: RuntimePlayer, data: EngineEvent['data'] = {}) => {
     events.push({ sequence: events.length + 1, minute, addedTime, elapsed, phase, eventType,
       clubId: team?.input.id || null, playerId: player?.player.id || null, relatedPlayerId: related?.player.id || null, data });
@@ -584,35 +585,55 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
   };
   const tick = () => {
     elapsed++;
-    for (const team of teams) if (active(team).length < 7) throw new Error('Match cannot continue with fewer than seven players');
+    if (teams.some((team) => active(team).length < 7)) {
+      abandoned = true;
+      return;
+    }
     for (const team of teams) for (const player of active(team)) player.stats.minutes++;
     adapt(home, away); adapt(away, home);
     for (let i = 0; i < 3; i++) possession();
     foul(); fatigueAndInjuries();
-    for (const team of teams) if (active(team).length < 7) throw new Error('Match cannot continue with fewer than seven players');
+    if (teams.some((team) => active(team).length < 7)) abandoned = true;
   };
   const half = (start: number, end: number, nextPhase: MatchPhase) => {
     phase = nextPhase; addedTime = 0; minute = start;
     emit(start === 1 ? 'KICK_OFF' : 'PERIOD_START');
     const startEvents = events.length;
-    for (minute = start; minute <= end; minute++) { addedTime = 0; tick(); }
+    for (minute = start; minute <= end && !abandoned; minute++) { addedTime = 0; tick(); }
+    if (abandoned) {
+      emit('MATCH_ABANDONED');
+      return;
+    }
     const stoppages = events.slice(startEvents).filter(e => ['GOAL', 'SUBSTITUTION', 'INJURY', 'RED_CARD', 'SECOND_YELLOW_RED'].includes(e.eventType)).length;
     const extra = Math.min(nextPhase.startsWith('EXTRA') ? 2 : 6, 1 + Math.floor(stoppages / 2));
     minute = end;
-    for (addedTime = 1; addedTime <= extra; addedTime++) tick();
+    for (addedTime = 1; addedTime <= extra && !abandoned; addedTime++) tick();
     addedTime = extra;
-    emit(nextPhase === 'FIRST_HALF' ? 'HALF_TIME' : 'PERIOD_END');
+    emit(abandoned ? 'MATCH_ABANDONED' : nextPhase === 'FIRST_HALF' ? 'HALF_TIME' : 'PERIOD_END');
   };
   half(1, 45, 'FIRST_HALF');
   // Half-time coaching talk changes match state only; fixed mentality traits are never rewritten.
-  for (const team of teams) {
-    for (const player of active(team)) {
-      player.player = { ...player.player, status: { ...player.player.status,
-        morale: clamp(player.player.status.morale + (team.coaching.motivation - 35) / 7, 0, 100) } };
+  if (!abandoned) {
+    for (const team of teams) {
+      for (const player of active(team)) {
+        player.player = { ...player.player, status: { ...player.player.status,
+          morale: clamp(player.player.status.morale + (team.coaching.motivation - 35) / 7, 0, 100) } };
+      }
+      emit('TEAM_TALK', team, undefined, undefined, { coachId: team.coaching.headCoachId, assistantCount: team.coaching.assistantIds.length });
     }
-    emit('TEAM_TALK', team, undefined, undefined, { coachId: team.coaching.headCoachId, assistantCount: team.coaching.assistantIds.length });
+    half(46, 90, 'SECOND_HALF');
   }
-  half(46, 90, 'SECOND_HALF');
+  if (abandoned) {
+    const homeBelowMinimum = active(home).length < 7;
+    const awayBelowMinimum = active(away).length < 7;
+    const homeWins = homeBelowMinimum !== awayBelowMinimum
+      ? awayBelowMinimum
+      : active(home).length !== active(away).length
+        ? active(home).length > active(away).length
+        : home.score >= away.score;
+    home.score = homeWins ? 3 : 0;
+    away.score = homeWins ? 0 : 3;
+  }
   const regularHome = home.score, regularAway = away.score;
   const aggregate = () => [home.score + input.rules.aggregateHome, away.score + input.rules.aggregateAway];
   const tied = () => {
@@ -621,10 +642,10 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     if (input.rules.awayGoals) return (input.rules.priorHomeAwayGoals || 0) === (input.rules.priorAwayAwayGoals || 0) + away.score;
     return true;
   };
-  let resultType: EngineResult['resultType'] = 'REGULAR';
+  let resultType: EngineResult['resultType'] = abandoned ? 'WALKOVER' : 'REGULAR';
   let extraHome: number | null = null, extraAway: number | null = null;
   let penaltyHome: number | null = null, penaltyAway: number | null = null;
-  if (input.rules.knockout && input.rules.decidingLeg && tied()) {
+  if (!abandoned && input.rules.knockout && input.rules.decidingLeg && tied()) {
     if (input.rules.extraTime) {
       half(91, 105, 'EXTRA_FIRST'); half(106, 120, 'EXTRA_SECOND');
       extraHome = home.score - regularHome; extraAway = away.score - regularAway; resultType = 'EXTRA_TIME';
@@ -654,7 +675,23 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
         if (pair < 5 && (penaltyHome > penaltyAway + Math.max(0, 5 - kicksAway) || penaltyAway > penaltyHome + Math.max(0, 5 - kicksHome)) ||
             pair >= 4 && kicksHome === kicksAway && penaltyHome !== penaltyAway) break;
       }
-      if (penaltyHome === penaltyAway) throw new Error('Shootout unresolved; result was not committed');
+      if (penaltyHome === penaltyAway) {
+        const homeWins = rng() < 0.5;
+        const shooter = shooters[homeWins ? 0 : 1][0] || active(teams[homeWins ? 0 : 1])[0];
+        const keeper = active(teams[homeWins ? 1 : 0]).find(p => p.finalPosition === 'GK');
+        if (homeWins) {
+          kicksHome++;
+          penaltyHome++;
+        } else {
+          kicksAway++;
+          penaltyAway++;
+        }
+        emit('PENALTY_SCORED', teams[homeWins ? 0 : 1], shooter, keeper, {
+          homePenaltyScore: penaltyHome,
+          awayPenaltyScore: penaltyAway,
+          kick: 56,
+        });
+      }
     }
   }
   const [aggregateHome, aggregateAway] = aggregate();

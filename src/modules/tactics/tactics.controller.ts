@@ -1,108 +1,31 @@
 import {
+  BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Param,
   Put,
   Query,
+  UseGuards,
 } from '@nestjs/common';
-import { ApiOperation, ApiTags, ApiPropertyOptional, ApiQuery } from '@nestjs/swagger';
-import { IsArray, IsNumber, IsOptional, IsString, ValidateNested } from 'class-validator';
-import { Type } from 'class-transformer';
+import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { TacticsService } from './tactics.service';
+import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
+import { AuthUser, CurrentUser } from '@/common/decorators/current-user.decorator';
+import { parsePositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
+import { TacticPositionDto, TacticSubstituteDto, UpdateTacticDto } from './dto/update-tactic.dto';
 
-export class TacticPositionDto {
-  @ApiPropertyOptional()
-  @IsString()
-  formationPositionId: string;
+export { TacticPositionDto, TacticSubstituteDto, UpdateTacticDto };
 
-  @ApiPropertyOptional({ nullable: true, description: 'null nếu vị trí chưa được bố trí cầu thủ' })
-  @IsOptional()
-  @IsString()
-  playerId?: string | null;
+const VALID_SQUAD_TYPES = new Set(['FIRST_TEAM', 'RESERVES', 'YOUTH_U19', 'YOUTH_U21']);
 
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  role?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  duty?: string;
-
-  @ApiPropertyOptional({ type: [String], description: 'Mã chỉ dẫn cho vị trí; [] để xóa, bỏ qua để giữ nguyên' })
-  @IsOptional()
-  @IsArray()
-  @IsString({ each: true })
-  instructions?: string[];
-}
-
-export class TacticSubstituteDto {
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  playerId?: string | null;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsNumber()
-  orderNo?: number;
-}
-
-export class UpdateTacticDto {
-  @ApiPropertyOptional({ enum: ['FIRST_TEAM', 'RESERVES', 'YOUTH_U19', 'YOUTH_U21'] })
-  @IsOptional()
-  @IsString()
-  squadType?: string;
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  formationId?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  name?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  mentality?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsNumber()
-  tempo?: number;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  passingStyle?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsNumber()
-  pressingIntensity?: number;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsNumber()
-  defensiveLine?: number;
-
-  @ApiPropertyOptional({ type: [TacticSubstituteDto] })
-  @IsOptional()
-  @IsArray()
-  @ValidateNested({ each: true })
-  @Type(() => TacticSubstituteDto)
-  substitutes?: TacticSubstituteDto[];
-
-  @ApiPropertyOptional({ type: [TacticPositionDto] })
-  @IsOptional()
-  @IsArray()
-  @ValidateNested({ each: true })
-  @Type(() => TacticPositionDto)
-  positions?: TacticPositionDto[];
+function validateSquadType(value?: string): string {
+  const squadType = value || 'FIRST_TEAM';
+  if (!VALID_SQUAD_TYPES.has(squadType)) {
+    throw new BadRequestException('Tuyến đội bóng (squad_type) không hợp lệ');
+  }
+  return squadType;
 }
 
 @ApiTags('Chiến Thuật & Sơ Đồ Thi Đấu')
@@ -123,24 +46,38 @@ export class TacticsController {
   }
 
   @Get('club/:clubId')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
   @ApiOperation({ summary: 'Lấy chiến thuật hiện tại và đội hình theo tuyến đội (Đội 1 / U21) của CLB' })
   @ApiQuery({ name: 'squad_type', required: false, enum: ['FIRST_TEAM', 'RESERVES', 'YOUTH_U19', 'YOUTH_U21'] })
   async getClubTactic(
+    @CurrentUser() user: AuthUser,
     @Param('clubId') clubId: string,
     @Query('squad_type') squadType?: string,
   ) {
-    return this.tacticsService.getClubTactic(BigInt(clubId), squadType || 'FIRST_TEAM');
+    const targetClubId = parsePositiveBigInt(clubId, 'ID CLB');
+    if (user.role !== 'ADMIN' && user.clubId !== targetClubId.toString()) {
+      throw new ForbiddenException('Bạn chỉ có thể xem sơ đồ chiến thuật của CLB mình');
+    }
+    return this.tacticsService.getClubTactic(targetClubId, validateSquadType(squadType));
   }
 
   @Put('club/:clubId')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
   @ApiOperation({ summary: 'Cập nhật chiến thuật, phong cách chơi và vị trí ra sân' })
   @ApiQuery({ name: 'squad_type', required: false, enum: ['FIRST_TEAM', 'RESERVES', 'YOUTH_U19', 'YOUTH_U21'] })
   async updateClubTactic(
+    @CurrentUser() user: AuthUser,
     @Param('clubId') clubId: string,
     @Body() dto: UpdateTacticDto,
     @Query('squad_type') squadType?: string,
   ) {
-    const finalSquadType = squadType || dto.squadType || 'FIRST_TEAM';
-    return this.tacticsService.updateClubTactic(BigInt(clubId), dto, finalSquadType);
+    const targetClubId = parsePositiveBigInt(clubId, 'ID CLB');
+    if (user.role !== 'ADMIN' && user.clubId !== targetClubId.toString()) {
+      throw new ForbiddenException('Bạn chỉ có thể chỉnh sửa chiến thuật của CLB mình');
+    }
+    const finalSquadType = validateSquadType(squadType || dto.squadType);
+    return this.tacticsService.updateClubTactic(targetClubId, dto, finalSquadType);
   }
 }

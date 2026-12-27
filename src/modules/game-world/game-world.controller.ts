@@ -1,7 +1,8 @@
 import { Controller, Get, Param, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { GameWorldService } from './game-world.service';
-import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
+import { AdminAuthGuard } from '@/common/guards/admin-auth.guard';
+import { parsePositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 
 @ApiTags('Game World & Timeline')
 @Controller('game-worlds')
@@ -15,22 +16,27 @@ export class GameWorldController {
   }
 
   @Get(':id/timeline')
-  @ApiOperation({ summary: 'Lấy thông tin tiến độ mùa giải (Season Timeline 40 ngày) của World' })
+  @ApiOperation({ summary: 'Lấy thông tin tiến độ mùa giải (Season Timeline) của World' })
   async getTimeline(@Param('id') id: string) {
-    return this.gameWorldService.getCurrentTimeline(BigInt(id));
+    return this.gameWorldService.getCurrentTimeline(parsePositiveBigInt(id, 'ID thế giới'));
   }
 
   @Post(':id/advance-day')
-  @ApiOperation({ summary: 'Chuyển sang ngày tiếp theo của mùa giải (Advance Day loop)' })
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Chuyển sang ngày tiếp theo của mùa giải (Advance Day loop)' })
   async advanceDay(@Param('id') id: string) {
-    return this.gameWorldService.advanceDay(BigInt(id));
+    return this.gameWorldService.advanceDay(parsePositiveBigInt(id, 'ID thế giới'));
   }
 
   @Post(':id/trigger-day1-auto')
-  @ApiOperation({ summary: 'Kích hoạt kiểm tra tự động hóa Day 1: tự động sinh giải đấu và lịch thi đấu' })
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Kích hoạt kiểm tra tự động hóa Day 1: tự động sinh giải đấu và lịch thi đấu' })
   async triggerDay1Auto(@Param('id') id: string) {
-    await this.gameWorldService.checkAndTriggerDay1AutoGeneration(BigInt(id));
-    return { success: true, message: 'Đã hoàn tất quy trình tự động hóa Day 1 cho World ' + id };
+    const worldId = parsePositiveBigInt(id, 'ID thế giới');
+    await this.gameWorldService.checkAndTriggerDay1AutoGeneration(worldId);
+    return { success: true, message: 'Đã hoàn tất quy trình tự động hóa Day 1 cho World ' + worldId.toString() };
   }
 
 }

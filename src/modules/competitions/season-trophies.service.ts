@@ -2,6 +2,49 @@ import { isFinishedMatch, singleMatchWinner } from '../matches/match-result.rule
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 
+export function isStrictFinalRoundOrStage(roundName?: string | null, stageName?: string | null): boolean {
+  const hasNonFinalQualifier = (raw?: string | null): boolean => {
+    const text = (raw || '').trim().toLowerCase();
+    if (!text) return false;
+    return (
+      text.includes('quarter') ||
+      text.includes('semi') ||
+      text.includes('tứ kết') ||
+      text.includes('bán kết') ||
+      text.includes('1st leg') ||
+      text.includes('2nd leg') ||
+      text.includes('lượt đi') ||
+      text.includes('lượt về') ||
+      text.includes('third') ||
+      text.includes('tranh hạng') ||
+      text.includes('play-off') ||
+      text.includes('playoff') ||
+      text.includes('round of') ||
+      text.includes('vòng 1/') ||
+      text.includes('vòng bảng') ||
+      text.includes('group stage')
+    );
+  };
+
+  const matchesFinalText = (raw?: string | null): boolean => {
+    const text = (raw || '').trim().toLowerCase();
+    if (!text || hasNonFinalQualifier(text)) return false;
+    return (
+      text === 'final' ||
+      text === 'chung kết' ||
+      /\bfinal\b/.test(text) ||
+      text.includes('chung kết')
+    );
+  };
+
+  // If the round name explicitly denotes a non-final round (e.g. "Semi-finals", "Quarter-finals"), never treat as Final
+  if (hasNonFinalQualifier(roundName)) {
+    return false;
+  }
+
+  return matchesFinalText(roundName) || matchesFinalText(stageName);
+}
+
 export interface AwardTrophyItem {
   clubId: bigint;
   clubName: string;
@@ -65,18 +108,11 @@ export class SeasonTrophiesService {
         return { awarded: false, reason: 'Giải đấu này đã được trao cúp mùa này' };
       }
 
-      // 2. Kiểm tra xem có phải trận Chung Kết (Final) không:
-      // - Hoặc là giải Siêu Cúp (DOMESTIC_SUPER_CUP)
-      // - Hoặc tên Stage / Round có chữ 'Chung Kết' / 'Final'
+      // 2. Kiểm tra xem có phải trận Chung Kết (Final) thực sự không (loại trừ Tứ kết / Bán kết / Lượt đi / Lượt về):
       const isSuperCup = comp.competition_type === 'DOMESTIC_SUPER_CUP';
-      const stageName = (match.competition_stages?.name || '').toLowerCase();
-      const roundName = (match.stage_rounds?.name || '').toLowerCase();
       const isFinalMatch =
         isSuperCup ||
-        stageName.includes('chung kết') ||
-        stageName.includes('final') ||
-        roundName.includes('chung kết') ||
-        roundName.includes('final');
+        isStrictFinalRoundOrStage(match.stage_rounds?.name, match.competition_stages?.name);
 
       if (!isFinalMatch) {
         return { awarded: false, reason: 'Không phải trận chung kết' };
@@ -102,14 +138,17 @@ export class SeasonTrophiesService {
       const matchDate = match.match_date || new Date();
       const seasonNumber = season.season_number;
 
-      // 4. Lưu vào Database (Dùng try/catch chống trùng lặp theo Unique Key)
+      // 4. Lưu vào Database (Dùng try/catch chống trùng lặp theo Unique Key bao gồm club_id)
+      const trophyCompName = cs.name || comp.name;
       await this.saveTrophySafely({
         clubId: winnerId,
         competitionId: comp.id,
+        competitionSeasonId: cs.id,
+        groupId: null,
         seasonId: season.id,
         seasonNumber: seasonNumber,
         titleType: 'CHAMPION',
-        trophyName: `Vô Địch ${comp.name}`,
+        trophyName: `Vô Địch ${trophyCompName}`,
         trophyUrl: comp.trophy_url,
         rankPosition: 1,
         achievedAt: matchDate,
@@ -118,10 +157,12 @@ export class SeasonTrophiesService {
       await this.saveTrophySafely({
         clubId: runnerUpId,
         competitionId: comp.id,
+        competitionSeasonId: cs.id,
+        groupId: null,
         seasonId: season.id,
         seasonNumber: seasonNumber,
         titleType: 'RUNNER_UP',
-        trophyName: `Á Quân ${comp.name}`,
+        trophyName: `Á Quân ${trophyCompName}`,
         trophyUrl: comp.trophy_url,
         rankPosition: 2,
         achievedAt: matchDate,
@@ -169,6 +210,19 @@ export class SeasonTrophiesService {
         seasons: true,
         competition_stages: {
           include: {
+            stage_groups: {
+              orderBy: { order_no: 'asc' },
+              include: {
+                stage_standings: {
+                  include: { clubs: true },
+                  orderBy: [
+                    { points: 'desc' },
+                    { goal_difference: 'desc' },
+                    { goals_for: 'desc' },
+                  ],
+                },
+              },
+            },
             stage_standings: {
               include: { clubs: true },
               orderBy: [
@@ -211,14 +265,14 @@ export class SeasonTrophiesService {
 
         // Nếu tất cả các trận của giải đấu đã hoàn thành
         if (unfinishedCount === 0) {
-          await this.awardLeagueTrophies(cs, season.season_number);
-          totalAwardedComps++;
+          const awarded = await this.awardLeagueTrophies(cs, season.season_number);
+          if (awarded) totalAwardedComps++;
         }
       }
 
       // B. Nếu là Giải Cúp Knockout -> Kiểm tra trận Chung Kết
       else {
-        const finalMatch = await this.findFinishedFinalMatch(cs.id);
+        const finalMatch = await this.findFinishedFinalMatch(cs.id, compType === 'DOMESTIC_SUPER_CUP');
         if (finalMatch && finalMatch.home_club_id && finalMatch.away_club_id) {
           const res = await this.awardCupFinalTrophyImmediate(finalMatch.id);
           if (res.awarded) {
@@ -254,6 +308,19 @@ export class SeasonTrophiesService {
         competitions: true,
         competition_stages: {
           include: {
+            stage_groups: {
+              orderBy: { order_no: 'asc' },
+              include: {
+                stage_standings: {
+                  include: { clubs: true },
+                  orderBy: [
+                    { points: 'desc' },
+                    { goal_difference: 'desc' },
+                    { goals_for: 'desc' },
+                  ],
+                },
+              },
+            },
             stage_standings: {
               include: { clubs: true },
               orderBy: [
@@ -277,7 +344,7 @@ export class SeasonTrophiesService {
         const awarded = await this.awardLeagueTrophies(cs, seasonNumber);
         if (awarded) newlyAwardedCount++;
       } else {
-        const finalMatch = await this.findFinishedFinalMatch(cs.id);
+        const finalMatch = await this.findFinishedFinalMatch(cs.id, comp.competition_type === 'DOMESTIC_SUPER_CUP');
         if (finalMatch) {
           const res = await this.awardCupFinalTrophyImmediate(finalMatch.id);
           if (res.awarded) newlyAwardedCount++;
@@ -299,65 +366,96 @@ export class SeasonTrophiesService {
   }
 
   /**
-   * Helper trao cúp cho giải VĐQG dựa trên Standings
+   * Helper trao cúp cho giải VĐQG dựa trên Standings (hỗ trợ cả giải đơn bảng và nhiều bảng Tier 2/3/4)
    */
   private async awardLeagueTrophies(cs: any, seasonNumber: number): Promise<boolean> {
     const comp = (cs as any).competitions;
+    const baseName = cs.name || comp.name;
     const now = new Date();
+    let awardedAny = false;
 
-    for (const stage of cs.competition_stages) {
-      const standings = stage.stage_standings;
-      if (!standings || standings.length === 0) continue;
-
+    for (const stage of cs.competition_stages || []) {
       const stageSuffix = cs.competition_stages.length > 1 ? ` (${stage.name})` : '';
+      const groupTables: Array<{ groupId: bigint | null; labelSuffix: string; standings: any[] }> =
+        stage.stage_groups && stage.stage_groups.length > 0
+          ? stage.stage_groups.map((g: any) => ({
+              groupId: g.id ?? null,
+              labelSuffix: `${stageSuffix} - ${g.name}`,
+              standings: g.stage_standings || [],
+            }))
+          : [
+              {
+                groupId: null,
+                labelSuffix: stageSuffix,
+                standings: stage.stage_standings || [],
+              },
+            ];
 
-      // Quán quân (Hạng 1)
-      if (standings[0]?.club_id) {
-        await this.saveTrophySafely({
-          clubId: standings[0].club_id,
-          competitionId: comp.id,
-          seasonId: cs.season_id,
-          seasonNumber: seasonNumber,
-          titleType: 'CHAMPION',
-          trophyName: `Vô Địch ${comp.name}${stageSuffix}`,
-          trophyUrl: comp.trophy_url,
-          rankPosition: 1,
-          achievedAt: now,
-        });
-      }
+      for (const table of groupTables) {
+        const standings = table.standings;
+        if (!standings || standings.length === 0) continue;
 
-      // Á quân (Hạng 2)
-      if (standings[1]?.club_id) {
-        await this.saveTrophySafely({
-          clubId: standings[1].club_id,
-          competitionId: comp.id,
-          seasonId: cs.season_id,
-          seasonNumber: seasonNumber,
-          titleType: 'RUNNER_UP',
-          trophyName: `Á Quân ${comp.name}${stageSuffix}`,
-          trophyUrl: comp.trophy_url,
-          rankPosition: 2,
-          achievedAt: now,
-        });
-      }
+        // Quán quân (Hạng 1)
+        if (standings[0]?.club_id) {
+          const saved = await this.saveTrophySafely({
+            clubId: standings[0].club_id,
+            competitionId: comp.id,
+            competitionSeasonId: cs.id,
+            groupId: table.groupId,
+            seasonId: cs.season_id,
+            seasonNumber: seasonNumber,
+            titleType: 'CHAMPION',
+            trophyName: `Vô Địch ${baseName}${table.labelSuffix}`,
+            trophyUrl: comp.trophy_url,
+            rankPosition: 1,
+            achievedAt: now,
+          });
+          if (saved) awardedAny = true;
+        }
 
-      // Hạng ba (Hạng 3)
-      if (standings[2]?.club_id) {
-        await this.saveTrophySafely({
-          clubId: standings[2].club_id,
-          competitionId: comp.id,
-          seasonId: cs.season_id,
-          seasonNumber: seasonNumber,
-          titleType: 'THIRD_PLACE',
-          trophyName: `Hạng Ba ${comp.name}${stageSuffix}`,
-          trophyUrl: comp.trophy_url,
-          rankPosition: 3,
-          achievedAt: now,
-        });
+        // Á quân (Hạng 2)
+        if (standings[1]?.club_id) {
+          const saved = await this.saveTrophySafely({
+            clubId: standings[1].club_id,
+            competitionId: comp.id,
+            competitionSeasonId: cs.id,
+            groupId: table.groupId,
+            seasonId: cs.season_id,
+            seasonNumber: seasonNumber,
+            titleType: 'RUNNER_UP',
+            trophyName: `Á Quân ${baseName}${table.labelSuffix}`,
+            trophyUrl: comp.trophy_url,
+            rankPosition: 2,
+            achievedAt: now,
+          });
+          if (saved) awardedAny = true;
+        }
+
+        // Hạng ba (Hạng 3)
+        if (standings[2]?.club_id) {
+          const saved = await this.saveTrophySafely({
+            clubId: standings[2].club_id,
+            competitionId: comp.id,
+            competitionSeasonId: cs.id,
+            groupId: table.groupId,
+            seasonId: cs.season_id,
+            seasonNumber: seasonNumber,
+            titleType: 'THIRD_PLACE',
+            trophyName: `Hạng Ba ${baseName}${table.labelSuffix}`,
+            trophyUrl: comp.trophy_url,
+            rankPosition: 3,
+            achievedAt: now,
+          });
+          if (saved) awardedAny = true;
+        }
       }
     }
 
-    // Đánh dấu đã trao cúp
+    if (!awardedAny) {
+      return false;
+    }
+
+    // Chỉ đánh dấu đã trao cúp khi thực sự đã lưu ít nhất 1 danh hiệu
     await this.prisma.$executeRaw`
       UPDATE competition_seasons 
       SET is_trophies_awarded = 1 
@@ -368,9 +466,9 @@ export class SeasonTrophiesService {
   }
 
   /**
-   * Helper tìm trận Chung kết đã kết thúc của giải đấu
+   * Helper tìm trận Chung kết đã kết thúc của giải đấu (không bao giờ fallback sang trận vòng ngoài)
    */
-  private async findFinishedFinalMatch(competitionSeasonId: bigint) {
+  private async findFinishedFinalMatch(competitionSeasonId: bigint, isSuperCup = false) {
     const finishedMatches = await this.prisma.matches.findMany({
       where: {
         competition_season_id: competitionSeasonId,
@@ -389,27 +487,23 @@ export class SeasonTrophiesService {
     });
 
     if (finishedMatches.length === 0) return null;
+    if (isSuperCup) return finishedMatches[0];
 
-    let finalMatch = finishedMatches.find((m) => {
-      const rName = (m.stage_rounds?.name || '').toLowerCase();
-      const sName = (m.competition_stages?.name || '').toLowerCase();
-      return (
-        rName.includes('chung kết') ||
-        rName.includes('final') ||
-        sName.includes('chung kết') ||
-        sName.includes('final')
-      );
-    });
+    const finalMatch = finishedMatches.find((m) =>
+      isStrictFinalRoundOrStage(m.stage_rounds?.name, m.competition_stages?.name),
+    );
 
-    return finalMatch || finishedMatches[0];
+    return finalMatch ?? null;
   }
 
   /**
-   * Helper lưu cúp an toàn (Chống trùng lặp tuyệt đối với Unique Key)
+   * Helper lưu cúp an toàn (Chống trùng lặp theo competition_id + season_id + club_id + title_type)
    */
   private async saveTrophySafely(data: {
     clubId: bigint;
     competitionId: bigint;
+    competitionSeasonId?: bigint | null;
+    groupId?: bigint | null;
     seasonId: bigint;
     seasonNumber: number;
     titleType: 'CHAMPION' | 'RUNNER_UP' | 'THIRD_PLACE';
@@ -417,12 +511,13 @@ export class SeasonTrophiesService {
     trophyUrl?: string | null;
     rankPosition: number;
     achievedAt: Date;
-  }) {
+  }): Promise<boolean> {
     try {
       const existing = await this.prisma.club_trophies.findFirst({
         where: {
           competition_id: data.competitionId,
           season_id: data.seasonId,
+          club_id: data.clubId,
           title_type: data.titleType,
         },
       });
@@ -432,6 +527,8 @@ export class SeasonTrophiesService {
           data: {
             club_id: data.clubId,
             competition_id: data.competitionId,
+            competition_season_id: data.competitionSeasonId ?? null,
+            group_id: data.groupId ?? null,
             season_id: data.seasonId,
             season_number: data.seasonNumber,
             title_type: data.titleType,
@@ -442,11 +539,14 @@ export class SeasonTrophiesService {
           },
         });
       }
+      return true;
     } catch (err: any) {
       // Bỏ qua lỗi duplicate key nếu có race condition
-      if (err.code !== 'P2002') {
-        this.logger.warn(`Lỗi khi tạo club_trophies cho CLB ${data.clubId}:`, err.message);
+      if (err.code === 'P2002') {
+        return true;
       }
+      this.logger.warn(`Lỗi khi tạo club_trophies cho CLB ${data.clubId}:`, err.message);
+      return false;
     }
   }
 

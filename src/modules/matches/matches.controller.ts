@@ -8,7 +8,12 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { MatchesService } from './matches.service';
-import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
+import { AdminAuthGuard } from '@/common/guards/admin-auth.guard';
+import {
+  parseBoundedInt,
+  parseOptionalPositiveBigInt,
+  parsePositiveBigInt,
+} from '@/common/pipes/parse-bigint.pipe';
 import { QueryMatchDto } from './dto';
 
 @ApiTags('Trận Đấu & Match Engine')
@@ -20,11 +25,11 @@ export class MatchesController {
   @ApiOperation({ summary: 'Lấy danh sách lịch thi đấu & kết quả' })
   async getMatches(@Query() query: QueryMatchDto) {
     return this.matchesService.getMatches(
-      query.page || 1,
-      query.limit || 20,
-      query.clubId,
-      query.seasonId,
-      query.seasonDay,
+      parseBoundedInt(query.page, 1, 1, 100000),
+      parseBoundedInt(query.limit, 20, 1, 100),
+      parseOptionalPositiveBigInt(query.clubId, 'ID CLB')?.toString(),
+      parseOptionalPositiveBigInt(query.seasonId, 'ID mùa giải')?.toString(),
+      query.seasonDay !== undefined ? parseBoundedInt(query.seasonDay, 1, 1, 100) : undefined,
       query.status,
     );
   }
@@ -32,14 +37,14 @@ export class MatchesController {
   @Get(':id')
   @ApiOperation({ summary: 'Lấy chi tiết trận đấu, diễn biến sự kiện, tỷ số và doanh thu vé' })
   async getMatchById(@Param('id') id: string) {
-    return this.matchesService.getMatchById(BigInt(id));
+    return this.matchesService.getMatchById(parsePositiveBigInt(id, 'ID trận đấu'));
   }
 
   @Post(':id/simulate')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(AdminAuthGuard)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Kích hoạt bộ mô phỏng trận đấu (Match Simulation Engine)' })
+  @ApiOperation({ summary: '[ADMIN] Kích hoạt bộ mô phỏng trận đấu (Match Simulation Engine)' })
   async simulateMatch(@Param('id') id: string) {
-    return this.matchesService.simulate(BigInt(id));
+    return this.matchesService.simulate(parsePositiveBigInt(id, 'ID trận đấu'));
   }
 }

@@ -268,6 +268,7 @@ test('FreeAgentTransfersService settles youth coach free agent daily outside tra
     staff_offers: {
       findMany: async () => offers,
       updateMany: async ({ where, data }) => {
+        if (where.staff) return { count: 0 };
         const rows = offers.filter(o => (where.id === undefined || o.id === where.id) && o.status === where.status);
         rows.forEach(r => Object.assign(r, data));
         return { count: rows.length };

@@ -62,6 +62,8 @@ export class FinancesService {
   }
 
   async exchangeGold(clubId: bigint, packageId: bigint, userId: bigint) {
+    // Pre-check ownership before acquiring exclusive club row lock
+    await ownedFinanceContext(this.prisma, userId, clubId);
     return this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
       const { account, season } = await ownedFinanceContext(tx, userId, clubId);

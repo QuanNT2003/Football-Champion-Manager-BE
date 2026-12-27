@@ -1,14 +1,24 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
-import { ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Get, Optional, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { CompetitionsService } from './competitions.service';
+import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { GenerateFixturesDto } from './dto/generate-fixtures.dto';
 import { InitializeSeasonDto } from './dto/initialize-season.dto';
 import { ProcessSeasonTransitionDto } from './dto/process-season-transition.dto';
+import { AdminAuthGuard } from '@/common/guards/admin-auth.guard';
+import {
+  parseBoundedInt,
+  parseOptionalPositiveBigInt,
+  parsePositiveBigInt,
+} from '@/common/pipes/parse-bigint.pipe';
 
 @ApiTags('Giải Đấu & Bảng Xếp Hạng')
 @Controller('competitions')
 export class CompetitionsController {
-  constructor(private readonly competitionsService: CompetitionsService) {}
+  constructor(
+    private readonly competitionsService: CompetitionsService,
+    @Optional() private readonly aiStaffLifecycleService?: AiStaffLifecycleService,
+  ) {}
 
   @Get()
   @ApiOperation({ summary: 'Lấy danh sách các giải đấu bóng đá' })
@@ -16,9 +26,11 @@ export class CompetitionsController {
   @ApiQuery({ name: 'tier', required: false, example: 1 })
   async getCompetitions(
     @Query('countryId') countryId?: string,
-    @Query('tier') tier?: number,
+    @Query('tier') tier?: string,
   ) {
-    return this.competitionsService.getCompetitions(countryId, tier);
+    const validatedCountryId = parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString();
+    const parsedTier = tier !== undefined && tier !== '' ? parseBoundedInt(tier, 1, 1, 10) : undefined;
+    return this.competitionsService.getCompetitions(validatedCountryId, parsedTier);
   }
 
   
@@ -33,13 +45,14 @@ export class CompetitionsController {
   @ApiOperation({ summary: 'Lấy cấu trúc menu phân cấp các giải đấu (Quốc nội, Châu lục, Quốc tế)' })
   @ApiQuery({ name: 'countryId', required: false })
   async getCompetitionsMenu(@Query('countryId') countryId?: string) {
-    return this.competitionsService.getCompetitionsMenu(countryId);
+    const validatedCountryId = parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString();
+    return this.competitionsService.getCompetitionsMenu(validatedCountryId);
   }
 
   @Get(':id')
   @ApiOperation({ summary: 'Lấy thông tin chi tiết giải đấu' })
   async getCompetitionById(@Param('id') id: string) {
-    return this.competitionsService.getCompetitionById(BigInt(id));
+    return this.competitionsService.getCompetitionById(parsePositiveBigInt(id, 'ID giải đấu'));
   }
 
   @Get(':id/knockout-bracket')
@@ -52,9 +65,9 @@ export class CompetitionsController {
     @Query('countryId') countryId?: string,
   ) {
     return this.competitionsService.getKnockoutBracket(
-      BigInt(id),
-      seasonId ? BigInt(seasonId) : undefined,
-      countryId,
+      parsePositiveBigInt(id, 'ID giải đấu'),
+      parseOptionalPositiveBigInt(seasonId, 'ID mùa giải'),
+      parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
     );
   }
 
@@ -70,10 +83,10 @@ export class CompetitionsController {
     @Query('groupId') groupId?: string,
   ) {
     return this.competitionsService.getStandings(
-      BigInt(id),
-      seasonId ? BigInt(seasonId) : undefined,
-      countryId,
-      groupId,
+      parsePositiveBigInt(id, 'ID giải đấu'),
+      parseOptionalPositiveBigInt(seasonId, 'ID mùa giải'),
+      parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+      parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
     );
   }
 
@@ -84,11 +97,16 @@ export class CompetitionsController {
   @ApiQuery({ name: 'groupId', required: false })
   async getTopScorers(
     @Param('id') id: string,
-    @Query('limit') limit?: number,
+    @Query('limit') limit?: string,
     @Query('countryId') countryId?: string,
     @Query('groupId') groupId?: string,
   ) {
-    return this.competitionsService.getTopScorers(BigInt(id), limit ? Number(limit) : 10, countryId, groupId);
+    return this.competitionsService.getTopScorers(
+      parsePositiveBigInt(id, 'ID giải đấu'),
+      parseBoundedInt(limit, 10, 1, 100),
+      parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+      parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
+    );
   }
 
   @Get(':id/top-assists')
@@ -98,11 +116,16 @@ export class CompetitionsController {
   @ApiQuery({ name: 'groupId', required: false })
   async getTopAssists(
     @Param('id') id: string,
-    @Query('limit') limit?: number,
+    @Query('limit') limit?: string,
     @Query('countryId') countryId?: string,
     @Query('groupId') groupId?: string,
   ) {
-    return this.competitionsService.getTopAssists(BigInt(id), limit ? Number(limit) : 10, countryId, groupId);
+    return this.competitionsService.getTopAssists(
+      parsePositiveBigInt(id, 'ID giải đấu'),
+      parseBoundedInt(limit, 10, 1, 100),
+      parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+      parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
+    );
   }
 
   @Get(':id/top-players')
@@ -112,11 +135,16 @@ export class CompetitionsController {
   @ApiQuery({ name: 'groupId', required: false })
   async getTopPlayers(
     @Param('id') id: string,
-    @Query('limit') limit?: number,
+    @Query('limit') limit?: string,
     @Query('countryId') countryId?: string,
     @Query('groupId') groupId?: string,
   ) {
-    return this.competitionsService.getTopPlayers(BigInt(id), limit ? Number(limit) : 10, countryId, groupId);
+    return this.competitionsService.getTopPlayers(
+      parsePositiveBigInt(id, 'ID giải đấu'),
+      parseBoundedInt(limit, 10, 1, 100),
+      parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+      parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
+    );
   }
 
   @Get(':id/teams')
@@ -128,7 +156,11 @@ export class CompetitionsController {
     @Query('countryId') countryId?: string,
     @Query('groupId') groupId?: string,
   ) {
-    return this.competitionsService.getCompetitionTeams(BigInt(id), countryId, groupId);
+    return this.competitionsService.getCompetitionTeams(
+      parsePositiveBigInt(id, 'ID giải đấu'),
+      parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+      parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
+    );
   }
 
   @Get(':id/fixtures')
@@ -144,13 +176,11 @@ export class CompetitionsController {
     @Query('groupId') groupId?: string,
     @Query('roundNo') roundNo?: string,
   ) {
-    const parsedRound = roundNo != null && roundNo !== '' && !Number.isNaN(Number(roundNo))
-      ? Number(roundNo)
-      : undefined;
-    return this.competitionsService.getCompetitionFixtures(BigInt(id), {
-      seasonId: seasonId ? BigInt(seasonId) : undefined,
-      countryId,
-      groupId,
+    const parsedRound = roundNo != null && roundNo !== '' ? parseBoundedInt(roundNo, 1, 1, 100) : undefined;
+    return this.competitionsService.getCompetitionFixtures(parsePositiveBigInt(id, 'ID giải đấu'), {
+      seasonId: parseOptionalPositiveBigInt(seasonId, 'ID mùa giải'),
+      countryId: parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+      groupId: parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
       roundNo: parsedRound,
     });
   }
@@ -162,39 +192,71 @@ export class CompetitionsController {
     @Param('id') id: string,
     @Query('countryId') countryId?: string,
   ) {
-    return this.competitionsService.getCompetitionHistory(BigInt(id), countryId);
+    return this.competitionsService.getCompetitionHistory(
+      parsePositiveBigInt(id, 'ID giải đấu'),
+      parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+    );
   }
 
   @Post('initialize-season')
-  @ApiOperation({ summary: 'Khởi tạo mùa giải mới: kích hoạt giải đấu, phân bổ CLB và sinh lịch thi đấu' })
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Khởi tạo mùa giải mới: kích hoạt giải đấu, phân bổ CLB và sinh lịch thi đấu' })
   async initializeSeason(@Body() dto: InitializeSeasonDto) {
     return this.competitionsService.initializeNewSeason(dto);
   }
 
   @Post('generate-fixtures')
-  @ApiOperation({ summary: 'Tự động bốc thăm và sinh lịch thi đấu (Fixtures) cho các giải đấu trong mùa' })
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Tự động bốc thăm và sinh lịch thi đấu (Fixtures) cho các giải đấu trong mùa' })
   async generateFixtures(@Body() dto: GenerateFixturesDto) {
     return this.competitionsService.generateSeasonFixtures(dto);
   }
 
   @Post('process-season-transition')
-  @ApiOperation({ summary: 'Chuyển giao mùa giải (Season Transition): Thăng/Xuống hạng, Cúp C1/C2 Châu Lục, Lão hóa cầu thủ (+1 tuổi) và tạo mùa mới' })
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Chuyển giao mùa giải (Season Transition): Thăng/Xuống hạng, Cúp C1/C2 Châu Lục, Lão hóa cầu thủ (+1 tuổi) và tạo mùa mới' })
   async processSeasonTransition(@Body() dto: ProcessSeasonTransitionDto) {
     return this.competitionsService.processSeasonTransition(dto);
   }
 
 
   @Post('seasons/:seasonId/award-trophies')
-  @ApiOperation({ summary: 'Tự động quét và trao Cúp & Danh hiệu (club_trophies) cho các CLB cuối mùa giải' })
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Tự động quét và trao Cúp & Danh hiệu (club_trophies) cho các CLB cuối mùa giải' })
   async awardSeasonTrophies(@Param('seasonId') seasonId: string) {
-    return this.competitionsService.awardSeasonTrophies(BigInt(seasonId));
+    return this.competitionsService.awardSeasonTrophies(parsePositiveBigInt(seasonId, 'ID mùa giải'));
   }
 
 
   @Post('matches/:matchId/award-cup-trophy')
-  @ApiOperation({ summary: 'Trao cúp tức thì cho Quán quân và Á quân sau trận Chung kết' })
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Trao cúp tức thì cho Quán quân và Á quân sau trận Chung kết' })
   async awardCupFinalTrophyImmediate(@Param('matchId') matchId: string) {
-    return this.competitionsService.awardCupFinalTrophyImmediate(BigInt(matchId));
+    return this.competitionsService.awardCupFinalTrophyImmediate(parsePositiveBigInt(matchId, 'ID trận đấu'));
+  }
+
+  @Post('ai-staff-maintenance')
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Chạy thủ công chu kỳ kiểm tra sa thải HLV AI & gửi offer bổ sung nhân sự cho CLB không có chủ' })
+  @ApiQuery({ name: 'worldId', required: false, example: '1' })
+  @ApiQuery({ name: 'countryId', required: false })
+  async runAiStaffMaintenance(
+    @Query('worldId') worldId?: string,
+    @Query('countryId') countryId?: string,
+  ) {
+    if (!this.aiStaffLifecycleService) {
+      return { skipped: true };
+    }
+    return this.aiStaffLifecycleService.runDailyMaintenanceForWorld(
+      parseOptionalPositiveBigInt(worldId, 'ID thế giới') ?? 1n,
+      { countryId: parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString() },
+    );
   }
 
 }

@@ -1,20 +1,26 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsBoolean, IsNumber, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsInt, IsOptional, IsString, Matches, Max, Min } from 'class-validator';
+
+const POSITIVE_ID_REGEX = /^[1-9]\d{0,19}$/;
 
 export class ProcessSeasonTransitionDto {
   @ApiProperty({ description: 'ID World (mặc định 1)', example: '1', required: false })
   @IsOptional()
   @IsString()
+  @Matches(POSITIVE_ID_REGEX, { message: 'worldId phải là số nguyên dương hợp lệ' })
   worldId?: string;
 
   @ApiProperty({ description: 'ID mùa giải vừa kết thúc cần xử lý (nếu trống sẽ lấy mùa ACTIVE hiện tại)', example: '1', required: false })
   @IsOptional()
   @IsString()
+  @Matches(POSITIVE_ID_REGEX, { message: 'completedSeasonId phải là số nguyên dương hợp lệ' })
   completedSeasonId?: string;
 
   @ApiProperty({ description: 'Số mùa giải mới tiếp theo (ví dụ: 2)', example: 2, required: false })
   @IsOptional()
-  @IsNumber()
+  @IsInt()
+  @Min(1)
+  @Max(10000)
   newSeasonNumber?: number;
 
   @ApiProperty({ description: 'Có tự động tăng 1 tuổi cho toàn bộ cầu thủ không', example: true, required: false })
@@ -30,6 +36,7 @@ export class ProcessSeasonTransitionDto {
   @ApiProperty({ description: 'Chỉ xử lý cho 1 quốc gia cụ thể (nếu test)', example: '114', required: false })
   @IsOptional()
   @IsString()
+  @Matches(POSITIVE_ID_REGEX, { message: 'countryId phải là số nguyên dương hợp lệ' })
   countryId?: string;
 
   @ApiProperty({ description: 'Xử lý hợp đồng hết hạn, trả cầu thủ mượn, giải nghệ cầu thủ cao tuổi', example: true, required: false })

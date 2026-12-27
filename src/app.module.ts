@@ -21,6 +21,13 @@ import { ClubRankingsModule } from './modules/rankings/club-rankings.module';
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: '.env',
+      validate: (config: Record<string, unknown>) => {
+        const jwtSecret = String(config.JWT_SECRET || '').trim();
+        if (!jwtSecret || jwtSecret.length < 32) {
+          throw new Error('JWT_SECRET environment variable must be configured with at least 32 characters');
+        }
+        return config;
+      },
     }),
     ScheduleModule.forRoot(),
     PrismaModule,

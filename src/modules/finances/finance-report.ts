@@ -22,9 +22,20 @@ export function buildSeasonFinanceReport(
 ) {
   const current = realFinanceWeek(now);
   const datedRows = rows.filter(row => Number.isFinite(new Date(row.transaction_date).getTime()));
-  const dates = [current.start.getTime(), ...datedRows.map(row => realFinanceWeek(new Date(row.transaction_date)).start.getTime())];
-  const earliest = Math.min(...dates), latest = Math.max(...dates);
-  const weeks = Array.from({ length: Math.round((latest - earliest) / REAL_WEEK_MS) + 1 }, (_, index) => ({
+  let earliest = current.start.getTime();
+  let latest = earliest;
+  for (const row of datedRows) {
+    const ts = realFinanceWeek(new Date(row.transaction_date)).start.getTime();
+    if (ts < earliest) earliest = ts;
+    if (ts > latest) latest = ts;
+  }
+  const MAX_REPORT_WEEKS = 260;
+  const rawWeeks = Math.round((latest - earliest) / REAL_WEEK_MS) + 1;
+  const weekCount = Math.max(1, Math.min(MAX_REPORT_WEEKS, rawWeeks));
+  if (rawWeeks > MAX_REPORT_WEEKS) {
+    earliest = latest - (weekCount - 1) * REAL_WEEK_MS;
+  }
+  const weeks = Array.from({ length: weekCount }, (_, index) => ({
     id: realFinanceWeek(new Date(earliest + index * REAL_WEEK_MS)).id,
     startDate: realFinanceWeek(new Date(earliest + index * REAL_WEEK_MS)).startDate,
     endDate: realFinanceWeek(new Date(earliest + index * REAL_WEEK_MS)).endDate,
@@ -38,7 +49,8 @@ export function buildSeasonFinanceReport(
   for (const row of datedRows) {
     const amount = signedTransactionAmount(row);
     if (!Number.isFinite(amount)) continue;
-    const week = weeks[Math.round((realFinanceWeek(new Date(row.transaction_date)).start.getTime() - earliest) / REAL_WEEK_MS)];
+    const weekIdx = Math.round((realFinanceWeek(new Date(row.transaction_date)).start.getTime() - earliest) / REAL_WEEK_MS);
+    const week = weeks[Math.min(weeks.length - 1, Math.max(0, weekIdx))];
     const currency = row.currency_type === 'GOLD' ? 'GOLD' : 'CASH';
     const key = currency === 'GOLD' ? 'gold' : 'cash';
     const direction = amount >= 0 ? 'income' : 'expense';

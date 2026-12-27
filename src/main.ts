@@ -3,6 +3,7 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import * as fs from 'fs';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 
 // Ensure BigInt can be serialized to JSON universally
@@ -10,18 +11,51 @@ import { TransformInterceptor } from './common/interceptors/transform.intercepto
   return this.toString();
 };
 
+export function resolveAllowedCorsOrigins(): string[] {
+  const raw = (process.env.CORS_ORIGIN || '').trim();
+  if (raw) {
+    return raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== '*');
+  }
+  return ['http://localhost:5173', 'http://localhost:5174', 'http://localhost:3000'];
+}
+
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
-  // Serve static facepack images from D:\face pack
-  app.useStaticAssets('D:/face pack', {
-    prefix: '/facepack/',
+  app.disable('x-powered-by');
+  app.use((_req: any, res: any, next: () => void) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
   });
 
-  // Enable CORS
+  // Serve static facepack images only when FACEPACK_DIR is configured and exists
+  const facepackDir = (process.env.FACEPACK_DIR || '').trim();
+  if (facepackDir && fs.existsSync(facepackDir)) {
+    app.useStaticAssets(facepackDir, {
+      prefix: '/facepack/',
+    });
+  }
+
+  // Enable CORS with explicit allowlist (never wildcard '*' + credentials: true)
+  const allowedOrigins = resolveAllowedCorsOrigins();
   app.enableCors({
-    origin: '*',
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+      } else {
+        callback(null, false);
+      }
+    },
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE',
     credentials: true,
   });
@@ -39,25 +73,31 @@ async function bootstrap() {
     }),
   );
 
-  // Swagger Documentation Setup
-  const config = new DocumentBuilder()
-    .setTitle('QKaito Football Champion Manager API')
-    .setDescription(
-      'Hệ thống API Backend quản lý game bóng đá chuyên sâu: CLB, Đội hình, Cầu thủ, Chiến thuật, Mô phỏng trận đấu (Match Engine), Chuyển nhượng, Mùa giải và Tài chính.',
-    )
-    .setVersion('1.0')
-    .addBearerAuth()
-    .build();
+  // Swagger Documentation Setup (disabled in production unless explicitly enabled)
+  const enableSwagger =
+    process.env.NODE_ENV !== 'production' || process.env.ENABLE_SWAGGER === 'true';
+  if (enableSwagger) {
+    const config = new DocumentBuilder()
+      .setTitle('QKaito Football Champion Manager API')
+      .setDescription(
+        'Hệ thống API Backend quản lý game bóng đá chuyên sâu: CLB, Đội hình, Cầu thủ, Chiến thuật, Mô phỏng trận đấu (Match Engine), Chuyển nhượng, Mùa giải và Tài chính.',
+      )
+      .setVersion('1.0')
+      .addBearerAuth()
+      .build();
 
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('api/docs', app, document, {
-    customSiteTitle: 'QKaito Football Champion - API Docs',
-  });
+    const document = SwaggerModule.createDocument(app, config);
+    SwaggerModule.setup('api/docs', app, document, {
+      customSiteTitle: 'QKaito Football Champion - API Docs',
+    });
+  }
 
   const port = process.env.PORT || 3000;
   await app.listen(port);
   logger.log(`Server is running at: http://localhost:${port}/api/v1`);
-  logger.log(`Swagger API Documentation: http://localhost:${port}/api/docs`);
+  if (enableSwagger) {
+    logger.log(`Swagger API Documentation: http://localhost:${port}/api/docs`);
+  }
 }
 
 bootstrap();

@@ -16,9 +16,12 @@ import {
   MAX_MARKET_STAFF_AGE,
 } from '../competitions/ai-club-maintenance.rules';
 
+const MAX_SETTLE_WAGE = 100_000_000;
+const isSingleSeatStaffRole = (role: string) => role.startsWith('HEAD_') || role.endsWith('_DIRECTOR');
+
 @Injectable()
 export class FreeAgentTransfersService {
-  constructor(private readonly transfers: TransfersService) {}
+  constructor(private readonly transfers?: TransfersService) {}
 
   /** Run inside the day-advance transaction, before changing the timeline.
    * The caller holds the season row lock, so a day is settled only once.
@@ -30,8 +33,30 @@ export class FreeAgentTransfersService {
     const currency = await tx.currencies.findFirst({ where: { is_active: true, code: 'CASH' } });
     if (!currency) throw new Error('Không tìm thấy tiền tệ CASH cho hợp đồng tự do');
     const startDate = new Date(timeline.real_date);
+    const seasonDays = Math.max(1, Number((timeline as any).total_season_days) || 36);
+    const remainingDays = Math.max(0, seasonDays - timeline.season_day);
     const endDate = (years: number) => new Date(startDate.getTime()
-      + ((36 - timeline.season_day) + years * 36) * 86400000);
+      + (remainingDays + years * seasonDays) * 86400000);
+
+    // Auto-reject stale PENDING free-agent player offers whose target already signed elsewhere or retired
+    if (timeline.is_transfer_window_open && typeof tx.transfer_offers?.updateMany === 'function') {
+      await tx.transfer_offers.updateMany({
+        where: {
+          status: 'PENDING',
+          to_club_id: null,
+          is_loan: false,
+          clubs_transfer_offers_from_club_idToclubs: { world_id: worldId },
+          players: {
+            OR: [
+              { current_club_id: { not: null } },
+              { age: { gt: MAX_MARKET_PLAYER_AGE } },
+              { player_contracts: { some: { status: 'RETIRED' } } },
+            ],
+          },
+        },
+        data: { status: 'REJECTED' },
+      });
+    }
 
     // Free-agent players still settle only while the player transfer window is open.
     const players = timeline.is_transfer_window_open
@@ -75,7 +100,12 @@ export class FreeAgentTransfersService {
       const rejectedLowWageOfferIds: bigint[] = [];
       let signedOfferId: bigint | null = null;
       for (const offer of offers) {
-        if (playerWage && Number(offer.proposed_wage) < playerWage.minAcceptableWage) {
+        const offeredWage = Number(offer.proposed_wage);
+        if (!Number.isFinite(offeredWage) || offeredWage <= 0 || offeredWage > MAX_SETTLE_WAGE) {
+          rejectedLowWageOfferIds.push(offer.id);
+          continue;
+        }
+        if (playerWage && offeredWage < playerWage.minAcceptableWage) {
           rejectedLowWageOfferIds.push(offer.id);
           continue;
         }
@@ -114,7 +144,7 @@ export class FreeAgentTransfersService {
             player_id: id, club_id: offer.from_club_id, salary: offer.proposed_wage,
             salary_currency_id: currency.id, status: 'ACTIVE', is_loan_contract: false,
             start_season_id: BigInt(timeline.season_number), start_season_day: timeline.season_day,
-            end_season_id: BigInt(timeline.season_number + years), end_season_day: 36,
+            end_season_id: BigInt(timeline.season_number + years), end_season_day: seasonDays,
             start_date: startDate, end_date: endDate(years),
           },
         });
@@ -149,6 +179,25 @@ export class FreeAgentTransfersService {
           data: { status: 'REJECTED' },
         });
       }
+    }
+
+    // Auto-reject stale PENDING free-agent staff offers whose target already signed elsewhere or retired
+    // so neither human clubs nor daily AI coverage checks get permanently deadlocked on stale offers.
+    if (typeof tx.staff_offers?.updateMany === 'function') {
+      await tx.staff_offers.updateMany({
+        where: {
+          status: 'PENDING',
+          current_club_id: null,
+          clubs_staff_offers_club_idToclubs: { world_id: worldId },
+          staff: {
+            OR: [
+              { age: { gt: MAX_MARKET_STAFF_AGE } },
+              { staff_contracts: { some: { status: { in: ['ACTIVE', 'RETIRED'] } } } },
+            ],
+          },
+        },
+        data: { status: 'REJECTED', updated_at: new Date() },
+      });
     }
 
     const staffMembers = await tx.staff.findMany({
@@ -189,31 +238,67 @@ export class FreeAgentTransfersService {
       const rejectedLowWageOfferIds: bigint[] = [];
       let signedOfferId: bigint | null = null;
       for (const offer of offers) {
+        const offeredWage = Number(offer.proposed_wage);
+        if (!Number.isFinite(offeredWage) || offeredWage <= 0 || offeredWage > MAX_SETTLE_WAGE) {
+          rejectedLowWageOfferIds.push(offer.id);
+          continue;
+        }
         if (staffWage) {
           const roleValuation = calculateStaffWageValuation({
             ...staffWage.baseInput,
             roleOffered: offer.role_offered,
           });
-          if (Number(offer.proposed_wage) < roleValuation.minAcceptableWage) {
+          if (offeredWage < roleValuation.minAcceptableWage) {
             rejectedLowWageOfferIds.push(offer.id);
             continue;
           }
         }
         await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${offer.club_id} FOR UPDATE`;
+        const bidderClub =
+          typeof tx.clubs?.findUnique === 'function'
+            ? await tx.clubs.findUnique({ where: { id: offer.club_id }, select: { id: true, owner_user_id: true } })
+            : null;
+        const isUnownedAiClub = bidderClub != null && bidderClub.owner_user_id === null;
+        // For unowned AI clubs: if the target role was already filled before settlement (e.g. youth promotion
+        // or fallback hire), reject this redundant bid so AI never duplicates staff or fires a newly promoted coach.
+        if (isUnownedAiClub) {
+          const alreadyFilledRole = await tx.staff_contracts.findFirst({
+            where: { club_id: offer.club_id, role: offer.role_offered, status: 'ACTIVE' },
+            select: { id: true },
+          });
+          if (alreadyFilledRole) {
+            await tx.staff_offers.updateMany({
+              where: { id: offer.id, status: 'PENDING' },
+              data: { status: 'REJECTED', updated_at: new Date() },
+            });
+            continue;
+          }
+        }
         const bonus = offer.signing_bonus;
-        const account = await tx.financial_accounts.findFirst({ where: { club_id: offer.club_id } });
+        const account = await tx.financial_accounts.findFirst({ where: { club_id: offer.club_id }, orderBy: { id: 'asc' } });
         if (bonus.gt(0) && (!account || new Prisma.Decimal(account.balance_cash).lt(bonus))) continue;
-        const accepted = await tx.staff_offers.updateMany({
-          where: { id: offer.id, status: 'PENDING' }, data: { status: 'ACCEPTED', updated_at: new Date() },
-        });
-        if (!accepted.count) continue;
-        signedOfferId = offer.id;
+        // Debit bonus BEFORE marking offer ACCEPTED so an insufficient balance skips gracefully without aborting the world tick
         if (bonus.gt(0)) {
           const paid = await tx.financial_accounts.updateMany({
             where: { id: account.id, balance_cash: { gte: bonus } },
             data: { balance_cash: { decrement: bonus } },
           });
-          if (!paid.count) throw new Error('Không đủ ngân sách thanh toán phí lót tay');
+          if (!paid.count) continue;
+        }
+        const accepted = await tx.staff_offers.updateMany({
+          where: { id: offer.id, status: 'PENDING' }, data: { status: 'ACCEPTED', updated_at: new Date() },
+        });
+        if (!accepted.count) {
+          if (bonus.gt(0)) {
+            await tx.financial_accounts.update({
+              where: { id: account.id },
+              data: { balance_cash: { increment: bonus } },
+            });
+          }
+          continue;
+        }
+        signedOfferId = offer.id;
+        if (bonus.gt(0)) {
           await tx.financial_transactions.create({
             data: {
               club_id: offer.club_id, financial_account_id: account.id, type: 'EXPENSE',
@@ -224,14 +309,40 @@ export class FreeAgentTransfersService {
             },
           });
         }
-        // Match the existing hire flow: a first-team head coach replaces the incumbent.
-        if (offer.role_offered === 'HEAD_COACH') await tx.staff_contracts.updateMany({
-          where: { club_id: offer.club_id, role: 'HEAD_COACH', squad_type: 'FIRST_TEAM', status: 'ACTIVE' },
-          data: {
-            status: 'TERMINATED', end_date: startDate,
-            departure_season_number: timeline.season_number, departure_season_day: timeline.season_day,
-          },
-        });
+        // Match the existing hire flow: single-seat head coach & director roles replace the incumbent.
+        if (isSingleSeatStaffRole(offer.role_offered)) {
+          const singleSeatSquadType = offer.role_offered === 'HEAD_COACH_YOUTH' ? 'YOUTH_U21' : 'FIRST_TEAM';
+          await tx.staff_contracts.updateMany({
+            where: { club_id: offer.club_id, role: offer.role_offered, squad_type: singleSeatSquadType, status: 'ACTIVE' },
+            data: {
+              status: 'TERMINATED', end_date: startDate,
+              departure_season_number: timeline.season_number, departure_season_day: timeline.season_day,
+            },
+          });
+          // For unowned AI clubs: clear any interim caretaker club_tactics (safely detaching historical
+          // match_lineups first!) so the newly hired head coach applies their own preferred formation & style.
+          if (
+            isUnownedAiClub &&
+            (offer.role_offered === 'HEAD_COACH' || offer.role_offered === 'HEAD_COACH_YOUTH') &&
+            typeof tx.club_tactics?.findMany === 'function' &&
+            typeof tx.club_tactics?.deleteMany === 'function'
+          ) {
+            const staleTactics = await tx.club_tactics.findMany({
+              where: { club_id: offer.club_id, squad_type: singleSeatSquadType },
+              select: { id: true },
+            });
+            const staleTacticIds = staleTactics.map((t) => t.id);
+            if (staleTacticIds.length > 0) {
+              if (typeof tx.match_lineups?.updateMany === 'function') {
+                await tx.match_lineups.updateMany({
+                  where: { club_tactic_id: { in: staleTacticIds } },
+                  data: { club_tactic_id: null },
+                });
+              }
+              await tx.club_tactics.deleteMany({ where: { id: { in: staleTacticIds } } });
+            }
+          }
+        }
         const years = Math.min(5, Math.max(1, offer.contract_years || 2));
         const staffSquadType =
           offer.role_offered === 'HEAD_COACH_YOUTH' || offer.role_offered === 'ASSISTANT_COACH_YOUTH'
@@ -242,7 +353,7 @@ export class FreeAgentTransfersService {
             staff_id: id, club_id: offer.club_id, role: offer.role_offered, squad_type: staffSquadType,
             salary: offer.proposed_wage, salary_currency_id: currency.id, status: 'ACTIVE',
             start_season_id: BigInt(timeline.season_number), start_season_day: timeline.season_day,
-            end_season_id: BigInt(timeline.season_number + years), end_season_day: 36,
+            end_season_id: BigInt(timeline.season_number + years), end_season_day: seasonDays,
             start_date: startDate, end_date: endDate(years),
           },
         });

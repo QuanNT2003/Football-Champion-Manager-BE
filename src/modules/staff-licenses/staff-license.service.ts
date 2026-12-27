@@ -25,16 +25,16 @@ export class StaffLicenseService {
 
   async getCourses(userId: bigint, clubId: bigint) {
     const club = await this.ownedClub(userId, clubId);
-    await this.processDue(club.world_id);
-    const [timeline, contracts, courses] = await Promise.all([
-      this.prisma.server_timeline.findUnique({ where: { world_id: club.world_id } }),
+    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: club.world_id } });
+    if (!timeline) throw new BadRequestException('Thế giới chưa có lịch game');
+
+    const [contracts, courses] = await Promise.all([
       this.prisma.staff_contracts.findMany({
         where: { club_id: clubId, status: 'ACTIVE', staff: { id: { gt: 0n } } },
         select: { staff: { select: { id: true, coaching_license: true, ovr: true, potential: true } } },
       }),
       this.prisma.staff_license_courses.findMany({ where: { club_id: clubId }, orderBy: { id: 'desc' }, distinct: ['staff_id'] }),
     ]);
-    if (!timeline) throw new BadRequestException('Thế giới chưa có lịch game');
     const staff = [...new Map(contracts.map(({ staff: person }) => [person.id.toString(), {
       staffId: person.id.toString(), next: nextCourse(person.coaching_license),
       atPotential: person.ovr >= person.potential,
@@ -52,9 +52,20 @@ export class StaffLicenseService {
 
   async start(userId: bigint, clubId: bigint, staffId: bigint) {
     const club = await this.ownedClub(userId, clubId);
-    await this.processDue(club.world_id);
+    const initialTimeline = await this.prisma.server_timeline.findUnique({ where: { world_id: club.world_id } });
+    if (initialTimeline) {
+      const hasDueForStaff = await this.prisma.staff_license_courses.findFirst({
+        where: { staff_id: staffId, status: 'IN_PROGRESS', end_world_day: { lte: initialTimeline.world_day } },
+        select: { id: true },
+      });
+      if (hasDueForStaff) {
+        await this.processDue(club.world_id);
+      }
+    }
     return this.prisma.$transaction(async tx => {
       const timeline = await this.lockTimeline(tx, club.world_id);
+      const lockedClub = await tx.clubs.findUnique({ where: { id: clubId }, select: { id: true, owner_user_id: true, world_id: true } });
+      if (!lockedClub || lockedClub.owner_user_id !== userId) throw new ForbiddenException('Bạn không quản lý CLB này');
       await tx.$queryRaw`SELECT id FROM staff WHERE id = ${staffId} FOR UPDATE`;
       const contract = await tx.staff_contracts.findFirst({
         where: { club_id: clubId, staff_id: staffId, status: 'ACTIVE' }, include: { staff: true },
@@ -98,7 +109,7 @@ export class StaffLicenseService {
       const timeline = await this.lockTimeline(tx, worldId);
       const due = await tx.staff_license_courses.findMany({
         where: { status: 'IN_PROGRESS', end_world_day: { lte: timeline.world_day }, clubs: { world_id: worldId } },
-        orderBy: { id: 'asc' },
+        orderBy: [{ staff_id: 'asc' }, { id: 'asc' }],
       });
       const weightsByType = new Map<string, AttributeWeight[]>();
       for (const course of due) {

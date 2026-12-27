@@ -953,3 +953,86 @@ test('ageWorldStaff increments ages under 75 via Prisma fallback', async () => {
   assert.equal(receivedWhere.age.lt, 75);
   assert.equal(receivedData.age.increment, 1);
 });
+
+test('maintainUnownedClubsForNewSeason excludes Free Agents with pending human offers, deduplicates player_statistics, and supports skipStaffCoverage', async () => {
+  let capturedFreeAgentWhere = null;
+  let staffQueryCalled = false;
+  const createdStats = [];
+
+  const prisma = {
+    clubs: {
+      findMany: async () => [{ id: 20n, country_id: 3n, reputation: 1200, competitions: { tier: 4 } }],
+    },
+    currencies: { findFirst: async () => ({ id: 1n, code: 'CASH', is_active: true }) },
+    positions: { findMany: async () => [{ id: 1n, code: 'GK' }, { id: 2n, code: 'CB' }, { id: 3n, code: 'CM' }, { id: 4n, code: 'ST' }] },
+    play_styles: { findMany: async () => catalog },
+    formations: { findMany: async () => [{ id: 1n }] },
+    sponsors: { findMany: async () => [] },
+    facilities: { findMany: async () => [] },
+    players: {
+      findMany: async ({ where }) => {
+        if (where.current_club_id === null) {
+          capturedFreeAgentWhere = where;
+          return [
+            { id: 301n, age: 23, ovr: 50, potential: 55, reputation: 1100, nationality_id: 3n, player_mentality: { greed: 50 }, player_positions: [{ is_preferred: true, positions: { code: 'GK' } }] },
+          ];
+        }
+        // 19 first-team players (1 GK) + 18 youth players (2 GK) -> needs to sign 301n GK + fallback seniors, no youth regens
+        return [
+          ...Array.from({ length: 19 }, (_, idx) => ({
+            id: BigInt(100 + idx), current_club_id: 20n, age: 24, ovr: 49, potential: 54,
+            squad_type: 'FIRST_TEAM', squad_number: idx + 1,
+            player_positions: [{ is_preferred: true, positions: { code: idx === 0 ? 'GK' : 'CM' } }],
+          })),
+          ...Array.from({ length: 18 }, (_, idx) => ({
+            id: BigInt(200 + idx), current_club_id: 20n, age: 18, ovr: 42, potential: 60,
+            squad_type: 'YOUTH_U21', squad_number: idx + 1,
+            player_positions: [{ is_preferred: true, positions: { code: idx < 2 ? 'GK' : 'CB' } }],
+          })),
+        ];
+      },
+      update: async () => ({}),
+      create: async ({ data }) => ({ id: 9000n, ...data }),
+    },
+    player_status: { updateMany: async () => ({ count: 0 }) },
+    player_contracts: { createMany: async ({ data }) => ({ count: data.length }) },
+    transfer_offers: { updateMany: async () => ({ count: 0 }) },
+    player_statistics: {
+      // Simulate player 301n already having a season 4 statistics row for club 20n!
+      findMany: async () => [{ player_id: 301n, club_id: 20n }],
+      createMany: async ({ data }) => {
+        createdStats.push(...data);
+        return { count: data.length };
+      },
+    },
+    staff: {
+      findMany: async () => { staffQueryCalled = true; return []; },
+    },
+    staff_contracts: { findMany: async () => [] },
+    club_sponsorships: { findMany: async () => [] },
+    financial_accounts: { findMany: async () => [{ id: 1n, club_id: 20n, balance_cash: 2_000_000 }] },
+  };
+
+  const service = new AiClubMaintenanceService(prisma);
+  const res = await service.maintainUnownedClubsForNewSeason(
+    1n,
+    { id: 4n, season_number: 4, start_date: new Date('2027-04-14Z'), total_days: 36 },
+    undefined,
+    deterministicRandom(99),
+    { skipStaffCoverage: true },
+  );
+
+  // 1. Free Agent query excludes players with PENDING transfer_offers from human-owned clubs
+  assert.equal(capturedFreeAgentWhere.transfer_offers.none.status, 'PENDING');
+  assert.deepEqual(
+    capturedFreeAgentWhere.transfer_offers.none.clubs_transfer_offers_from_club_idToclubs.owner_user_id,
+    { not: null },
+  );
+  // 2. Duplicate player_statistics row for player 301n was skipped
+  assert.equal(res.aiSignedFreeAgentPlayersCount, 1);
+  assert.equal(createdStats.length, 0);
+  // 3. skipStaffCoverage: true avoided redundant staff pool loading & Step B execution
+  assert.equal(staffQueryCalled, false);
+  assert.equal(res.aiStaffOffersSentCount, 0);
+  assert.equal(res.aiGeneratedStaffCount, 0);
+});

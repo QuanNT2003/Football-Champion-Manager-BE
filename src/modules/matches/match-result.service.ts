@@ -88,6 +88,7 @@ export class MatchResultService {
           await tx.injuries.create({ data: {
             player_id: playerId, injury_type_id: injuryType.id, severity: 'MILD',
             start_season_id: match.season_id, start_season_day: match.season_day,
+            days_injured: s.injuryDays,
             days_remaining: s.injuryDays, expected_return_season_day: match.season_day + s.injuryDays,
             start_date: match.match_date, expected_return_date: returnDate, status: 'ACTIVE',
           } });

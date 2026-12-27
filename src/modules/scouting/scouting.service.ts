@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { parsePositiveBigInt } from '../../common/pipes/parse-bigint.pipe';
 import { coachPositionPresets } from '../tactics/coach-tactic-preset';
 import { normalizeFilters, preferenceScope, recruitmentNeeds, REPORT_ACCESS_MS, scoutQuality, scoutingRules, searchScope } from './scouting.rules';
 
@@ -18,7 +19,7 @@ export class ScoutingService implements OnApplicationBootstrap {
   private running = false;
   constructor(private readonly prisma: PrismaService) {}
 
-  async onApplicationBootstrap() { await this.process(); }
+  onApplicationBootstrap() { void this.process(); }
 
   @Cron(CronExpression.EVERY_MINUTE)
   async process() {
@@ -79,7 +80,13 @@ export class ScoutingService implements OnApplicationBootstrap {
   }
 
   async start(userId: bigint, clubId: bigint, body: { staffId?: string; filters?: unknown }) {
-    if (!body || typeof body.staffId !== 'string' || !/^[1-9]\d*$/.test(body.staffId)) throw new BadRequestException('Chọn tuyển trạch viên');
+    if (!body || typeof body.staffId !== 'string') throw new BadRequestException('Chọn tuyển trạch viên');
+    let parsedStaffId: bigint;
+    try {
+      parsedStaffId = parsePositiveBigInt(body.staffId, 'ID tuyển trạch viên');
+    } catch {
+      throw new BadRequestException('Chọn tuyển trạch viên');
+    }
     const filters = normalizeFilters(body.filters);
     return this.prisma.$transaction(async tx => {
       const { club, rules } = await this.context(tx, userId, clubId);
@@ -87,7 +94,7 @@ export class ScoutingService implements OnApplicationBootstrap {
       await this.completeDue(tx, clubId, now);
       if (await tx.scouting_assignments.findFirst({ where: { club_id: clubId, status: 'IN_PROGRESS' } })) throw new ConflictException('CLB đang thực hiện một đợt tuyển trạch');
       const scouts = await this.scouts(tx, clubId);
-      const scout = scouts.find(s => s.id === body.staffId);
+      const scout = scouts.find(s => s.id === parsedStaffId.toString());
       if (!scout) throw new BadRequestException('Tuyển trạch viên phải có hợp đồng đang hoạt động với CLB');
       if (filters.minOvr > rules.maxOvr) throw new BadRequestException('OVR yêu cầu vượt khả năng trung tâm tuyển trạch');
       if (filters.nationalityId && !await tx.countries.findUnique({ where: { id: BigInt(filters.nationalityId) } })) throw new BadRequestException('Quốc tịch không tồn tại');
@@ -106,8 +113,14 @@ export class ScoutingService implements OnApplicationBootstrap {
   async completeDue(tx: Prisma.TransactionClient, clubId: bigint, now: Date) {
     const assignments = await tx.scouting_assignments.findMany({ where: { club_id: clubId, status: 'IN_PROGRESS', end_date: { lte: now } }, include: { clubs: { select: { world_id: true } } } });
     for (const assignment of assignments) {
-      // A legacy assignment has no saved search criteria; never fabricate its results.
-      if (!assignment.filters) continue;
+      // A legacy assignment has no saved search criteria; mark completed without fabricating results so cron never spins on it.
+      if (!assignment.filters) {
+        await tx.scouting_assignments.update({
+          where: { id: assignment.id },
+          data: { status: 'COMPLETED', completed_at: assignment.end_date ?? now },
+        });
+        continue;
+      }
       const filters = normalizeFilters(assignment.filters);
       const rules = scoutingRules(assignment.level_snapshot);
       const scope = searchScope(assignment.clubs.world_id, clubId, filters, rules);
@@ -141,37 +154,45 @@ export class ScoutingService implements OnApplicationBootstrap {
   }
 
   async overview(userId: bigint, clubId: bigint, page = 1) {
-    return this.prisma.$transaction(async tx => {
-      const { rules } = await this.context(tx, userId, clubId);
-      const now = new Date();
-      await this.completeDue(tx, clubId, now);
-      const where = { scouting_assignments: { club_id: clubId } };
-      const [scouts, recommendation, active, reports, total, playStyles] = await Promise.all([
-        this.scouts(tx, clubId), this.recommendations(tx, clubId),
-        tx.scouting_assignments.findFirst({ where: { club_id: clubId, status: 'IN_PROGRESS' }, orderBy: { id: 'desc' }, include: { staff: true } }),
-        tx.scouting_reports.findMany({ where, include: { players: { include: playerInclude } }, orderBy: [{ created_at: 'desc' }, { id: 'desc' }], take: 20, skip: (page - 1) * 20 }),
-        tx.scouting_reports.count({ where }),
-        tx.play_styles.findMany({ select: { id: true, code: true, name: true, name_vi: true }, orderBy: { id: 'asc' } }),
-      ]);
-      const last = await tx.scouting_assignments.findFirst({ where: { club_id: clubId, status: 'COMPLETED' }, orderBy: { id: 'desc' }, include: { _count: { select: { scouting_reports: true } } } });
-      return { rules, scouts, recommendation, playStyles, serverTime: now.toISOString(), page, total, totalPages: Math.ceil(total / 20),
-        lastCompleted: last ? { id: last.id.toString(), count: last._count.scouting_reports, completedAt: last.completed_at?.toISOString() } : null,
-        active: active ? { id: active.id.toString(), staffName: active.staff.name, startedAt: active.start_date.toISOString(), completesAt: active.end_date?.toISOString(), filters: active.filters, level: active.level_snapshot, playerCount: active.player_count, suitabilityChance: active.suitability_chance } : null,
-        reports: reports.map(report => {
-          const player = report.players;
-          const club = player.clubs_players_current_club_idToclubs;
-          return { id: report.id.toString(), assignmentId: report.assignment_id.toString(), suitable: report.is_suitable,
-            completedAt: report.created_at.toISOString(), expiresAt: report.expires_at?.toISOString() ?? null,
-            unlocked: Boolean(report.expires_at && report.expires_at > now),
-            player: { id: player.id.toString(), name: `${player.first_name} ${player.last_name}`.trim(), first_name: player.first_name, last_name: player.last_name,
-              age: player.age, ovr: player.ovr, market_value: Number(player.market_value), photo_url: player.photo_url,
-              club_id: player.current_club_id?.toString(), club: club ? { ...club, id: club.id.toString() } : undefined,
-              position: (() => { const p = player.player_positions.find(p => p.is_preferred)?.positions ?? player.player_positions[0]?.positions; return p ? { code: p.code, name: p.name } : null; })(),
-              nationality: player.countries_players_nationality_idTocountries.name,
-              player_status: player.player_status ? { is_transfer_listed: player.player_status.is_transfer_listed, is_loan_listed: player.player_status.is_loan_listed, is_injured: player.player_status.is_injured, is_suspended: player.player_status.is_suspended } : null,
-            } };
-        }),
-      };
-    }, { timeout: 30000 });
+    const now = new Date();
+    const club = await this.prisma.clubs.findUnique({
+      where: { id: clubId },
+      include: {
+        facilities: { where: { facility_types: { code: 'DATA_ANALYTICS' } }, include: { facility_levels: true } },
+      },
+    });
+    if (!club || club.owner_user_id !== userId) throw new ForbiddenException('Bạn không quản lý CLB này');
+
+    const rules = scoutingRules(club.facilities[0]?.facility_levels.level ?? 1);
+    const db = this.prisma as unknown as Prisma.TransactionClient;
+    const where = { scouting_assignments: { club_id: clubId } };
+    const [scouts, recommendation, active, reports, total, playStyles, last] = await Promise.all([
+      this.scouts(db, clubId),
+      this.recommendations(db, clubId),
+      this.prisma.scouting_assignments.findFirst({ where: { club_id: clubId, status: 'IN_PROGRESS' }, orderBy: { id: 'desc' }, include: { staff: true } }),
+      this.prisma.scouting_reports.findMany({ where, include: { players: { include: playerInclude } }, orderBy: [{ created_at: 'desc' }, { id: 'desc' }], take: 20, skip: (page - 1) * 20 }),
+      this.prisma.scouting_reports.count({ where }),
+      this.prisma.play_styles.findMany({ select: { id: true, code: true, name: true, name_vi: true }, orderBy: { id: 'asc' } }),
+      this.prisma.scouting_assignments.findFirst({ where: { club_id: clubId, status: 'COMPLETED' }, orderBy: { id: 'desc' }, include: { _count: { select: { scouting_reports: true } } } }),
+    ]);
+
+    return { rules, scouts, recommendation, playStyles, serverTime: now.toISOString(), page, total, totalPages: Math.ceil(total / 20),
+      lastCompleted: last ? { id: last.id.toString(), count: last._count.scouting_reports, completedAt: last.completed_at?.toISOString() } : null,
+      active: active ? { id: active.id.toString(), staffName: active.staff.name, startedAt: active.start_date.toISOString(), completesAt: active.end_date?.toISOString(), filters: active.filters, level: active.level_snapshot, playerCount: active.player_count, suitabilityChance: active.suitability_chance } : null,
+      reports: reports.map(report => {
+        const player = report.players;
+        const playerClub = player.clubs_players_current_club_idToclubs;
+        return { id: report.id.toString(), assignmentId: report.assignment_id.toString(), suitable: report.is_suitable,
+          completedAt: report.created_at.toISOString(), expiresAt: report.expires_at?.toISOString() ?? null,
+          unlocked: Boolean(report.expires_at && report.expires_at > now),
+          player: { id: player.id.toString(), name: `${player.first_name} ${player.last_name}`.trim(), first_name: player.first_name, last_name: player.last_name,
+            age: player.age, ovr: player.ovr, market_value: Number(player.market_value), photo_url: player.photo_url,
+            club_id: player.current_club_id?.toString(), club: playerClub ? { ...playerClub, id: playerClub.id.toString() } : undefined,
+            position: (() => { const p = player.player_positions.find(p => p.is_preferred)?.positions ?? player.player_positions[0]?.positions; return p ? { code: p.code, name: p.name } : null; })(),
+            nationality: player.countries_players_nationality_idTocountries.name,
+            player_status: player.player_status ? { is_transfer_listed: player.player_status.is_transfer_listed, is_loan_listed: player.player_status.is_loan_listed, is_injured: player.player_status.is_injured, is_suspended: player.player_status.is_suspended } : null,
+          } };
+      }),
+    };
   }
 }

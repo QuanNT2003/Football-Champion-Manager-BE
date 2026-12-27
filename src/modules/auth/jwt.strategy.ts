@@ -13,7 +13,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: configService.get<string>('JWT_SECRET') || 'qkaito_football_champion_secret_jwt_key_2026',
+      secretOrKey: configService.getOrThrow<string>('JWT_SECRET'),
     });
   }
 
@@ -29,7 +29,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         username: true,
         email: true,
         avatar_url: true,
+        role: true,
         status: true,
+        clubs: {
+          select: { id: true, name: true },
+          orderBy: { id: 'asc' },
+          take: 1,
+        },
       },
     });
 
@@ -37,17 +43,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       throw new UnauthorizedException('Tài khoản không tồn tại hoặc phiên đăng nhập đã hết hạn');
     }
 
-    // Check if user owns a club
-    const club = await this.prisma.clubs.findFirst({
-      where: { owner_user_id: userId },
-      select: { id: true, name: true },
-    });
+    const club = user.clubs?.[0] ?? null;
 
     return {
       id: user.id.toString(),
       username: user.username,
       email: user.email,
       avatar_url: user.avatar_url,
+      role: (user.role === 'ADMIN' ? 'ADMIN' : 'USER') as 'USER' | 'ADMIN',
       clubId: club?.id ? club.id.toString() : null,
       clubName: club?.name || null,
     };

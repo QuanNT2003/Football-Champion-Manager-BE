@@ -75,6 +75,7 @@ model award_nominees {
   clubs            clubs?         @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_award_nominees_club_id")
   players          players?       @relation(fields: [player_id], references: [id], onDelete: Cascade, map: "fk_award_nominees_player_id")
 
+  @@unique([award_edition_id, player_id], map: "uq_award_nominees_edition_player")
   @@index([award_edition_id], map: "idx_award_nominees_award_edition_id")
   @@index([club_id], map: "idx_award_nominees_club_id")
   @@index([player_id], map: "idx_award_nominees_player_id")
@@ -156,6 +157,7 @@ model club_objectives {
   clubs          clubs   @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_club_objectives_club_id")
   seasons        seasons @relation(fields: [season_id], references: [id], onDelete: Cascade, map: "fk_club_objectives_season_id")
 
+  @@unique([club_id, season_id, objective_type], map: "uq_club_objectives_club_season_type")
   @@index([club_id], map: "idx_club_objectives_club_id")
   @@index([season_id], map: "idx_club_objectives_season_id")
 }
@@ -176,6 +178,7 @@ model club_rankings {
 
   @@index([club_id], map: "idx_club_rankings_club_id")
   @@index([world_id, ranking_type, rank], map: "idx_club_rankings_rank")
+  @@index([world_id, ranking_type, ranking_date], map: "idx_club_rankings_world_type_date")
   @@index([world_id], map: "idx_club_rankings_world_id")
 }
 
@@ -242,9 +245,9 @@ model club_tactics {
   formations            formations              @relation(fields: [formation_id], references: [id], onDelete: Cascade, map: "fk_club_tactics_formation_id")
   match_lineups         match_lineups[]
 
+  @@unique([club_id, squad_type], map: "uq_club_tactics_club_squad")
   @@index([club_id], map: "idx_club_tactics_club_id")
   @@index([formation_id], map: "idx_club_tactics_formation_id")
-  @@index([club_id, squad_type], map: "idx_club_tactics_club_squad")
 }
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
@@ -312,6 +315,7 @@ model clubs {
   transfers_transfers_to_club_idToclubs                   transfers[]              @relation("transfers_to_club_idToclubs")
   youth_intakes                                           youth_intakes[]
 
+  @@unique([world_id, owner_user_id], map: "uq_clubs_world_owner")
   @@index([city_id], map: "idx_clubs_city_id")
   @@index([country_id], map: "idx_clubs_country_id")
   @@index([current_competition_id], map: "idx_clubs_current_competition_id")
@@ -409,6 +413,7 @@ model competition_seasons {
   countries                              countries?                               @relation(fields: [country_id], references: [id], onDelete: Cascade, map: "fk_competition_seasons_country_id")
   seasons                                seasons                                  @relation(fields: [season_id], references: [id], onDelete: Cascade, map: "fk_competition_seasons_season_id")
   competition_stages                     competition_stages[]
+  club_trophies                          club_trophies[]
   matches                                matches[]
   player_statistics                      player_statistics[]
   player_suspensions                     player_suspensions[]
@@ -591,6 +596,7 @@ model facilities {
   facility_types    facility_types      @relation(fields: [facility_type_id], references: [id], onDelete: Cascade, map: "fk_facilities_facility_type_id")
   facility_upgrades facility_upgrades[]
 
+  @@unique([club_id, facility_type_id], map: "uq_facilities_club_type")
   @@index([club_id], map: "idx_facilities_club_id")
   @@index([facility_level_id], map: "idx_facilities_facility_level_id")
   @@index([facility_type_id], map: "idx_facilities_facility_type_id")
@@ -662,6 +668,7 @@ model financial_accounts {
   clubs                  clubs                    @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_financial_accounts_club_id")
   financial_transactions financial_transactions[]
 
+  @@unique([club_id], map: "uq_financial_accounts_club_id")
   @@index([club_id], map: "idx_financial_accounts_club_id")
 }
 
@@ -992,6 +999,7 @@ model matches {
   @@index([stadium_id], map: "idx_matches_stadium_id")
   @@index([stage_id], map: "idx_matches_stage_id")
   @@index([tie_id], map: "idx_matches_tie_id")
+  @@index([status, season_id, season_day, kickoff_time], map: "idx_matches_due_schedule")
 }
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
@@ -1110,6 +1118,7 @@ model player_awards {
   clubs            clubs?         @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_player_awards_club_id")
   players          players        @relation(fields: [player_id], references: [id], onDelete: Cascade, map: "fk_player_awards_player_id")
 
+  @@unique([award_edition_id, player_id], map: "uq_player_awards_edition_player")
   @@index([award_edition_id], map: "idx_player_awards_award_edition_id")
   @@index([club_id], map: "idx_player_awards_club_id")
   @@index([player_id], map: "idx_player_awards_player_id")
@@ -1162,7 +1171,7 @@ model player_contracts {
   end_season_day                               Int                       @default(40)
   start_date                                   DateTime                  @db.Date
   end_date                                     DateTime?                 @db.Date
-  salary                                       Decimal                   @default(0.0000) @db.Decimal(10, 4)
+  salary                                       Decimal                   @default(0.00) @db.Decimal(18, 2)
   salary_currency_id                           BigInt                    @db.UnsignedBigInt
   signing_bonus                                Decimal                   @default(0.00) @db.Decimal(18, 2)
   release_clause                               Decimal                   @default(0.00) @db.Decimal(18, 2)
@@ -1458,7 +1467,7 @@ model seasons {
   world_id                   BigInt                       @db.UnsignedBigInt
   name                       String                       @default("") @db.VarChar(50)
   season_number              Int                          @default(1)
-  total_days                 Int                          @default(40)
+  total_days                 Int                          @default(36)
   current_day                Int                          @default(1)
   start_date                 DateTime                     @db.Date
   end_date                   DateTime?                    @db.Date
@@ -1479,6 +1488,7 @@ model seasons {
   youth_intakes              youth_intakes[]
   transfers                  transfers[]
 
+  @@unique([world_id, season_number], map: "uq_seasons_world_number")
   @@index([world_id], map: "idx_seasons_world_id")
 }
 
@@ -1489,7 +1499,7 @@ model server_timeline {
   season_id               BigInt      @db.UnsignedBigInt
   season_number           Int         @default(1)
   season_day              Int         @default(1)
-  total_season_days       Int         @default(40)
+  total_season_days       Int         @default(36)
   world_day               Int         @default(1)
   real_date               DateTime    @db.Date
   season_status           String      @default("IN_PROGRESS") @db.VarChar(30)
@@ -1640,7 +1650,7 @@ model staff_contracts {
   end_date           DateTime?                  @db.Date
   departure_season_number Int?
   departure_season_day    Int?
-  salary             Decimal                    @default(0.0000) @db.Decimal(10, 4)
+  salary             Decimal                    @default(0.00) @db.Decimal(18, 2)
   salary_currency_id BigInt                     @db.UnsignedBigInt
   status             String                     @default("") @db.VarChar(30)
   clubs              clubs                      @relation(fields: [club_id], references: [id], onDelete: Cascade, map: "fk_staff_contracts_club_id")
@@ -1676,6 +1686,7 @@ model stage_groups {
   code               String              @default("") @db.VarChar(20)
   order_no           Int                 @default(0)
   matches            matches[]
+  club_trophies      club_trophies[]
   competition_stages competition_stages? @relation(fields: [stage_id], references: [id], onDelete: Cascade, map: "fk_stage_groups_stage_id")
   stage_standings    stage_standings[]
   stage_teams        stage_teams[]
@@ -1890,9 +1901,10 @@ model users {
   email         String   @unique(map: "uq_users_email") @default("") @db.VarChar(255)
   password_hash String?  @db.VarChar(255)
   google_sub    String?  @unique(map: "uq_users_google_sub") @db.VarChar(255)
-  display_name  String?  @db.VarChar(255)
-  avatar_url    String?  @db.VarChar(255)
-  status        String   @default("") @db.VarChar(50)
+  display_name  String?    @db.VarChar(255)
+  avatar_url    String?    @db.VarChar(255)
+  role          users_role @default(USER)
+  status        String     @default("") @db.VarChar(50)
   created_at    DateTime @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   updated_at    DateTime @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
   clubs         clubs[]
@@ -1979,24 +1991,35 @@ model staff_offers {
 }
 
 model club_trophies {
-  id             BigInt       @id @default(autoincrement()) @db.UnsignedBigInt
-  club_id        BigInt       @db.UnsignedBigInt
-  competition_id BigInt       @db.UnsignedBigInt
-  season_id      BigInt       @db.UnsignedBigInt
-  season_number  Int          @default(1)
-  title_type     String       @default("CHAMPION") @db.VarChar(30)
-  trophy_name    String       @default("") @db.VarChar(150)
-  trophy_url     String?      @db.VarChar(255)
-  rank_position  Int          @default(1)
-  achieved_at    DateTime     @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
-  clubs          clubs        @relation(fields: [club_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_club_id")
-  competitions   competitions @relation(fields: [competition_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_competition_id")
-  seasons        seasons      @relation(fields: [season_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_season_id")
+  id                    BigInt               @id @default(autoincrement()) @db.UnsignedBigInt
+  club_id               BigInt               @db.UnsignedBigInt
+  competition_id        BigInt               @db.UnsignedBigInt
+  competition_season_id BigInt?              @db.UnsignedBigInt
+  group_id              BigInt?              @db.UnsignedBigInt
+  season_id             BigInt               @db.UnsignedBigInt
+  season_number         Int                  @default(1)
+  title_type            String               @default("CHAMPION") @db.VarChar(30)
+  trophy_name           String               @default("") @db.VarChar(150)
+  trophy_url            String?              @db.VarChar(255)
+  rank_position         Int                  @default(1)
+  achieved_at           DateTime             @default(dbgenerated("(utc_timestamp())")) @db.DateTime(0)
+  clubs                 clubs                @relation(fields: [club_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_club_id")
+  competitions          competitions         @relation(fields: [competition_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_competition_id")
+  competition_seasons   competition_seasons? @relation(fields: [competition_season_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_competition_season_id")
+  stage_groups          stage_groups?        @relation(fields: [group_id], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "fk_club_trophies_group_id")
+  seasons               seasons              @relation(fields: [season_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_club_trophies_season_id")
 
-  @@unique([competition_id, season_id, title_type], map: "uq_comp_season_title")
+  @@unique([competition_id, season_id, club_id, title_type], map: "uq_club_trophies_comp_season_club_title")
   @@index([club_id], map: "idx_club_trophies_club_id")
   @@index([competition_id], map: "idx_club_trophies_competition_id")
+  @@index([competition_season_id, title_type], map: "idx_club_trophies_competition_season_id")
+  @@index([group_id], map: "idx_club_trophies_group_id")
   @@index([season_id], map: "idx_club_trophies_season_id")
+}
+
+enum users_role {
+  USER
+  ADMIN
 }
 
 enum injuries_severity {

@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import { Injectable, BadRequestException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import { staff_contracts_role, staff_contracts_squad_type, staff_role_attributes_staff_type, staff_staff_type } from '@prisma/client';
 import { calculateDynamicOvr } from '../players/players.service';
@@ -14,9 +14,13 @@ import {
   evaluatePlayerWageFromDb,
   evaluateStaffWageFromDb,
 } from '@/common/wage-valuation';
+import { parseOptionalPositiveBigInt, parsePositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 
 import { MAX_MARKET_PLAYER_AGE, MAX_MARKET_STAFF_AGE } from '../competitions/ai-club-maintenance.rules';
 import { GetMarketFilterDto } from './dto';
+
+const MAX_WAGE_AMOUNT = 100_000_000;
+const MAX_TRANSFER_FEE_AMOUNT = 2_000_000_000;
 
 const defaultStaffRoles: Record<staff_staff_type, staff_contracts_role> = {
   COACH: 'HEAD_COACH',
@@ -39,9 +43,6 @@ export const PLAYER_ATTR_COL_MAP: Record<string, string> = {
   '5': 'agi', 'agi': 'agi',
   '6': 'bal', 'bal': 'bal',
   '7': 'jum', 'jum': 'jum',
-  '8': 'nat', 'nat': 'nat',
-  '9': 'pwr', 'pwr': 'pwr',
-  '10': 'res', 'res': 'res',
   '11': 'fin', 'fin': 'fin',
   '12': 'dri', 'dri': 'dri',
   '13': 'pas', 'pas': 'pas',
@@ -55,23 +56,14 @@ export const PLAYER_ATTR_COL_MAP: Record<string, string> = {
   '21': 'dec', 'dec': 'dec',
   '22': 'vis', 'vis': 'vis',
   '23': 'cmp', 'cmp': 'cmp',
-  '24': 'ant', 'ant': 'ant',
   '25': 'otb', 'otb': 'otb',
   '26': 'pos', 'pos': 'pos',
   '27': 'wor', 'wor': 'wor',
-  '28': 'det', 'det': 'det',
-  '29': 'con', 'con': 'con',
-  '30': 'lea', 'lea': 'lea',
-  '31': 'ref', 'ref': 'ref',
-  '32': 'han', 'han': 'han',
-  '33': 'aer', 'aer': 'aer',
-  '34': 'cmd', 'cmd': 'cmd',
-  '35': 'ooo', 'ooo': 'ooo',
-  '36': 'kic', 'kic': 'kic',
-  '37': 'thr', 'thr': 'thr',
-  '38': 'pun', 'pun': 'pun',
-  '39': 'rus', 'rus': 'rus',
-  '40': 'com', 'com': 'com',
+  '31': 'gk_ref', 'ref': 'gk_ref', 'gk_ref': 'gk_ref',
+  '32': 'gk_han', 'han': 'gk_han', 'gk_han': 'gk_han',
+  '33': 'gk_aer', 'aer': 'gk_aer', 'gk_aer': 'gk_aer',
+  '35': 'gk_ooo', 'ooo': 'gk_ooo', 'gk_ooo': 'gk_ooo',
+  '36': 'gk_kic', 'kic': 'gk_kic', 'gk_kic': 'gk_kic',
 };
 
 export const STAFF_ATTR_COL_MAP: Record<string, string> = {
@@ -99,6 +91,8 @@ export const STAFF_ATTR_COL_MAP: Record<string, string> = {
 
 @Injectable()
 export class TransfersService {
+  private readonly logger = new Logger(TransfersService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   async getFilterOptions() {
@@ -156,8 +150,8 @@ export class TransfersService {
     });
     if (!club) throw new NotFoundException('Không tìm thấy CLB');
 
-    const p = Math.max(1, Number(params.page) || 1);
-    const l = Math.max(1, Number(params.limit) || 20);
+    const p = Math.max(1, Math.trunc(Number(params.page) || 1));
+    const l = Math.min(100, Math.max(1, Math.trunc(Number(params.limit) || 20)));
     const skip = (p - 1) * l;
 
     // Only search the manager's world, not every world's player pool.
@@ -212,9 +206,10 @@ export class TransfersService {
 
     // 4. Lọc theo Quốc tịch (Nationality)
     if (params.nationalityId && params.nationalityId !== '' && params.nationalityId !== 'null' && params.nationalityId !== 'undefined') {
-      try {
-        where.nationality_id = BigInt(params.nationalityId);
-      } catch (e) {}
+      const parsedNatId = parseOptionalPositiveBigInt(params.nationalityId, 'ID quốc tịch');
+      if (parsedNatId) {
+        where.nationality_id = parsedNatId;
+      }
     }
 
     // 5. Lọc theo OVR (Lấy trực tiếp từ trường players.ovr trong bảng players)
@@ -250,7 +245,7 @@ export class TransfersService {
           }
         }
       } catch (e) {
-        console.error('Lỗi phân giải attributes filter:', e);
+        this.logger.warn(`Lỗi phân giải attributes filter: ${(e as Error)?.message || e}`);
       }
     }
 
@@ -402,7 +397,7 @@ export class TransfersService {
       throw new BadRequestException('Thiếu thông tin player_id của cầu thủ');
     }
 
-    const playerId = BigInt(dto.player_id);
+    const playerId = parsePositiveBigInt(dto.player_id, 'ID cầu thủ');
 
     const player = await this.prisma.players.findUnique({
       where: { id: playerId },
@@ -468,6 +463,9 @@ export class TransfersService {
 
     const isLoan = Boolean(dto.is_loan);
     const finalOfferAmount = isLoan || isFreeAgent ? 0 : Number(dto.offer_amount || 0);
+    if (!Number.isFinite(finalOfferAmount) || finalOfferAmount < 0 || finalOfferAmount > MAX_TRANSFER_FEE_AMOUNT) {
+      throw new BadRequestException('Phí chuyển nhượng đề nghị không hợp lệ');
+    }
 
     if (!buyerAccount || Number(buyerAccount.balance_cash) < finalOfferAmount) {
       throw new BadRequestException('Ngân sách tiền mặt của CLB không đủ để gửi lời đề nghị này');
@@ -496,13 +494,22 @@ export class TransfersService {
       }
     }
 
-    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: player.world_id } });
+    const initialTimeline = await this.prisma.server_timeline.findUnique({ where: { world_id: player.world_id } });
     const buyer = await this.prisma.clubs.findUnique({ where: { id: fromClubId }, select: { world_id: true } });
     if (!buyer || buyer.world_id !== player.world_id) {
       throw new BadRequestException('CLB và cầu thủ phải thuộc cùng thế giới');
     }
-    if (isFreeAgent && !timeline?.is_transfer_window_open) {
+    if (!initialTimeline) {
+      throw new BadRequestException('Thế giới chưa có mùa giải đang hoạt động');
+    }
+    if (!initialTimeline.is_transfer_window_open) {
       throw new BadRequestException('Thị trường chuyển nhượng đang đóng cửa');
+    }
+    if (dto.proposed_wage != null) {
+      const parsedWage = Number(dto.proposed_wage);
+      if (!Number.isFinite(parsedWage) || parsedWage < 0 || parsedWage > MAX_WAGE_AMOUNT) {
+        throw new BadRequestException('Mức lương đề nghị không hợp lệ');
+      }
     }
     if (isFreeAgent && dto.proposed_wage != null && Number(dto.proposed_wage) <= 0) {
       throw new BadRequestException('Mức lương phải lớn hơn 0');
@@ -526,26 +533,60 @@ export class TransfersService {
         },
       });
     }
-    const capacityError = await checkTransferOfferCapacity(this.prisma, fromClubId, player.age, playerId);
-    if (capacityError) {
-      throw new BadRequestException(capacityError);
-    }
-    const offer = await this.prisma.transfer_offers.create({
-      data: {
-        player_id: playerId,
-        from_club_id: fromClubId,
-        to_club_id: toClubId,
-        transfer_type: 'DOMESTIC',
-        offer_amount: finalOfferAmount,
-        currency_type: 'CASH',
-        status: 'PENDING',
-        is_loan: isLoan,
-        proposed_wage: finalProposedWage,
-        contract_years: Math.min(5, Math.max(1, Math.trunc(Number(dto.contract_years) || 3))),
-        season_number: timeline?.season_number,
-        season_day: timeline?.season_day,
-      },
-    });
+    const offer = await this.prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${initialTimeline.season_id} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM server_timeline WHERE world_id = ${player.world_id} FOR UPDATE`;
+        const lockClubs = [fromClubId, toClubId]
+          .filter((id): id is bigint => id !== null && id !== undefined)
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        for (const clubId of lockClubs) {
+          await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
+        }
+        await tx.$queryRaw`SELECT id FROM players WHERE id = ${playerId} FOR UPDATE`;
+      }
+
+      const currentTimeline = await tx.server_timeline.findUnique({
+        where: { world_id: player.world_id },
+        include: { seasons: true },
+      });
+      if (!currentTimeline || currentTimeline.season_id !== initialTimeline.season_id) {
+        throw new BadRequestException('Mùa giải vừa thay đổi. Vui lòng tải lại thị trường chuyển nhượng.');
+      }
+      if (currentTimeline.seasons.status !== 'ACTIVE' || currentTimeline.seasons.world_id !== player.world_id) {
+        throw new BadRequestException('Mùa giải hiện tại đã kết thúc');
+      }
+      if (!currentTimeline.is_transfer_window_open || !currentTimeline.seasons.is_transfer_window_open) {
+        throw new BadRequestException('Thị trường chuyển nhượng đang đóng cửa');
+      }
+
+      const currentPlayer = await tx.players.findUnique({
+        where: { id: playerId },
+        select: { world_id: true, current_club_id: true, age: true },
+      });
+      if (!currentPlayer || currentPlayer.world_id !== player.world_id || currentPlayer.current_club_id !== toClubId) {
+        throw new BadRequestException('CLB chủ quản của cầu thủ đã thay đổi');
+      }
+      const capacityError = await checkTransferOfferCapacity(tx, fromClubId, currentPlayer.age, playerId);
+      if (capacityError) throw new BadRequestException(capacityError);
+
+      return tx.transfer_offers.create({
+        data: {
+          player_id: playerId,
+          from_club_id: fromClubId,
+          to_club_id: toClubId,
+          transfer_type: 'DOMESTIC',
+          offer_amount: finalOfferAmount,
+          currency_type: 'CASH',
+          status: 'PENDING',
+          is_loan: isLoan,
+          proposed_wage: finalProposedWage,
+          contract_years: Math.min(5, Math.max(1, Math.trunc(Number(dto.contract_years) || 3))),
+          season_number: currentTimeline.season_number,
+          season_day: currentTimeline.season_day,
+        },
+      });
+    }, { timeout: 120000, isolationLevel: 'ReadCommitted' });
 
     return {
       message: isLoan
@@ -588,27 +629,20 @@ export class TransfersService {
     };
   }
 
-  async cancelOffer(offerId: bigint, clubId?: bigint) {
-    const offer = await this.prisma.transfer_offers.findUnique({
-      where: { id: offerId },
-    });
-
-    if (!offer) {
-      throw new NotFoundException('Không tìm thấy lời đề nghị chuyển nhượng');
-    }
-
-    if (clubId && offer.from_club_id !== clubId) {
-      throw new BadRequestException('Bạn không có quyền hủy lời đề nghị này');
-    }
-
-    if (offer.status !== 'PENDING') {
-      throw new BadRequestException(`Không thể hủy đề nghị vì trạng thái hiện tại là ${offer.status}`);
-    }
-
-    await this.prisma.transfer_offers.update({
-      where: { id: offerId },
+  async cancelOffer(offerId: bigint, clubId: bigint) {
+    const result = await this.prisma.transfer_offers.updateMany({
+      where: { id: offerId, from_club_id: clubId, status: 'PENDING' },
       data: { status: 'CANCELLED' },
     });
+    if (!result.count) {
+      const offer = await this.prisma.transfer_offers.findUnique({
+        where: { id: offerId },
+        select: { from_club_id: true, status: true },
+      });
+      if (!offer) throw new NotFoundException('Không tìm thấy lời đề nghị chuyển nhượng');
+      if (offer.from_club_id !== clubId) throw new ForbiddenException('Bạn không có quyền hủy lời đề nghị này');
+      throw new BadRequestException(`Không thể hủy đề nghị vì trạng thái hiện tại là ${offer.status}`);
+    }
 
     return { message: 'Đã hủy lời đề nghị chuyển nhượng thành công!' };
   }
@@ -637,20 +671,6 @@ export class TransfersService {
         },
       },
     };
-
-    // Kiểm tra nếu kỳ chuyển nhượng đang đóng cửa -> Tự động hủy các offer PENDING chưa có kết quả (chuyển sang CANCELLED)
-    try {
-      const club = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { world_id: true } });
-      const timeline = club && await this.prisma.server_timeline.findUnique({ where: { world_id: club.world_id } });
-      if (timeline && !timeline.is_transfer_window_open) {
-        await this.prisma.transfer_offers.updateMany({
-          where: { status: 'PENDING', players: { world_id: club.world_id } },
-          data: { status: 'CANCELLED' },
-        });
-      }
-    } catch (e) {
-      // Bỏ qua lỗi nếu có
-    }
 
     const [incomingRaw, outgoingRaw] = await Promise.all([
       this.prisma.transfer_offers.findMany({
@@ -759,10 +779,11 @@ export class TransfersService {
 
     // 1. Trường hợp TỪ CHỐI (REJECTED): Lưu trạng thái REJECTED để CLB đối tác biết kết quả trong suốt mùa giải (sang mùa sau mới xóa)
     if (response === 'REJECTED') {
-      await this.prisma.transfer_offers.update({
-        where: { id: offerId },
+      const rejected = await this.prisma.transfer_offers.updateMany({
+        where: { id: offerId, to_club_id: clubId, status: 'PENDING' },
         data: { status: 'REJECTED' },
       });
+      if (!rejected.count) throw new BadRequestException('Lời đề nghị này đã được xử lý trước đó');
       return { message: 'Đã từ chối lời đề nghị chuyển nhượng' };
     }
 
@@ -771,24 +792,19 @@ export class TransfersService {
     const amount = isLoan ? 0 : Number(offer.offer_amount);
     const buyerClub = offer.clubs_transfer_offers_from_club_idToclubs;
     const sellerClub = offer.clubs_transfer_offers_to_club_idToclubs;
-    const buyerFin = buyerClub?.financial_accounts?.[0];
-    const sellerFin = sellerClub?.financial_accounts?.[0];
-
-    if (!buyerFin || !sellerFin) {
-      throw new BadRequestException('Tài khoản tài chính của một trong hai CLB không tồn tại');
-    }
-
-    if (amount > 0 && Number(buyerFin.balance_cash) < amount) {
-      throw new BadRequestException('CLB mua không còn đủ số dư ngân sách để hoàn tất thương vụ');
-    }
 
     // Lấy thông tin mùa giải & timeline hiện tại
-    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: offer.players.world_id } });
-    const seasonId = timeline?.season_id;
-    const seasonDay = timeline?.season_day || 1;
+    const initialTimeline = await this.prisma.server_timeline.findUnique({ where: { world_id: offer.players.world_id } });
+    if (!initialTimeline) {
+      throw new BadRequestException('Thế giới chưa có mùa giải đang hoạt động');
+    }
+    if (!initialTimeline.is_transfer_window_open) {
+      throw new BadRequestException('Thị trường chuyển nhượng đang đóng cửa');
+    }
 
-    // Lấy đơn vị tiền tệ mặc định
+    // Lấy đơn vị tiền tệ CASH chuẩn
     const defaultCurrency =
+      (await this.prisma.currencies.findFirst({ where: { is_active: true, code: 'CASH' } })) ||
       (await this.prisma.currencies.findFirst({ where: { is_active: true } })) ||
       (await this.prisma.currencies.findFirst());
     const currencyId = defaultCurrency ? defaultCurrency.id : BigInt(1);
@@ -797,25 +813,100 @@ export class TransfersService {
 
     await this.prisma.$transaction(async (tx) => {
       if (typeof tx.$queryRaw === 'function') {
-        await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${offer.from_club_id} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${initialTimeline.season_id} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM server_timeline WHERE world_id = ${offer.players.world_id} FOR UPDATE`;
+        const lockClubs = [offer.from_club_id, offer.to_club_id]
+          .filter((id): id is bigint => id !== null && id !== undefined)
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        for (const cid of lockClubs) {
+          await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${cid} FOR UPDATE`;
+        }
+        await tx.$queryRaw`SELECT id FROM players WHERE id = ${offer.player_id} FOR UPDATE`;
       }
+
+      const timeline = await tx.server_timeline.findUnique({
+        where: { world_id: offer.players.world_id },
+        include: { seasons: true },
+      });
+      if (!timeline || timeline.season_id !== initialTimeline.season_id) {
+        throw new BadRequestException('Mùa giải vừa thay đổi. Không thể xử lý lời đề nghị cũ.');
+      }
+      if (timeline.seasons.status !== 'ACTIVE' || timeline.seasons.world_id !== offer.players.world_id) {
+        throw new BadRequestException('Mùa giải hiện tại đã kết thúc');
+      }
+      if (!timeline.is_transfer_window_open || !timeline.seasons.is_transfer_window_open) {
+        throw new BadRequestException('Thị trường chuyển nhượng đang đóng cửa');
+      }
+
+      const seasonId = timeline.season_id;
+      const seasonNumber = Number(timeline.season_number || 1);
+      const seasonDay = timeline.season_day || 1;
+      const seasonDays = Number(timeline.total_season_days || 36);
+
+      // Claim offer atomically to prevent concurrent double-accept race conditions
+      if (typeof tx.transfer_offers?.updateMany === 'function') {
+        const claimed = await tx.transfer_offers.updateMany({
+          where: { id: offerId, status: 'PENDING' },
+          data: { status: 'ACCEPTED' },
+        });
+        if (!claimed.count) {
+          throw new BadRequestException('Lời đề nghị này đã được xử lý trước đó');
+        }
+      }
+
+      const freshPlayer =
+        typeof tx.players?.findUnique === 'function'
+          ? await tx.players.findUnique({
+              where: { id: offer.player_id },
+              select: { id: true, current_club_id: true, age: true, first_name: true, last_name: true, photo_url: true },
+            })
+          : offer.players;
+      if (!freshPlayer || freshPlayer.current_club_id !== offer.to_club_id) {
+        throw new BadRequestException('Cầu thủ không còn thuộc CLB chủ quản để hoàn tất thương vụ');
+      }
+
       const buyerCapacity = await getClubSquadCapacity(tx, offer.from_club_id, offer.player_id);
       const targetSquad = buyerCapacity
-        ? resolveIncomingSquad(buyerCapacity, offer.players?.age, false)
+        ? resolveIncomingSquad(buyerCapacity, freshPlayer?.age ?? offer.players?.age, false)
         : 'FIRST_TEAM';
       if (!targetSquad) {
         throw new BadRequestException(
-          incomingSquadBlockedError(buyerCapacity!, offer.players?.age, buyerClub?.name || undefined, 0, true),
+          incomingSquadBlockedError(buyerCapacity!, freshPlayer?.age ?? offer.players?.age, buyerClub?.name || undefined, 0, true),
         );
       }
 
-      // BƯỚC 1: Xử lý giao dịch tài chính nếu có phí chuyển nhượng
+      const buyerFin =
+        typeof tx.financial_accounts?.findFirst === 'function'
+          ? await tx.financial_accounts.findFirst({ where: { club_id: offer.from_club_id }, orderBy: { id: 'asc' } })
+          : buyerClub?.financial_accounts?.[0];
+      const sellerFin =
+        typeof tx.financial_accounts?.findFirst === 'function' && offer.to_club_id
+          ? await tx.financial_accounts.findFirst({ where: { club_id: offer.to_club_id }, orderBy: { id: 'asc' } })
+          : sellerClub?.financial_accounts?.[0];
+
+      if (!buyerFin || !sellerFin) {
+        throw new BadRequestException('Tài khoản tài chính của một trong hai CLB không tồn tại');
+      }
+
+      // BƯỚC 1: Xử lý giao dịch tài chính an toàn chống âm tiền / double-spend
       if (amount > 0) {
-        // Trừ tiền bên mua, cộng tiền bên bán
-        await tx.financial_accounts.update({
-          where: { id: buyerFin.id },
-          data: { balance_cash: { decrement: amount } },
-        });
+        if (typeof tx.financial_accounts?.updateMany === 'function') {
+          const debit = await tx.financial_accounts.updateMany({
+            where: { id: buyerFin.id, balance_cash: { gte: amount } },
+            data: { balance_cash: { decrement: amount } },
+          });
+          if (!debit.count) {
+            throw new BadRequestException('CLB mua không còn đủ số dư ngân sách để hoàn tất thương vụ');
+          }
+        } else {
+          if (Number(buyerFin.balance_cash) < amount) {
+            throw new BadRequestException('CLB mua không còn đủ số dư ngân sách để hoàn tất thương vụ');
+          }
+          await tx.financial_accounts.update({
+            where: { id: buyerFin.id },
+            data: { balance_cash: { decrement: amount } },
+          });
+        }
 
         await tx.financial_accounts.update({
           where: { id: sellerFin.id },
@@ -835,7 +926,7 @@ export class TransfersService {
           transfer_date: new Date(),
           is_loan: isLoan,
           loan_end_date: isLoan ? offer.loan_end_date : null,
-          season_id: timeline?.season_id ? BigInt(timeline.season_id) : 1n,
+          season_id: seasonId,
           season_day: timeline?.season_day,
         },
       });
@@ -927,14 +1018,15 @@ export class TransfersService {
       const fallbackWage = offer.proposed_wage && Number(offer.proposed_wage) > 0
         ? Number(offer.proposed_wage)
         : ((await evaluatePlayerWageFromDb(tx, offer.player_id, { isFreeAgent: !offer.to_club_id }))?.recommendedWage ?? 1000);
-      const proposedWage = fallbackWage;
-      const contractYears = offer.contract_years || 3;
+      const proposedWage = Math.min(MAX_WAGE_AMOUNT, Math.max(1, fallbackWage));
+      const contractYears = Math.min(5, Math.max(1, Number(offer.contract_years || 3)));
 
-      const currentContractStartDate = timeline?.real_date ? new Date(timeline.real_date) : this.calculateGameDate(Number(seasonId || 1), seasonDay);
+      const currentContractStartDate = timeline?.real_date
+        ? new Date(timeline.real_date)
+        : this.calculateGameDate(seasonNumber, seasonDay, seasonDays);
 
       if (isLoan) {
         // Hợp đồng cho mượn: tạo mới hợp đồng mượn với parent_club_id là CLB cũ
-        const loanEndSeason = Number(seasonId || 1);
         await tx.player_contracts.create({
           data: {
             player_id: offer.player_id,
@@ -943,13 +1035,13 @@ export class TransfersService {
             salary: proposedWage,
             salary_currency_id: currencyId,
             start_date: currentContractStartDate,
-            end_date: this.calculateGameDate(loanEndSeason, 36),
+            end_date: this.calculateGameDate(seasonNumber, seasonDays, seasonDays),
             status: 'ACTIVE',
             is_loan_contract: true,
-            start_season_id: seasonId || BigInt(1),
+            start_season_id: BigInt(seasonNumber),
             start_season_day: seasonDay,
-            end_season_id: seasonId || BigInt(1),
-            end_season_day: 36,
+            end_season_id: BigInt(seasonNumber),
+            end_season_day: seasonDays,
           },
         });
       } else {
@@ -966,7 +1058,7 @@ export class TransfersService {
         });
 
         // Tạo hợp đồng mới với CLB mua
-        const newContractEndSeason = seasonId ? Number(seasonId) + contractYears : 1 + contractYears;
+        const newContractEndSeason = seasonNumber + contractYears;
         await tx.player_contracts.create({
           data: {
             player_id: offer.player_id,
@@ -974,13 +1066,13 @@ export class TransfersService {
             salary: proposedWage,
             salary_currency_id: currencyId,
             start_date: currentContractStartDate,
-            end_date: this.calculateGameDate(newContractEndSeason, 36),
+            end_date: this.calculateGameDate(newContractEndSeason, seasonDays, seasonDays),
             status: 'ACTIVE',
             is_loan_contract: false,
-            start_season_id: seasonId || BigInt(1),
+            start_season_id: BigInt(seasonNumber),
             start_season_day: seasonDay,
             end_season_id: BigInt(newContractEndSeason),
-            end_season_day: 36,
+            end_season_day: seasonDays,
           },
         });
       }
@@ -1010,7 +1102,7 @@ export class TransfersService {
       });
 
       // BƯỚC 7.5: Tạo / Đảm bảo bản ghi player_statistics cho CLB mới trong mùa hiện tại
-      const currentSeasonId = timeline?.season_id ? BigInt(timeline.season_id) : 1n;
+      const currentSeasonId = seasonId;
       const existingStat = await tx.player_statistics.findFirst({
         where: {
           player_id: offer.player_id,
@@ -1100,11 +1192,13 @@ export class TransfersService {
         });
       }
 
-      // BƯỚC 8: Cập nhật trạng thái đề nghị này thành ACCEPTED
-      await tx.transfer_offers.update({
-        where: { id: offerId },
-        data: { status: 'ACCEPTED' },
-      });
+      // BƯỚC 8: Đảm bảo trạng thái đề nghị này là ACCEPTED (cho mock không hỗ trợ updateMany)
+      if (typeof tx.transfer_offers?.updateMany !== 'function') {
+        await tx.transfer_offers.update({
+          where: { id: offerId },
+          data: { status: 'ACCEPTED' },
+        });
+      }
 
       // BƯỚC 9: Tự động chuyển trạng thái REJECTED cho tất cả các lời đề nghị PENDING khác của cầu thủ này
       await tx.transfer_offers.updateMany({
@@ -1142,12 +1236,22 @@ export class TransfersService {
       };
     }
 
-    const p = Math.max(1, Number(params.page) || 1);
-    const l = Math.max(1, Number(params.limit) || 20);
+    const p = Math.max(1, Math.trunc(Number(params.page) || 1));
+    const l = Math.min(100, Math.max(1, Math.trunc(Number(params.limit) || 20)));
     const skip = (p - 1) * l;
+
+    let worldIdFilter: bigint | undefined = params.worldId ? BigInt(params.worldId) : undefined;
+    if (!worldIdFilter && params.viewerClubId && typeof this.prisma.clubs?.findUnique === 'function') {
+      const viewerClub = await this.prisma.clubs.findUnique({
+        where: { id: BigInt(params.viewerClubId) },
+        select: { world_id: true },
+      });
+      if (viewerClub?.world_id) worldIdFilter = viewerClub.world_id;
+    }
 
     // Chỉ lấy staff đang tự do không có câu lạc bộ (không có hợp đồng ACTIVE và chưa giải nghệ)
     const where: any = {
+      ...(worldIdFilter ? { world_id: worldIdFilter } : {}),
       AND: [
         { age: { lte: MAX_MARKET_STAFF_AGE } },
         { staff_contracts: { none: { status: { in: ['ACTIVE', 'RETIRED'] } } } },
@@ -1227,7 +1331,7 @@ export class TransfersService {
           }
         }
       } catch (e) {
-        console.error('Lỗi phân giải staff attributes filter:', e);
+        this.logger.warn(`Lỗi phân giải staff attributes filter: ${(e as Error)?.message || e}`);
       }
     }
 
@@ -1302,44 +1406,97 @@ export class TransfersService {
   }
 
   async hireStaff(clubId: bigint, staffId: bigint) {
-    const staff = await this.prisma.staff.findUnique({
-      where: { id: staffId },
-    });
+    const [staff, club] = await Promise.all([
+      this.prisma.staff.findUnique({
+        where: { id: staffId },
+        include: {
+          staff_contracts: {
+            where: { status: { in: ['ACTIVE', 'RETIRED'] } },
+            select: { id: true, club_id: true, status: true },
+          },
+        },
+      }),
+      this.prisma.clubs.findUnique({
+        where: { id: clubId },
+        select: { id: true, world_id: true },
+      }),
+    ]);
     if (!staff) {
       throw new NotFoundException('Không tìm thấy thông tin nhân viên');
+    }
+    if (!club) {
+      throw new NotFoundException('Không tìm thấy CLB');
+    }
+    if (club.world_id !== staff.world_id) {
+      throw new BadRequestException('CLB và nhân sự phải thuộc cùng thế giới');
+    }
+    const isRetired =
+      (typeof staff.age === 'number' && staff.age > MAX_MARKET_STAFF_AGE) ||
+      staff.staff_contracts.some((c) => c.status === 'RETIRED');
+    if (isRetired) {
+      throw new BadRequestException({
+        code: 'STAFF_RETIRED',
+        message: 'Nhân sự này đã giải nghệ và không thể tuyển dụng.',
+      });
+    }
+    const activeElsewhere = staff.staff_contracts.find((c) => c.status === 'ACTIVE' && c.club_id !== clubId);
+    if (activeElsewhere) {
+      throw new BadRequestException('Nhân sự đang thuộc biên chế CLB khác; vui lòng gửi lời đề nghị kèm phí bồi thường');
     }
 
     const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: staff.world_id } });
     const currentSeason = Number(timeline?.season_number || 1);
     const currentDay = timeline?.season_day || 1;
-    const startDate = timeline?.real_date ? new Date(timeline.real_date) : this.calculateGameDate(currentSeason, currentDay);
+    const seasonDays = Number(timeline?.total_season_days || 36);
+    const startDate = timeline?.real_date
+      ? new Date(timeline.real_date)
+      : this.calculateGameDate(currentSeason, currentDay, seasonDays);
     const endSeason = currentSeason + 2;
-    const endDate = this.calculateGameDate(endSeason, 36);
+    const endDate = this.calculateGameDate(endSeason, seasonDays, seasonDays);
 
-    const weeklyWage = Math.round((staff.reputation || 5000) * 1.8);
+    const role = defaultStaffRoles[staff.staff_type];
+    const valuation = await evaluateStaffWageFromDb(this.prisma, staffId, {
+      roleOffered: role,
+      isFreeAgent: true,
+      isRenewal: false,
+    });
+    const weeklyWage = valuation?.recommendedWage ?? Math.round((staff.reputation || 5000) * 1.8);
+    const defaultCurrency =
+      (await this.prisma.currencies.findFirst({ where: { is_active: true, code: 'CASH' } })) ||
+      (await this.prisma.currencies.findFirst({ where: { is_active: true } })) ||
+      (await this.prisma.currencies.findFirst());
+    const currencyId = defaultCurrency ? defaultCurrency.id : 1n;
+
     const newContract = await this.prisma.$transaction(async tx => {
-      const role = defaultStaffRoles[staff.staff_type];
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT id FROM staff WHERE id = ${staffId} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
+      }
       const existingContract = await tx.staff_contracts.findFirst({
         where: { staff_id: staffId, club_id: clubId, status: 'ACTIVE' },
-        include: { staff: true, clubs: true },
+        select: { id: true, staff_id: true, club_id: true, role: true, squad_type: true, salary: true, status: true },
       });
       if (existingContract) return existingContract;
 
-      await tx.staff_contracts.updateMany({
-        where: {
-          status: 'ACTIVE',
-          OR: [
-            { staff_id: staffId },
-            ...(isSingleSeatStaffRole(role) ? [{ club_id: clubId, role, squad_type: 'FIRST_TEAM' as const }] : []),
-          ],
-        },
-        data: {
-          status: 'TERMINATED',
-          end_date: startDate,
-          departure_season_number: timeline?.season_number,
-          departure_season_day: timeline?.season_day,
-        },
+      const employedElsewhere = await tx.staff_contracts.findFirst({
+        where: { staff_id: staffId, status: 'ACTIVE', club_id: { not: clubId } },
+        select: { id: true },
       });
+      if (employedElsewhere) {
+        throw new BadRequestException('Nhân sự đã ký hợp đồng với một CLB khác');
+      }
+
+      if (isSingleSeatStaffRole(role)) {
+        await tx.staff_contracts.updateMany({
+          where: { status: 'ACTIVE', club_id: clubId, role, squad_type: 'FIRST_TEAM' },
+          data: {
+            status: 'TERMINATED',
+            end_date: startDate,
+            departure_season_number: timeline?.season_number,
+            departure_season_day: timeline?.season_day,
+          },
+        });
+      }
 
       await tx.staff_offers.updateMany({
         where: { staff_id: staffId, status: 'PENDING' },
@@ -1355,24 +1512,32 @@ export class TransfersService {
           start_season_id: BigInt(currentSeason),
           start_season_day: currentDay,
           end_season_id: BigInt(endSeason),
-          end_season_day: 36,
+          end_season_day: seasonDays,
           start_date: startDate,
           end_date: endDate,
           salary: weeklyWage,
-          salary_currency_id: BigInt(1),
+          salary_currency_id: currencyId,
           status: 'ACTIVE',
         },
-        include: { staff: true, clubs: true },
+        select: { id: true, staff_id: true, club_id: true, role: true, squad_type: true, salary: true, status: true },
       });
     }, { isolationLevel: 'Serializable' });
 
     return {
       message: `Ký hợp đồng thành công với ${staff.name} (${staff.staff_type})!`,
-      contract: newContract,
+      contract: {
+        id: newContract.id.toString(),
+        staff_id: newContract.staff_id.toString(),
+        club_id: newContract.club_id.toString(),
+        role: newContract.role,
+        squad_type: newContract.squad_type,
+        salary: Number(newContract.salary),
+        status: newContract.status,
+      },
     };
   }
 
-  async getStaffDetail(staffId: bigint, clubId?: bigint) {
+  async getStaffDetail(staffId: bigint, clubId?: bigint, worldId = 1n, isAdmin = false) {
     const staff = await this.prisma.staff.findUnique({
       where: { id: staffId },
       include: {
@@ -1392,6 +1557,9 @@ export class TransfersService {
 
     if (!staff) {
       throw new NotFoundException('Không tìm thấy thông tin nhân viên');
+    }
+    if (staff.world_id !== worldId) {
+      throw new NotFoundException('Không tìm thấy thông tin nhân viên trong thế giới này');
     }
 
     const roleType = this.mapStaffTypeToRoleAttributeType(staff.staff_type);
@@ -1440,12 +1608,13 @@ export class TransfersService {
       medical: attributes.filter((a) => a.category === 'MEDICAL'),
     };
 
-    const timeline = await this.prisma.server_timeline.findFirst();
+    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: staff.world_id } });
     const currentSeasonNumber = timeline?.season_number || 1;
 
     const currentContract = staff.staff_contracts
       .filter((c) => c.status === 'ACTIVE')
       .sort((a, b) => Number(b.id - a.id))[0] || null;
+    const canViewContractDetails = Boolean(isAdmin || (clubId && currentContract?.club_id === clubId));
     const contractEndSeason = currentContract?.end_season_id ? Number(currentContract.end_season_id) : currentSeasonNumber;
     const remainingSeasons = currentContract ? Math.max(0, contractEndSeason - currentSeasonNumber) : 0;
 
@@ -1537,7 +1706,6 @@ export class TransfersService {
       groupedAttributes,
       currentContract: currentContract
         ? {
-            id: currentContract.id.toString(),
             club: currentContract.clubs
               ? {
                   id: currentContract.clubs.id.toString(),
@@ -1547,20 +1715,23 @@ export class TransfersService {
               : null,
             role: currentContract.role || staff.staff_type,
             squad_type: currentContract.squad_type || 'FIRST_TEAM',
-            salary: Number(currentContract.salary),
-            weekly_wage: Number(currentContract.salary),
-            startDate: currentContract.start_date,
-            endDate: currentContract.end_date,
-            start_season_id: Number(currentContract.start_season_id || 1),
-            start_season_day: currentContract.start_season_day || 1,
-            end_season_id: contractEndSeason,
-            end_season_day: currentContract.end_season_day || 36,
             status: currentContract.status,
-            current_season: currentSeasonNumber,
-            remaining_seasons: remainingSeasons,
+            ...(canViewContractDetails ? {
+              id: currentContract.id.toString(),
+              salary: Number(currentContract.salary),
+              weekly_wage: Number(currentContract.salary),
+              startDate: currentContract.start_date,
+              endDate: currentContract.end_date,
+              start_season_id: Number(currentContract.start_season_id || 1),
+              start_season_day: currentContract.start_season_day || 1,
+              end_season_id: contractEndSeason,
+              end_season_day: currentContract.end_season_day || 36,
+              current_season: currentSeasonNumber,
+              remaining_seasons: remainingSeasons,
+            } : {}),
           }
         : null,
-      contractHistory,
+      contractHistory: canViewContractDetails ? contractHistory : [],
       existingOffer: existingOffer
         ? {
             id: existingOffer.id.toString(),
@@ -1585,8 +1756,8 @@ export class TransfersService {
     signing_bonus?: number;
     compensation_fee?: number;
   }) {
-    const staffId = BigInt(data.staff_id);
-    const clubId = BigInt(data.club_id);
+    const staffId = parsePositiveBigInt(data.staff_id, 'ID nhân sự');
+    const clubId = parsePositiveBigInt(data.club_id, 'ID CLB');
 
     const staff = await this.prisma.staff.findUnique({
       where: { id: staffId },
@@ -1646,7 +1817,15 @@ export class TransfersService {
     const contractYears = Math.min(5, Math.max(1, Math.trunc(Number(data.contract_years) || 2)));
     const signingBonus = Math.max(0, Number(data.signing_bonus) || 0);
     const compensationFee = currentClubId ? Math.max(0, Number(data.compensation_fee) || 0) : 0;
-    if (proposedWage <= 0) throw new BadRequestException('Mức lương phải lớn hơn 0');
+    if (!Number.isFinite(proposedWage) || proposedWage <= 0 || proposedWage > MAX_WAGE_AMOUNT) {
+      throw new BadRequestException('Mức lương đề nghị không hợp lệ');
+    }
+    if (!Number.isFinite(signingBonus) || signingBonus > MAX_TRANSFER_FEE_AMOUNT) {
+      throw new BadRequestException('Phí lót tay không hợp lệ');
+    }
+    if (!Number.isFinite(compensationFee) || compensationFee > MAX_TRANSFER_FEE_AMOUNT) {
+      throw new BadRequestException('Phí bồi thường không hợp lệ');
+    }
     if (staffWage && proposedWage < staffWage.minAcceptableWage) {
       throw new BadRequestException({
         code: 'STAFF_WAGE_TOO_LOW',
@@ -1786,10 +1965,11 @@ export class TransfersService {
     }
 
     if (response === 'REJECTED') {
-      await this.prisma.staff_offers.update({
-        where: { id: offerId },
+      const rejected = await this.prisma.staff_offers.updateMany({
+        where: { id: offerId, current_club_id: sellerClubId, status: 'PENDING' },
         data: { status: 'REJECTED', updated_at: new Date() },
       });
+      if (!rejected.count) throw new BadRequestException('Lời đề nghị này đã được xử lý trước đó');
       return { message: 'Đã từ chối lời đề nghị chuyển nhượng nhân sự' };
     }
 
@@ -1797,10 +1977,14 @@ export class TransfersService {
     const buyerClub = offer.clubs_staff_offers_club_idToclubs;
     const sellerClub = offer.clubs_staff_offers_current_club_idToclubs;
     const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: offer.staff.world_id } });
-    const seasonId = timeline?.season_id ?? 1n;
+    if (!timeline) throw new BadRequestException('Thế giới chưa có mùa giải đang hoạt động');
+    const seasonId = timeline.season_id;
     const seasonNumber = Number(timeline?.season_number || 1);
     const seasonDay = timeline?.season_day || 1;
-    const gameDate = timeline?.real_date ? new Date(timeline.real_date) : this.calculateGameDate(seasonNumber, seasonDay);
+    const seasonDays = Math.max(1, Number(timeline.total_season_days) || 36);
+    const gameDate = timeline?.real_date
+      ? new Date(timeline.real_date)
+      : this.calculateGameDate(seasonNumber, seasonDay, seasonDays);
 
     const defaultCurrency =
       (await this.prisma.currencies.findFirst({ where: { is_active: true, code: 'CASH' } })) ||
@@ -1958,7 +2142,7 @@ export class TransfersService {
       // Tạo hợp đồng mới tại CLB mua
       const contractYears = Math.min(5, Math.max(1, offer.contract_years || 2));
       const endSeason = seasonNumber + contractYears;
-      const endDate = this.calculateGameDate(endSeason, 36);
+      const endDate = this.calculateGameDate(endSeason, seasonDays, seasonDays);
       await tx.staff_contracts.create({
         data: {
           staff_id: offer.staff_id,
@@ -1971,7 +2155,7 @@ export class TransfersService {
           start_season_id: BigInt(seasonNumber),
           start_season_day: seasonDay,
           end_season_id: BigInt(endSeason),
-          end_season_day: 36,
+          end_season_day: seasonDays,
           start_date: gameDate,
           end_date: endDate,
         },
@@ -2024,27 +2208,20 @@ export class TransfersService {
     };
   }
 
-  async cancelStaffOffer(offerId: bigint, clubId?: bigint) {
-    const offer = await this.prisma.staff_offers.findUnique({
-      where: { id: offerId },
-    });
-
-    if (!offer) {
-      throw new NotFoundException('Không tìm thấy lời đề nghị');
-    }
-
-    if (clubId && offer.club_id !== clubId) {
-      throw new BadRequestException('Bạn không có quyền hủy lời đề nghị này');
-    }
-
-    if (offer.status !== 'PENDING') {
-      throw new BadRequestException('Lời đề nghị này đã được xử lý trước đó');
-    }
-
-    await this.prisma.staff_offers.update({
-      where: { id: offerId },
+  async cancelStaffOffer(offerId: bigint, clubId: bigint) {
+    const result = await this.prisma.staff_offers.updateMany({
+      where: { id: offerId, club_id: clubId, status: 'PENDING' },
       data: { status: 'CANCELLED' },
     });
+    if (!result.count) {
+      const offer = await this.prisma.staff_offers.findUnique({
+        where: { id: offerId },
+        select: { club_id: true, status: true },
+      });
+      if (!offer) throw new NotFoundException('Không tìm thấy lời đề nghị');
+      if (offer.club_id !== clubId) throw new ForbiddenException('Bạn không có quyền hủy lời đề nghị này');
+      throw new BadRequestException('Lời đề nghị này đã được xử lý trước đó');
+    }
 
     return { message: 'Đã hủy lời đề nghị tuyển mộ nhân sự thành công!' };
   }
@@ -2277,6 +2454,7 @@ export class TransfersService {
         status: 'ACTIVE',
       },
       orderBy: { id: 'desc' },
+      include: { players: { select: { world_id: true } } },
     });
 
     if (!contract) {
@@ -2287,9 +2465,12 @@ export class TransfersService {
       throw new BadRequestException('Không thể gia hạn hợp đồng mượn. Cầu thủ thuộc quyền sở hữu của CLB chủ quản gốc.');
     }
 
-    const additionalSeasons = Math.max(1, Math.min(5, Number(dto.additional_seasons) || 1));
+    const additionalSeasons = Math.max(1, Math.min(5, Math.trunc(Number(dto.additional_seasons) || 1)));
     const newEndSeason = Number(contract.end_season_id || 1) + additionalSeasons;
     const newSalary = Number(dto.proposed_wage) > 0 ? Number(dto.proposed_wage) : Number(contract.salary);
+    if (!Number.isFinite(newSalary) || newSalary <= 0 || newSalary > MAX_WAGE_AMOUNT) {
+      throw new BadRequestException('Mức lương gia hạn không hợp lệ');
+    }
     const playerWage = await evaluatePlayerWageFromDb(this.prisma, playerId, {
       isFreeAgent: false,
       isRenewal: true,
@@ -2306,15 +2487,17 @@ export class TransfersService {
         },
       });
     }
+    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: contract.players.world_id } });
+    const seasonDays = Math.max(1, Number(timeline?.total_season_days) || 36);
     const newEndDate = contract.squad_role === 'ACADEMY' && contract.end_date
-      ? new Date(contract.end_date.getTime() + additionalSeasons * 36 * 86400000)
-      : this.calculateGameDate(newEndSeason, 36);
+      ? new Date(contract.end_date.getTime() + additionalSeasons * seasonDays * 86400000)
+      : this.calculateGameDate(newEndSeason, seasonDays, seasonDays);
 
     const updated = await this.prisma.player_contracts.update({
       where: { id: contract.id },
       data: {
         end_season_id: BigInt(newEndSeason),
-        end_season_day: 36,
+        end_season_day: seasonDays,
         end_date: newEndDate,
         salary: newSalary,
       },
@@ -2331,14 +2514,14 @@ export class TransfersService {
     };
   }
 
-  async terminatePlayerContract(playerId: bigint, clubIdParam?: string) {
-    const clubId = clubIdParam ? BigInt(clubIdParam) : undefined;
+  async terminatePlayerContract(playerId: bigint, clubId: bigint) {
     const contract = await this.prisma.player_contracts.findFirst({
       where: {
         player_id: playerId,
-        ...(clubId ? { club_id: clubId } : {}),
+        club_id: clubId,
         status: 'ACTIVE',
       },
+      include: { players: { select: { world_id: true } } },
       orderBy: { id: 'desc' },
     });
 
@@ -2346,7 +2529,9 @@ export class TransfersService {
       throw new BadRequestException('Không tìm thấy hợp đồng hiệu lực của cầu thủ để chấm dứt.');
     }
 
-    const timeline = await this.prisma.server_timeline.findFirst();
+    const timeline = contract.players?.world_id
+      ? await this.prisma.server_timeline.findUnique({ where: { world_id: contract.players.world_id } })
+      : null;
     const gameDate = timeline?.real_date ? new Date(timeline.real_date) : new Date();
     const currentSeasonId = timeline?.season_id ? BigInt(timeline.season_id) : 1n;
 
@@ -2360,6 +2545,29 @@ export class TransfersService {
           end_date: gameDate,
         },
       });
+
+      // Gỡ cầu thủ khỏi sơ đồ chiến thuật CLB hiện tại & hủy các offer chuyển nhượng PENDING cũ
+      if (typeof tx.club_tactics?.findMany === 'function') {
+        const clubTactics = await tx.club_tactics.findMany({
+          where: { club_id: contract.club_id },
+          select: { id: true },
+        });
+        if (clubTactics.length > 0 && typeof tx.club_tactic_positions?.updateMany === 'function') {
+          await tx.club_tactic_positions.updateMany({
+            where: {
+              tactic_id: { in: clubTactics.map((t) => t.id) },
+              player_id: playerId,
+            },
+            data: { player_id: null },
+          });
+        }
+      }
+      if (typeof tx.transfer_offers?.updateMany === 'function') {
+        await tx.transfer_offers.updateMany({
+          where: { player_id: playerId, status: 'PENDING' },
+          data: { status: 'CANCELLED' },
+        });
+      }
 
       if (isLoan && contract.parent_club_id) {
         if (typeof tx.$queryRaw === 'function') {
@@ -2546,15 +2754,19 @@ export class TransfersService {
         status: 'ACTIVE',
       },
       orderBy: { id: 'desc' },
+      include: { staff: { select: { world_id: true } } },
     });
 
     if (!contract) {
       throw new BadRequestException('Không tìm thấy hợp đồng đang hiệu lực của nhân sự với CLB này.');
     }
 
-    const additionalSeasons = Math.max(1, Math.min(5, Number(dto.additional_seasons) || 1));
+    const additionalSeasons = Math.max(1, Math.min(5, Math.trunc(Number(dto.additional_seasons) || 1)));
     const newEndSeason = Number(contract.end_season_id || 1) + additionalSeasons;
     const newSalary = Number(dto.proposed_wage) > 0 ? Number(dto.proposed_wage) : Number(contract.salary);
+    if (!Number.isFinite(newSalary) || newSalary <= 0 || newSalary > MAX_WAGE_AMOUNT) {
+      throw new BadRequestException('Mức lương gia hạn nhân sự không hợp lệ');
+    }
     const staffWage = await evaluateStaffWageFromDb(this.prisma, staffId, {
       roleOffered: contract.role,
       isFreeAgent: false,
@@ -2573,13 +2785,15 @@ export class TransfersService {
         },
       });
     }
-    const newEndDate = this.calculateGameDate(newEndSeason, 36);
+    const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: contract.staff.world_id } });
+    const seasonDays = Math.max(1, Number(timeline?.total_season_days) || 36);
+    const newEndDate = this.calculateGameDate(newEndSeason, seasonDays, seasonDays);
 
     const updated = await this.prisma.staff_contracts.update({
       where: { id: contract.id },
       data: {
         end_season_id: BigInt(newEndSeason),
-        end_season_day: 36,
+        end_season_day: seasonDays,
         end_date: newEndDate,
         salary: newSalary,
       },
@@ -2608,7 +2822,8 @@ export class TransfersService {
     const timeline = await this.prisma.server_timeline.findUnique({ where: { world_id: current.staff.world_id } });
     const season = Number(timeline?.season_number || 1);
     const day = timeline?.season_day || 1;
-    const startDate = timeline?.real_date ? new Date(timeline.real_date) : this.calculateGameDate(season, day);
+    const seasonDays = Math.max(1, Number(timeline?.total_season_days) || 36);
+    const startDate = timeline?.real_date ? new Date(timeline.real_date) : this.calculateGameDate(season, day, seasonDays);
     const years = Math.max(1, Math.min(5, Math.trunc(Number(dto.contract_years) || 1)));
     const staffWage = await evaluateStaffWageFromDb(this.prisma, staffId, {
       roleOffered: role,
@@ -2620,6 +2835,9 @@ export class TransfersService {
     const wage = hasExplicitWage
       ? Number(dto.proposed_wage)
       : Math.max(Number(current.salary), staffWage?.recommendedWage ?? 0);
+    if (!Number.isFinite(wage) || wage <= 0 || wage > MAX_WAGE_AMOUNT) {
+      throw new BadRequestException('Mức lương đề xuất cho vai trò mới không hợp lệ');
+    }
     if (hasExplicitWage && staffWage && wage < staffWage.minAcceptableWage) {
       throw new BadRequestException({
         code: 'STAFF_WAGE_TOO_LOW',
@@ -2647,8 +2865,8 @@ export class TransfersService {
       return tx.staff_contracts.create({ data: {
         staff_id: staffId, club_id: current.club_id, role, squad_type: squadType,
         start_season_id: BigInt(season), start_season_day: day,
-        end_season_id: BigInt(season + years), end_season_day: 36,
-        start_date: startDate, end_date: this.calculateGameDate(season + years, 36),
+        end_season_id: BigInt(season + years), end_season_day: seasonDays,
+        start_date: startDate, end_date: this.calculateGameDate(season + years, seasonDays, seasonDays),
         salary: wage, salary_currency_id: current.salary_currency_id, status: 'ACTIVE',
       } });
     }, { isolationLevel: 'Serializable' });
@@ -2706,9 +2924,10 @@ export class TransfersService {
     return staff_role_attributes_staff_type.COACH;
   }
 
-  private calculateGameDate(seasonNumber: number, seasonDay: number): Date {
+  private calculateGameDate(seasonNumber: number, seasonDay: number, daysPerSeason = 36): Date {
     const base = new Date(Date.UTC(2026, 7, 1)); // 2026-08-01 (Season 1 Day 1)
-    const offsetDays = (Math.max(1, Number(seasonNumber)) - 1) * 36 + (Math.max(1, Number(seasonDay)) - 1);
+    const seasonLength = Math.max(1, Number(daysPerSeason) || 36);
+    const offsetDays = (Math.max(1, Number(seasonNumber)) - 1) * seasonLength + (Math.max(1, Number(seasonDay)) - 1);
     return new Date(base.getTime() + offsetDays * 86400000);
   }
 

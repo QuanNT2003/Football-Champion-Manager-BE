@@ -85,20 +85,27 @@ export class AcademyService implements OnApplicationBootstrap {
     }
   }
 
-  private async context(tx: Tx, userId: bigint, clubId: bigint, requireWindow: boolean) {
-    await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
-    const club = await tx.clubs.findUnique({ where: { id: clubId }, include: { facilities: facilitySelection } });
+  private async context(tx: Tx, userId: bigint, clubId: bigint, requireWindow: boolean, writeLock = true) {
+    const preClub = await tx.clubs.findUnique({ where: { id: clubId }, include: { facilities: facilitySelection } });
+    if (!preClub) throw new NotFoundException('Không tìm thấy CLB');
+    if (preClub.owner_user_id !== userId) throw new ForbiddenException('Bạn không quản lý CLB này');
+    const initial = await tx.server_timeline.findUnique({ where: { world_id: preClub.world_id } });
+    if (!initial) throw new BadRequestException('Thế giới chưa có mùa giải đang hoạt động');
+    if (writeLock) {
+      // Lock order: seasons -> server_timeline -> clubs (matches advanceDay to avoid AB-BA deadlocks)
+      await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${initial.season_id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM server_timeline WHERE world_id = ${preClub.world_id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
+    }
+    const club = writeLock
+      ? await tx.clubs.findUnique({ where: { id: clubId }, include: { facilities: facilitySelection } })
+      : preClub;
     if (!club) throw new NotFoundException('Không tìm thấy CLB');
     if (club.owner_user_id !== userId) throw new ForbiddenException('Bạn không quản lý CLB này');
-    const initial = await tx.server_timeline.findUnique({ where: { world_id: club.world_id } });
-    if (!initial) throw new BadRequestException('Thế giới chưa có mùa giải đang hoạt động');
-    // Same season -> timeline order as the day cycle. Recheck after acquiring both locks.
-    await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${initial.season_id} FOR UPDATE`;
-    await tx.$queryRaw`SELECT id FROM server_timeline WHERE world_id = ${club.world_id} FOR UPDATE`;
     const timeline = await tx.server_timeline.findUnique({ where: { world_id: club.world_id }, include: { seasons: true } });
-    if (timeline.season_id !== initial.season_id) throw new ConflictException('Mùa giải vừa thay đổi. Vui lòng tải lại học viện.');
+    if (!timeline || timeline.season_id !== initial.season_id) throw new ConflictException('Mùa giải vừa thay đổi. Vui lòng tải lại học viện.');
     const season = timeline.seasons;
-    if (season.status !== 'ACTIVE' || season.world_id !== club.world_id) {
+    if (!season || season.status !== 'ACTIVE' || season.world_id !== club.world_id) {
       throw new BadRequestException('Mùa giải hiện tại đã kết thúc');
     }
     const transferOpen = timeline.is_transfer_window_open && season.is_transfer_window_open;
@@ -143,9 +150,28 @@ export class AcademyService implements OnApplicationBootstrap {
   }
 
   async getOverview(userId: bigint, clubId: bigint) {
-    return this.transaction(async tx => {
-      const context = await this.context(tx, userId, clubId, false);
-      const intake = await this.ensureIntake(tx, context);
+    // Fast read path without locking global seasons/server_timeline when intake already exists
+    const readTx = this.prisma as unknown as Tx;
+    const preContext = await this.context(readTx, userId, clubId, false, false);
+    let intake = await readTx.youth_intakes.findUnique({
+      where: { club_id_season_id: { club_id: preContext.club.id, season_id: preContext.season.id } },
+    });
+    if (!intake) {
+      return this.transaction(async tx => {
+        const context = await this.context(tx, userId, clubId, false, true);
+        const createdIntake = await this.ensureIntake(tx, context);
+        return this.buildOverviewResponse(tx, clubId, context, createdIntake);
+      });
+    }
+    return this.buildOverviewResponse(readTx, clubId, preContext, intake);
+  }
+
+  private async buildOverviewResponse(
+    tx: Tx,
+    clubId: bigint,
+    context: Awaited<ReturnType<AcademyService['context']>>,
+    intake: Awaited<ReturnType<AcademyService['ensureIntake']>>,
+  ) {
       const available = intake.status === 'PENDING' ? intake.player_count
         : await tx.youth_intake_candidates.count({ where: { youth_intake_id: intake.id, status: 'AVAILABLE' } });
       const roster = await tx.players.findMany({
@@ -181,7 +207,6 @@ export class AcademyService implements OnApplicationBootstrap {
           position: player.player_positions[0]?.positions ?? null,
         })),
       };
-    });
   }
 
   private async recruitment(tx: Tx, intakeId: bigint) {

@@ -6,8 +6,10 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { formatKickoffTime } from '@/common/match-schedule';
+import { parseBoundedInt, parseOptionalPositiveBigInt, parsePositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 import { FACILITY_UPGRADE_ACTIVE, FACILITY_UPGRADE_DAYS, STADIUM_CAPACITY_INCREMENT, STADIUM_UPGRADE_COST, assertConstructionSlot, facilityUpgradeDetails, stadiumUpgradeDetails, upgradeTiming } from '@/common/facility-upgrades';
 import { FIRST_TEAM_SQUAD_LIMIT, getClubAcademyLevel, youthSquadLimit } from '../players/squad-limits';
 
@@ -15,17 +17,21 @@ import { FIRST_TEAM_SQUAD_LIMIT, getClubAcademyLevel, youthSquadLimit } from '..
 export class ClubsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async getClubs(page: number = 1, limit: number = 20, search?: string, countryId?: string) {
-    const p = Math.max(1, Number(page) || 1);
-    const l = Math.max(1, Number(limit) || 20);
+  async getClubs(page: number = 1, limit: number = 20, search?: string, countryId?: string, worldId?: bigint) {
+    const p = parseBoundedInt(page, 1, 1, 10_000);
+    const l = parseBoundedInt(limit, 20, 1, 100);
     const skip = (p - 1) * l;
     const where: any = {};
 
+    if (worldId) {
+      where.world_id = worldId;
+    }
     if (search) {
       where.name = { contains: search };
     }
-    if (countryId) {
-      where.country_id = BigInt(countryId);
+    const parsedCountryId = parseOptionalPositiveBigInt(countryId, 'ID quốc gia');
+    if (parsedCountryId) {
+      where.country_id = parsedCountryId;
     }
 
     const [total, clubs] = await Promise.all([
@@ -70,7 +76,7 @@ export class ClubsService {
     };
   }
 
-  async getClubById(clubId: bigint) {
+  async getClubById(clubId: bigint, viewerUserId?: bigint, isAdmin = false) {
     const club = await this.prisma.clubs.findUnique({
       where: { id: clubId },
       include: {
@@ -81,9 +87,9 @@ export class ClubsService {
         },
         cities: true,
         stadiums: { orderBy: { id: 'asc' } },
-        users: { select: { id: true, username: true, email: true, avatar_url: true, created_at: true, status: true } },
+        users: { select: { id: true, username: true, avatar_url: true } },
         competitions: true,
-        financial_accounts: true,
+        financial_accounts: { orderBy: { id: 'asc' }, take: 1 },
         facilities: {
           include: {
             facility_types: true,
@@ -96,6 +102,8 @@ export class ClubsService {
     if (!club) {
       throw new NotFoundException('Không tìm thấy câu lạc bộ');
     }
+
+    const canViewFinances = isAdmin || (viewerUserId != null && club.owner_user_id === viewerUserId);
 
     const squad = await this.prisma.players.findMany({
       where: { current_club_id: clubId },
@@ -164,13 +172,10 @@ export class ClubsService {
       manager: club.users ? {
         id: club.users.id.toString(),
         username: club.users.username,
-        email: club.users.email,
         avatar_url: club.users.avatar_url,
-        created_at: club.users.created_at,
-        status: club.users.status,
       } : null,
       isAiManaged: !club.owner_user_id,
-      finances: fin ? {
+      finances: canViewFinances && fin ? {
         cash: fin.balance_cash,
         gold: fin.balance_gold,
       } : null,
@@ -191,26 +196,28 @@ export class ClubsService {
   async getMyClub(userId: bigint) {
     const club = await this.prisma.clubs.findFirst({
       where: { owner_user_id: userId },
+      orderBy: { id: 'asc' },
     });
 
     if (!club) {
       return null;
     }
 
-    return this.getClubById(club.id);
+    return this.getClubById(club.id, userId, false);
   }
 
-  async getStarterCountries(search?: string) {
+  async getStarterCountries(search?: string, worldId?: bigint) {
     const s = search && search.trim() ? `%${search.trim()}%` : '%';
-    const countries: any[] = await this.prisma.$queryRaw`
+    const worldClause = worldId ? Prisma.sql`AND cl.world_id = ${worldId}` : Prisma.empty;
+    const countries: any[] = await this.prisma.$queryRaw(Prisma.sql`
       SELECT c.id, c.name, c.code, c.flag_url, COUNT(DISTINCT cl.id) as unclaimed_clubs
       FROM countries c
       JOIN clubs cl ON cl.country_id = c.id
       JOIN competitions comp ON cl.current_competition_id = comp.id
-      WHERE comp.tier IN (3, 4) AND cl.owner_user_id IS NULL AND c.name LIKE ${s}
+      WHERE comp.tier IN (3, 4) AND cl.owner_user_id IS NULL ${worldClause} AND c.name LIKE ${s}
       GROUP BY c.id, c.name, c.code, c.flag_url
       ORDER BY c.name ASC
-    `;
+    `);
 
     return countries.map((c) => ({
       id: c.id.toString(),
@@ -221,16 +228,17 @@ export class ClubsService {
     }));
   }
 
-  async getStarterTiers(countryId: string) {
-    const cId = BigInt(countryId);
-    const tiers: any[] = await this.prisma.$queryRaw`
+  async getStarterTiers(countryId: string, worldId?: bigint) {
+    const cId = parsePositiveBigInt(countryId, 'ID quốc gia');
+    const worldClause = worldId ? Prisma.sql`AND cl.world_id = ${worldId}` : Prisma.empty;
+    const tiers: any[] = await this.prisma.$queryRaw(Prisma.sql`
       SELECT comp.tier, comp.name as competition_name, COUNT(cl.id) as unclaimed_count
       FROM competitions comp
       JOIN clubs cl ON cl.current_competition_id = comp.id
-      WHERE cl.country_id = ${cId} AND comp.tier IN (3, 4) AND cl.owner_user_id IS NULL
+      WHERE cl.country_id = ${cId} AND comp.tier IN (3, 4) AND cl.owner_user_id IS NULL ${worldClause}
       GROUP BY comp.tier, comp.name
       ORDER BY comp.tier ASC
-    `;
+    `);
 
     return tiers.map((t) => ({
       tier: Number(t.tier),
@@ -239,128 +247,121 @@ export class ClubsService {
     }));
   }
 
-  async claimRandomStarterClub(userId: bigint, countryId: string, tier: number) {
-    const existingOwnership = await this.prisma.clubs.findFirst({
-      where: { owner_user_id: userId },
-    });
-
-    if (existingOwnership) {
-      throw new ConflictException(`Bạn đã và đang quản lý CLB '${existingOwnership.name}'.`);
-    }
-
+  async claimRandomStarterClub(userId: bigint, countryId: string, tier: number, worldId?: bigint) {
     const t = Number(tier);
     if (![3, 4].includes(t)) {
       throw new BadRequestException('Chỉ được chọn câu lạc bộ khởi nghiệp ở giải Hạng 3 hoặc 4');
     }
 
-    const cId = BigInt(countryId);
-    const country = await this.prisma.countries.findUnique({
-      where: { id: cId },
-    });
+    const cId = parsePositiveBigInt(countryId, 'ID quốc gia');
+    const country = await this.prisma.countries.findUnique({ where: { id: cId } });
     if (!country) {
       throw new NotFoundException('Không tìm thấy quốc gia đã chọn');
     }
 
-    const availableClubs = await this.prisma.clubs.findMany({
-      where: {
-        country_id: cId,
-        owner_user_id: null,
-        competitions: {
-          tier: t,
-        },
-      },
-      select: {
-        id: true,
-        name: true,
-      },
-    });
-
-    if (!availableClubs.length) {
-      throw new NotFoundException('Đã hết câu lạc bộ còn trống ở Hạng đấu này của Quốc gia đã chọn');
-    }
-
-    const randomIndex = Math.floor(Math.random() * availableClubs.length);
-    const chosenClub = availableClubs[randomIndex];
-
-    const updated = await this.prisma.clubs.updateMany({
-      where: {
-        id: chosenClub.id,
-        owner_user_id: null,
-      },
-      data: {
-        owner_user_id: userId,
-      },
-    });
-
-    if (updated.count === 0) {
-      throw new ConflictException('Câu lạc bộ này vừa được một HLV khác nhận. Vui lòng thử lại!');
-    }
-
-    const fin = await this.prisma.financial_accounts.findFirst({
-      where: { club_id: chosenClub.id },
-    });
-
-    if (!fin) {
-      await this.prisma.financial_accounts.create({
-        data: {
-          club_id: chosenClub.id,
-          balance_cash: 1500000.0,
-          balance_gold: 200,
-          status: 'ACTIVE',
-        },
+    const chosen = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+      const existingOwnership = await tx.clubs.findFirst({
+        where: { owner_user_id: userId, ...(worldId ? { world_id: worldId } : {}) },
       });
-    }
+      if (existingOwnership) {
+        throw new ConflictException(`Bạn đã và đang quản lý CLB '${existingOwnership.name}'.`);
+      }
 
-    const clubDetail = await this.getClubById(chosenClub.id);
+      const availableClubs = await tx.clubs.findMany({
+        where: {
+          country_id: cId,
+          ...(worldId ? { world_id: worldId } : {}),
+          owner_user_id: null,
+          competitions: { tier: t },
+        },
+        select: { id: true, name: true },
+        take: 200,
+      });
+      if (!availableClubs.length) {
+        throw new NotFoundException('Đã hết câu lạc bộ còn trống ở Hạng đấu này của Quốc gia đã chọn');
+      }
 
+      const chosenClub = availableClubs[Math.floor(Math.random() * availableClubs.length)];
+      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${chosenClub.id} FOR UPDATE`;
+      const updated = await tx.clubs.updateMany({
+        where: { id: chosenClub.id, owner_user_id: null },
+        data: { owner_user_id: userId },
+      });
+      if (updated.count === 0) {
+        throw new ConflictException('Câu lạc bộ này vừa được một HLV khác nhận. Vui lòng thử lại!');
+      }
+
+      const fin = await tx.financial_accounts.findFirst({ where: { club_id: chosenClub.id } });
+      if (!fin) {
+        await tx.financial_accounts.create({
+          data: {
+            club_id: chosenClub.id,
+            balance_cash: 1500000.0,
+            balance_gold: 200,
+            status: 'ACTIVE',
+          },
+        });
+      }
+      return chosenClub;
+    }, { isolationLevel: 'ReadCommitted' });
+
+    const clubDetail = await this.getClubById(chosen.id, userId, false);
     return {
-      message: `Chúc mừng HLV! Bạn đã chính thức tiếp quản câu lạc bộ ${chosenClub.name}!`,
+      message: `Chúc mừng HLV! Bạn đã chính thức tiếp quản câu lạc bộ ${chosen.name}!`,
       club: clubDetail,
     };
   }
 
-  async claimClub(userId: bigint, clubId: bigint) {
-    const existingOwnership = await this.prisma.clubs.findFirst({
-      where: { owner_user_id: userId },
-    });
+  async claimClub(userId: bigint, clubId: bigint, isAdmin = false) {
+    const claimed = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
 
-    if (existingOwnership) {
-      throw new ConflictException(`Bạn đã và đang quản lý CLB '${existingOwnership.name}'.`);
-    }
-
-    const club = await this.prisma.clubs.findUnique({
-      where: { id: clubId },
-      include: { financial_accounts: true },
-    });
-
-    if (!club) {
-      throw new NotFoundException('Không tìm thấy CLB');
-    }
-
-    if (club.owner_user_id) {
-      throw new ConflictException('CLB này đã được một Huấn Luyện Viên khác quản lý');
-    }
-
-    // Set owner and ensure financial account exists
-    const updated = await this.prisma.clubs.update({
-      where: { id: clubId },
-      data: { owner_user_id: userId },
-    });
-
-    if (!club.financial_accounts || club.financial_accounts.length === 0) {
-      await this.prisma.financial_accounts.create({
-        data: {
-          club_id: clubId,
-          balance_cash: 5000000.0,
-          balance_gold: 500,
-          status: 'ACTIVE',
+      const club = await tx.clubs.findUnique({
+        where: { id: clubId },
+        include: {
+          competitions: { select: { tier: true } },
+          financial_accounts: { orderBy: { id: 'asc' }, take: 1 },
         },
       });
-    }
+      if (!club) {
+        throw new NotFoundException('Không tìm thấy CLB');
+      }
+      if (!isAdmin && ![3, 4].includes(Number(club.competitions?.tier))) {
+        throw new ForbiddenException('HLV mới chỉ có thể tiếp quản câu lạc bộ khởi nghiệp ở giải Hạng 3 hoặc 4');
+      }
+      const existingOwnership = await tx.clubs.findFirst({
+        where: { owner_user_id: userId, world_id: club.world_id },
+      });
+      if (existingOwnership) {
+        throw new ConflictException(`Bạn đã và đang quản lý CLB '${existingOwnership.name}'.`);
+      }
+
+      const updated = await tx.clubs.updateMany({
+        where: { id: clubId, owner_user_id: null },
+        data: { owner_user_id: userId },
+      });
+      if (updated.count === 0) {
+        throw new ConflictException('CLB này đã được một Huấn Luyện Viên khác quản lý');
+      }
+
+      if (!club.financial_accounts || club.financial_accounts.length === 0) {
+        await tx.financial_accounts.create({
+          data: {
+            club_id: clubId,
+            balance_cash: 1500000.0,
+            balance_gold: 200,
+            status: 'ACTIVE',
+          },
+        });
+      }
+      return club;
+    }, { isolationLevel: 'ReadCommitted' });
 
     return {
-      message: `Chúc mừng! Bạn đã chính thức trở thành Huấn Luyện Viên trưởng của CLB ${updated.name}!`,
-      club: await this.getClubById(clubId),
+      message: `Chúc mừng! Bạn đã chính thức trở thành Huấn Luyện Viên trưởng của CLB ${claimed.name}!`,
+      club: await this.getClubById(clubId, userId, isAdmin),
     };
   }
 
@@ -377,14 +378,15 @@ export class ClubsService {
   }
 
   async upgradeStadium(userId: bigint, clubId: bigint) {
-    const initial = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { world_id: true } });
+    const initial = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { world_id: true, owner_user_id: true } });
     if (!initial) throw new NotFoundException('Không tìm thấy câu lạc bộ');
+    if (initial.owner_user_id !== userId) throw new ForbiddenException('Bạn không có quyền quản lý CLB này');
     return this.prisma.$transaction(async tx => {
-      // Same lock order and shared construction slot as facility upgrades.
-      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
+      // Lock active season before club to match advanceDay ordering and prevent AB-BA deadlocks.
       await tx.$queryRaw`SELECT id FROM seasons WHERE world_id = ${initial.world_id} AND status = 'ACTIVE' ORDER BY season_number DESC LIMIT 1 FOR UPDATE`;
-      const club = await tx.clubs.findUnique({ where: { id: clubId }, include: { financial_accounts: true } });
-      if (!club || club.owner_user_id !== userId) throw new BadRequestException('Bạn không có quyền quản lý CLB này');
+      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
+      const club = await tx.clubs.findUnique({ where: { id: clubId }, include: { financial_accounts: { orderBy: { id: 'asc' }, take: 1 } } });
+      if (!club || club.owner_user_id !== userId) throw new ForbiddenException('Bạn không có quyền quản lý CLB này');
       const season = await tx.seasons.findFirst({ where: { world_id: club.world_id, status: 'ACTIVE' }, orderBy: { season_number: 'desc' } });
       if (!season) throw new BadRequestException('Thế giới chưa có mùa giải đang hoạt động');
       await assertConstructionSlot(tx, clubId);
@@ -413,26 +415,29 @@ export class ClubsService {
         season_id: season.id, season_day: season.current_day, transaction_date: new Date(),
         idempotency_key: `STADIUM_UPGRADE_${upgrade.id}`,
       } });
+      const freshFin = typeof tx.financial_accounts?.findUnique === 'function'
+        ? await tx.financial_accounts.findUnique({ where: { id: fin.id }, select: { balance_cash: true } })
+        : null;
       return {
         message: 'Đã khởi công mở rộng sân vận động. Hoàn tất sau 48 giờ.',
         cost: STADIUM_UPGRADE_COST, from_capacity: stadium.capacity, to_capacity: targetCapacity,
         upgrade_days: FACILITY_UPGRADE_DAYS, ...upgradeTiming(upgrade),
-        remaining_cash: Number(fin.balance_cash) - STADIUM_UPGRADE_COST,
+        remaining_cash: freshFin ? Number(freshFin.balance_cash) : Number(fin.balance_cash) - STADIUM_UPGRADE_COST,
       };
     }, { timeout: 15000, isolationLevel: 'ReadCommitted' });
   }
 
   async upgradeFacility(userId: bigint, clubId: bigint, facilityId: bigint) {
-    const initial = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { world_id: true } });
+    const initial = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { world_id: true, owner_user_id: true } });
     if (!initial) throw new NotFoundException('Không tìm thấy câu lạc bộ');
+    if (initial.owner_user_id !== userId) throw new ForbiddenException('Bạn không có quyền quản lý CLB này');
 
     return this.prisma.$transaction(async tx => {
-      // Day advancement and construction share the season lock. The club lock
-      // serializes requests for DIFFERENT buildings belonging to the same club.
-      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
+      // Lock active season before club to match advanceDay ordering and prevent AB-BA deadlocks.
       await tx.$queryRaw`SELECT id FROM seasons WHERE world_id = ${initial.world_id} AND status = 'ACTIVE' ORDER BY season_number DESC LIMIT 1 FOR UPDATE`;
-      const club = await tx.clubs.findUnique({ where: { id: clubId }, include: { financial_accounts: true } });
-      if (!club || club.owner_user_id !== userId) throw new BadRequestException('Bạn không có quyền quản lý CLB này');
+      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
+      const club = await tx.clubs.findUnique({ where: { id: clubId }, include: { financial_accounts: { orderBy: { id: 'asc' }, take: 1 } } });
+      if (!club || club.owner_user_id !== userId) throw new ForbiddenException('Bạn không có quyền quản lý CLB này');
       const season = await tx.seasons.findFirst({ where: { world_id: club.world_id, status: 'ACTIVE' }, orderBy: { season_number: 'desc' } });
       if (!season) throw new BadRequestException('Thế giới chưa có mùa giải đang hoạt động');
       await assertConstructionSlot(tx, clubId);
@@ -467,27 +472,33 @@ export class ClubsService {
         season_id: season.id, season_day: season.current_day, transaction_date: new Date(),
         idempotency_key: `FACILITY_UPGRADE_${upgrade.id}`,
       } });
+      const freshFin = typeof tx.financial_accounts?.findUnique === 'function'
+        ? await tx.financial_accounts.findUnique({ where: { id: fin.id }, select: { balance_cash: true } })
+        : null;
       return {
         message: `Đã bắt đầu nâng cấp ${facility.facility_types.name}. Hoàn tất sau 48 giờ.`,
         target_level: nextLevel, cost: costCash, upgrade_days: FACILITY_UPGRADE_DAYS,
-        ...upgradeTiming(upgrade), remaining_cash: Number(fin.balance_cash) - costCash,
+        ...upgradeTiming(upgrade), remaining_cash: freshFin ? Number(freshFin.balance_cash) : Number(fin.balance_cash) - costCash,
       };
     }, { timeout: 15000, isolationLevel: 'ReadCommitted' });
   }
 
-    async getClubDashboard(clubId: bigint) {
+  async getClubDashboard(clubId: bigint, viewerUserId?: bigint, isAdmin = false) {
     const club = await this.prisma.clubs.findUnique({
       where: { id: clubId },
       include: {
         countries: true,
         cities: true,
-        financial_accounts: true,
-        stadiums: true,
+        financial_accounts: { orderBy: { id: 'asc' }, take: 1 },
+        stadiums: { orderBy: { id: 'asc' }, take: 1 },
       },
     });
 
     if (!club) {
       throw new NotFoundException('Không tìm thấy câu lạc bộ');
+    }
+    if (viewerUserId != null && !isAdmin && club.owner_user_id !== viewerUserId) {
+      throw new ForbiddenException('Bạn không có quyền xem bảng điều khiển của CLB này');
     }
 
     // 1. Squad metrics (OVR, Morale, Players Count)
@@ -592,9 +603,18 @@ export class ClubsService {
       ],
     });
 
-    // 5. Competitions List
+    // Active season for this club's world
+    const activeSeason = await this.prisma.seasons.findFirst({
+      where: { world_id: club.world_id, status: 'ACTIVE' },
+      orderBy: { season_number: 'desc' },
+    });
+
+    // 5. Competitions List (scoped to active season when available)
     const allStandings = await this.prisma.stage_standings.findMany({
-      where: { club_id: clubId },
+      where: {
+        club_id: clubId,
+        ...(activeSeason ? { competition_stages: { competition_seasons: { season_id: activeSeason.id } } } : {}),
+      },
       include: {
         competition_stages: {
           include: {
@@ -611,6 +631,7 @@ export class ClubsService {
 
     const competitionsList = allStandings.map((s, idx) => {
       const c = s.competition_stages?.competition_seasons?.competitions;
+      const stageName = s.competition_stages?.name || 'Knockout';
       const isLeague = c?.competition_type === 'DOMESTIC_LEAGUE';
       const isCup = c?.competition_type === 'DOMESTIC_CUP';
       return {
@@ -621,19 +642,19 @@ export class ClubsService {
         type: isLeague ? 'LEAGUE' : isCup ? 'CUP' : 'CONTINENTAL',
         color: isLeague ? 'gold' : isCup ? 'amber' : 'blue',
         icon: isLeague ? '🏆' : isCup ? '🥇' : '🌍',
-        sub_title: isLeague ? (club.countries?.name || 'Việt Nam') : 'Knockout',
+        sub_title: isLeague ? (club.countries?.name || 'Việt Nam') : stageName,
         country_name: club.countries?.name || 'Việt Nam',
         country_code: club.countries?.code || 'VN',
         rank: isLeague ? s.position : undefined,
         points: isLeague ? s.points : undefined,
-        round_label: isCup ? 'Vòng 1/32' : undefined,
-        status_label: isLeague ? `Hạng ${s.position} • ${s.points} Điểm` : 'Vòng 1/32 Knockout',
+        round_label: isCup ? stageName : undefined,
+        status_label: isLeague ? `Hạng ${s.position} • ${s.points} Điểm` : stageName,
       };
     });
 
-    // Timeline context
-    const timeline = await this.prisma.competition_seasons.findFirst({
-      orderBy: { id: 'desc' },
+    // Timeline context for this club's world
+    const worldTimeline = await this.prisma.server_timeline.findUnique({
+      where: { world_id: club.world_id },
     });
 
     // Trophies count
@@ -737,9 +758,9 @@ export class ClubsService {
           team_morale: avgMorale,
         },
         timeline: {
-          season_number: timeline ? Number(timeline.season_id) || 1 : 1,
-          current_day: nextMatch ? nextMatch.season_day : 3,
-          total_days: 34,
+          season_number: worldTimeline?.season_number ?? activeSeason?.season_number ?? 1,
+          current_day: worldTimeline?.season_day ?? activeSeason?.current_day ?? (nextMatch ? nextMatch.season_day : 1),
+          total_days: worldTimeline?.total_season_days ?? activeSeason?.total_days ?? 36,
         },
         recent_news: recentNews,
       };
@@ -773,7 +794,23 @@ export class ClubsService {
     }));
   }
 
-  async getClubNews(clubId: bigint, page: number = 1, limit: number = 20, newsType?: string, search?: string, readStatus: string = 'all') {
+  async getClubNews(
+    clubId: bigint,
+    page: number = 1,
+    limit: number = 20,
+    newsType?: string,
+    search?: string,
+    readStatus: string = 'all',
+    viewerUserId?: bigint,
+    isAdmin = false,
+  ) {
+    if (viewerUserId != null && !isAdmin) {
+      const club = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { owner_user_id: true } });
+      if (!club) throw new NotFoundException('Không tìm thấy CLB');
+      if (club.owner_user_id !== viewerUserId) {
+        throw new ForbiddenException('Bạn không có quyền xem thông báo nội bộ của CLB này');
+      }
+    }
     const requestedPage = Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
     const l = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.floor(limit))) : 20;
     if (!['all', 'read', 'unread'].includes(readStatus)) {
@@ -1235,6 +1272,11 @@ export class ClubsService {
    * 5. TAB STADIUM: Thông tin sân vận động & Cơ sở vật chất CLB từ CSDL
    */
   async getClubStadium(clubId: bigint) {
+    const clubExists = await this.prisma.clubs.findUnique({ where: { id: clubId }, select: { id: true } });
+    if (!clubExists) {
+      throw new NotFoundException('Không tìm thấy câu lạc bộ');
+    }
+
     const stadium = await this.prisma.stadiums.findFirst({
       where: { club_id: clubId },
       orderBy: { id: 'asc' },
@@ -1251,8 +1293,8 @@ export class ClubsService {
     const capacity = stadium?.capacity || 25000;
     const condition = Number(stadium?.condition) || 98.5;
 
-    // 1. Lấy danh sách cơ sở vật chất từ bảng facilities
-    let dbFacilities = await this.prisma.facilities.findMany({
+    // Read-only fetch of club facilities (never mutate DB on GET to prevent duplicate facilities)
+    const dbFacilities = await this.prisma.facilities.findMany({
       where: { club_id: clubId },
       include: {
         facility_types: true,
@@ -1260,39 +1302,6 @@ export class ClubsService {
       },
       orderBy: { facility_type_id: 'asc' },
     });
-
-    // Nếu CLB chưa có dữ liệu facilities, nạp từ tất cả facility_types với level 1
-    if (!dbFacilities || dbFacilities.length === 0) {
-      const allTypes = await this.prisma.facility_types.findMany({
-        orderBy: { id: 'asc' },
-      });
-
-      for (const t of allTypes) {
-        const lvl1 = await this.prisma.facility_levels.findFirst({
-          where: { facility_type_id: t.id, level: 1 },
-        });
-
-        if (lvl1) {
-          try {
-            const created = await this.prisma.facilities.create({
-              data: {
-                club_id: clubId,
-                facility_type_id: t.id,
-                facility_level_id: lvl1.id,
-                status: 'OPERATIONAL',
-              },
-              include: {
-                facility_types: true,
-                facility_levels: true,
-              },
-            });
-            dbFacilities.push(created);
-          } catch (e) {
-            // Ignore duplicate if race condition
-          }
-        }
-      }
-    }
 
     // Helper map icons & badge colors theo mã cơ sở vật chất
     const getFacilityMeta = (code: string) => {

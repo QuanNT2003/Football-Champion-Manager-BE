@@ -44,7 +44,7 @@ export async function stadiumUpgradeDetails(db: Prisma.TransactionClient, stadiu
       id: active.id.toString(), cost: Number(active.cost),
       from_capacity: active.from_capacity, to_capacity: active.to_capacity,
       upgrade_days: FACILITY_UPGRADE_DAYS, ...upgradeTiming(active),
-      start_season_id: active.start_season_id.toString(), start_season_day: active.start_season_day,
+      start_season_id: active.start_season_id?.toString() ?? null, start_season_day: active.start_season_day,
       completion_season_day: active.completion_season_day,
     } : null,
   };
@@ -76,7 +76,7 @@ export async function facilityUpgradeDetails(db: Prisma.TransactionClient, facil
       upgrade_days: FACILITY_UPGRADE_DAYS,
       active_upgrade: active ? {
         id: active.id.toString(),
-        target_level: active.facility_levels_facility_upgrades_to_level_idTofacility_levels.level,
+        target_level: active.facility_levels_facility_upgrades_to_level_idTofacility_levels?.level ?? null,
         cost: Number(active.cost),
         upgrade_days: FACILITY_UPGRADE_DAYS,
         ...upgradeTiming(active),
@@ -113,7 +113,7 @@ export async function progressFacilityUpgrades(db: Prisma.TransactionClient, wor
           data: { capacity: { increment: STADIUM_CAPACITY_INCREMENT } },
         });
         if (!changed.count) throw new ConflictException('Sức chứa sân đã thay đổi trong lúc thi công; cần kiểm tra công trình.');
-      } else {
+      } else if (upgrade.facility_id != null && upgrade.to_level_id != null) {
         await db.facilities.update({
           where: { id: upgrade.facility_id },
           data: { facility_level_id: upgrade.to_level_id, status: 'OPERATIONAL' },

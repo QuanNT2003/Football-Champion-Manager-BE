@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger'
 import { FinancesService } from './finances.service';
 import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
 import { AuthUser, CurrentUser } from '@/common/decorators/current-user.decorator';
+import { parsePositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 import { SponsorshipsService } from './sponsorships.service';
 
 @ApiTags('Tài Chính & Cửa Hàng Vàng')
@@ -15,7 +16,7 @@ export class FinancesController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Xem hợp đồng tài trợ và suất ký còn lại trong mùa' })
   getSponsorships(@CurrentUser() user: AuthUser, @Param('clubId') clubId: string) {
-    return this.sponsorshipsService.getSponsorships(BigInt(user.id), BigInt(clubId));
+    return this.sponsorshipsService.getSponsorships(parsePositiveBigInt(user.id, 'ID người dùng'), parsePositiveBigInt(clubId, 'ID CLB'));
   }
 
   @Post('club/:clubId/sponsorships/offers')
@@ -23,7 +24,7 @@ export class FinancesController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Mở lời mời tài trợ cố định theo mùa' })
   openSponsorOffers(@CurrentUser() user: AuthUser, @Param('clubId') clubId: string) {
-    return this.sponsorshipsService.openOffers(BigInt(user.id), BigInt(clubId));
+    return this.sponsorshipsService.openOffers(parsePositiveBigInt(user.id, 'ID người dùng'), parsePositiveBigInt(clubId, 'ID CLB'));
   }
 
   @Post('club/:clubId/sponsorships/:offerId/sign')
@@ -31,7 +32,11 @@ export class FinancesController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Ký tài trợ và nhận CASH, tối đa 4 hợp đồng mỗi mùa' })
   signSponsor(@CurrentUser() user: AuthUser, @Param('clubId') clubId: string, @Param('offerId') offerId: string) {
-    return this.sponsorshipsService.sign(BigInt(user.id), BigInt(clubId), BigInt(offerId));
+    return this.sponsorshipsService.sign(
+      parsePositiveBigInt(user.id, 'ID người dùng'),
+      parsePositiveBigInt(clubId, 'ID CLB'),
+      parsePositiveBigInt(offerId, 'ID lời mời tài trợ'),
+    );
   }
 
   @Get('club/:clubId/balance')
@@ -39,7 +44,7 @@ export class FinancesController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Lấy số dư tài khoản CLB (Tiền CASH và Vàng GOLD)' })
   async getClubBalance(@CurrentUser() user: AuthUser, @Param('clubId') clubId: string) {
-    return this.financesService.getClubBalance(BigInt(clubId), BigInt(user.id));
+    return this.financesService.getClubBalance(parsePositiveBigInt(clubId, 'ID CLB'), parsePositiveBigInt(user.id, 'ID người dùng'));
   }
 
   @Get('club/:clubId/season-report')
@@ -47,7 +52,7 @@ export class FinancesController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Tổng quan tài chính và thu chi theo từng tuần của mùa hiện tại' })
   getSeasonReport(@CurrentUser() user: AuthUser, @Param('clubId') clubId: string) {
-    return this.financesService.getSeasonReport(BigInt(user.id), BigInt(clubId));
+    return this.financesService.getSeasonReport(parsePositiveBigInt(user.id, 'ID người dùng'), parsePositiveBigInt(clubId, 'ID CLB'));
   }
 
   @Get('club/:clubId/transactions')
@@ -60,7 +65,11 @@ export class FinancesController {
     @Param('clubId') clubId: string,
     @Query('limit') limit?: number,
   ) {
-    return this.financesService.getTransactions(BigInt(clubId), limit ? Number(limit) : 50, BigInt(user.id));
+    return this.financesService.getTransactions(
+      parsePositiveBigInt(clubId, 'ID CLB'),
+      limit ? Number(limit) : 50,
+      parsePositiveBigInt(user.id, 'ID người dùng'),
+    );
   }
 
   @Get('gold-shop')
@@ -78,6 +87,10 @@ export class FinancesController {
     @Param('clubId') clubId: string,
     @Param('packageId') packageId: string,
   ) {
-    return this.financesService.exchangeGold(BigInt(clubId), BigInt(packageId), BigInt(user.id));
+    return this.financesService.exchangeGold(
+      parsePositiveBigInt(clubId, 'ID CLB'),
+      parsePositiveBigInt(packageId, 'ID gói quy đổi'),
+      parsePositiveBigInt(user.id, 'ID người dùng'),
+    );
   }
 }

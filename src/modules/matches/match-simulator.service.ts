@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { randomInt } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -50,9 +50,9 @@ export class MatchSimulatorService {
     if (!match) throw new NotFoundException('Trận đấu không tồn tại');
     if (isFinishedMatch(match)) return { message: 'Trận đấu này đã kết thúc', matchId: matchId.toString(), alreadyFinished: true };
     const homeClub = match.clubs_matches_home_club_idToclubs, awayClub = match.clubs_matches_away_club_idToclubs;
-    if (!homeClub || !awayClub) throw new Error('Trận đấu phải có cả CLB chủ nhà và đội khách');
+    if (!homeClub || !awayClub) throw new BadRequestException('Trận đấu phải có cả CLB chủ nhà và đội khách');
     const ranked = match.match_type !== 'FRIENDLY' && !match.competition_seasons?.competitions?.is_youth;
-    if (homeClub.world_id !== awayClub.world_id) throw new Error('Hai CLB phải thuộc cùng thế giới');
+    if (homeClub.world_id !== awayClub.world_id) throw new BadRequestException('Hai CLB phải thuộc cùng thế giới');
     const rules = await resolveEngineRules(tx, match);
     const prepared = await this.lineups.prepareMatchLineups(tx, match);
     const teams: EngineTeam[] = [];

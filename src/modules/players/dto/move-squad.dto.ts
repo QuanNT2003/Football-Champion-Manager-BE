@@ -4,12 +4,12 @@ import { Type } from 'class-transformer';
 
 export class MoveSquadDto {
   @ApiProperty({
-    description: 'Đội hình muốn chuyển đến: FIRST_TEAM hoặc YOUTH_U21',
-    enum: ['FIRST_TEAM', 'YOUTH_U21', 'RESERVES', 'YOUTH_U19'],
+    description: 'Đội hình muốn chuyển đến: FIRST_TEAM, YOUTH_U21 hoặc YOUTH_U19',
+    enum: ['FIRST_TEAM', 'YOUTH_U21', 'YOUTH_U19'],
     example: 'FIRST_TEAM',
   })
-  @IsIn(['FIRST_TEAM', 'YOUTH_U21', 'RESERVES', 'YOUTH_U19'])
-  squadType: 'FIRST_TEAM' | 'YOUTH_U21' | 'RESERVES' | 'YOUTH_U19';
+  @IsIn(['FIRST_TEAM', 'YOUTH_U21', 'YOUTH_U19'])
+  squadType: 'FIRST_TEAM' | 'YOUTH_U21' | 'YOUTH_U19';
 
   @ApiPropertyOptional({
     description: 'Số áo mong muốn (1 - 99). Nếu để trống, hệ thống sẽ tự động tìm và gán số áo còn trống nhỏ nhất.',

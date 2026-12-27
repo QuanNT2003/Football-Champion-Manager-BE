@@ -6,17 +6,20 @@ export class RegisterDto {
   @IsString()
   @IsNotEmpty()
   @MinLength(3)
+  @MaxLength(100)
   username: string;
 
   @ApiProperty({ example: 'quan@footballchampion.com', description: 'Email tài khoản' })
   @IsEmail()
   @IsNotEmpty()
+  @MaxLength(255)
   email: string;
 
   @ApiProperty({ example: 'Pass123456@', description: 'Mật khẩu' })
   @IsString()
   @IsNotEmpty()
   @MinLength(6)
+  @MaxLength(72)
   password: string;
 }
 
@@ -24,11 +27,13 @@ export class LoginDto {
   @ApiProperty({ example: 'manager_quan', description: 'Tên đăng nhập hoặc email' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(255)
   usernameOrEmail: string;
 
   @ApiProperty({ example: 'Pass123456@', description: 'Mật khẩu' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(72)
   password: string;
 }
 

@@ -16,13 +16,20 @@ export async function competitionPlayerStatistics(db: Pick<Prisma.TransactionCli
     },
   });
   if (!rows.length) return [];
-  // Fetch only the MOTM ID once per lineup, rather than its full engine snapshot per appearance.
+  // Fetch only the MOTM ID once per lineup, chunked to avoid overly large IN clauses.
   const lineupIds = [...new Set(rows.map(row => row.match_lineups.id))];
-  const awards = await db.$queryRaw<{ id: bigint; motm_player_id: string | null }[]>(Prisma.sql`
-    SELECT id, JSON_UNQUOTE(JSON_EXTRACT(tactics_snapshot, '$.engine.motmPlayerId')) AS motm_player_id
-    FROM match_lineups WHERE id IN (${Prisma.join(lineupIds)})
-  `);
-  const motmByLineup = new Map(awards.map(row => [row.id, row.motm_player_id]));
+  const motmByLineup = new Map<bigint, string | null>();
+  const CHUNK_SIZE = 500;
+  for (let i = 0; i < lineupIds.length; i += CHUNK_SIZE) {
+    const chunk = lineupIds.slice(i, i + CHUNK_SIZE);
+    const awards = await db.$queryRaw<{ id: bigint; motm_player_id: string | null }[]>(Prisma.sql`
+      SELECT id, JSON_UNQUOTE(JSON_EXTRACT(tactics_snapshot, '$.engine.motmPlayerId')) AS motm_player_id
+      FROM match_lineups WHERE id IN (${Prisma.join(chunk)})
+    `);
+    for (const row of awards) {
+      motmByLineup.set(row.id, row.motm_player_id);
+    }
+  }
   const grouped = new Map<string, { id: bigint; players: typeof rows[number]['players'];
     clubs: typeof rows[number]['match_lineups']['clubs']; goals: number; assists: number;
     appearances: number; average_rating: number; motm: number; ratingSum: number }>();

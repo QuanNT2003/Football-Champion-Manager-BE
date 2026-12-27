@@ -37,7 +37,8 @@ export function publicEngineLineup(input: EngineTeam, result: EngineTeamResult) 
     })),
   };
 }
-export function publicPlayerStatistics(s: PlayerStatistics) {
+export function publicPlayerStatistics(s: PlayerStatistics | undefined | null) {
+  if (!s) return {};
   const { injuryDays, fatigueEnd, ...publicStats } = s;
   return publicStats;
 }

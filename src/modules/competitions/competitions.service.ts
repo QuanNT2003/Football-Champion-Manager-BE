@@ -1,4 +1,5 @@
-import { paySeasonPrize, purgePreviousSeasonFinances } from '../finances/season-finances';
+import { Prisma } from '@prisma/client';
+import { purgePreviousSeasonFinances } from '../finances/season-finances';
 import { competitionPlayerStatistics } from './competition-player-statistics';
 import { consolidatePlayerStatistics } from '../players/player-statistics';
 import { isFinishedMatch, singleMatchWinner, twoLegWinner } from '../matches/match-result.rules';
@@ -6,8 +7,9 @@ import {
   CUP_KICKOFF_SLOTS, LEAGUE_KICKOFF_SLOTS, YOUTH_KICKOFF_SLOTS,
   getMatchScheduleFromLocalSlot, formatKickoffTime,
 } from '@/common/match-schedule';
-import { SeasonTrophiesService } from './season-trophies.service';
+import { isStrictFinalRoundOrStage, SeasonTrophiesService } from './season-trophies.service';
 import { AiClubMaintenanceService } from './ai-club-maintenance.service';
+import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import {
   buildCompetitionHistorySummary,
   buildStandingsQualificationRules,
@@ -16,12 +18,13 @@ import {
   selectDefaultRoundNo,
 } from './competition-standings-rules';
 import { AcademyService } from '../academy/academy.service';
-import { BadRequestException, Injectable, NotFoundException, OnModuleInit, Optional, Logger } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, OnModuleInit, Optional, Logger } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import { GenerateFixturesDto } from './dto/generate-fixtures.dto';
 import { InitializeSeasonDto } from './dto/initialize-season.dto';
 import { ProcessSeasonTransitionDto } from './dto/process-season-transition.dto';
 import { ContinentalCoefficientService } from './continental-coefficient.service';
+import { parseOptionalPositiveBigInt, parsePositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 
 @Injectable()
 export class CompetitionsService implements OnModuleInit {
@@ -33,10 +36,15 @@ export class CompetitionsService implements OnModuleInit {
     private readonly seasonTrophiesService: SeasonTrophiesService,
     private readonly academyService: AcademyService,
     @Optional() private readonly aiClubMaintenanceService?: AiClubMaintenanceService,
+    @Optional() private readonly aiStaffLifecycleService?: AiStaffLifecycleService,
   ) {}
 
   private getAiClubMaintenanceService(): AiClubMaintenanceService {
     return this.aiClubMaintenanceService ?? new AiClubMaintenanceService(this.prisma);
+  }
+
+  private getAiStaffLifecycleService(): AiStaffLifecycleService {
+    return this.aiStaffLifecycleService ?? new AiStaffLifecycleService(this.prisma);
   }
 
   async onModuleInit() {
@@ -907,7 +915,8 @@ export class CompetitionsService implements OnModuleInit {
       });
 
       for (const tr of trophies) {
-        const key = `${tr.season_id.toString()}:MAIN`;
+        const groupKey = (tr as any).group_id ? (tr as any).group_id.toString() : 'MAIN';
+        const key = `${tr.season_id.toString()}:${groupKey}`;
         let entry = seasonMap.get(key);
         if (!entry) {
           entry = {
@@ -1044,11 +1053,11 @@ export class CompetitionsService implements OnModuleInit {
         });
 
         const finalMatch =
-          finishedMatches.find((m) => {
-            const rn = (m.stage_rounds?.name || '').toLowerCase();
-            const sn = (m.competition_stages?.name || '').toLowerCase();
-            return rn.includes('final') || rn.includes('chung kết') || sn.includes('final') || sn.includes('chung kết');
-          }) || finishedMatches[0];
+          comp.competition_type === 'DOMESTIC_SUPER_CUP'
+            ? finishedMatches[0]
+            : finishedMatches.find((m) =>
+                isStrictFinalRoundOrStage(m.stage_rounds?.name, m.competition_stages?.name),
+              );
 
         if (!finalMatch || !finalMatch.home_club_id || !finalMatch.away_club_id) continue;
         const winnerId = singleMatchWinner(finalMatch as any);
@@ -1447,7 +1456,7 @@ export class CompetitionsService implements OnModuleInit {
         season_id: season.id,
         season_number: season.season_number,
         season_day: season.current_day || 1,
-        total_season_days: season.total_days || 40,
+        total_season_days: season.total_days || 36,
         real_date: season.start_date,
         season_status: 'IN_PROGRESS',
         is_transfer_window_open: season.is_transfer_window_open ?? true,
@@ -1458,7 +1467,7 @@ export class CompetitionsService implements OnModuleInit {
         season_id: season.id,
         season_number: season.season_number,
         season_day: season.current_day || 1,
-        total_season_days: season.total_days || 40,
+        total_season_days: season.total_days || 36,
         world_day: 1,
         real_date: season.start_date,
         season_status: 'IN_PROGRESS',
@@ -1469,10 +1478,19 @@ export class CompetitionsService implements OnModuleInit {
   }
 
   /**
-   * Đảm bảo bản ghi player_statistics tồn tại từ đầu mùa cho toàn bộ cầu thủ có CLB
+   * Đảm bảo bản ghi player_statistics tồn tại từ đầu mùa cho toàn bộ cầu thủ có CLB trong đúng world
    */
-  async ensurePlayerStatisticsForSeason(seasonId: bigint) {
+  async ensurePlayerStatisticsForSeason(seasonId: bigint, worldId?: bigint) {
     try {
+      let resolvedWorldId = worldId;
+      if (!resolvedWorldId) {
+        const s = await this.prisma.seasons.findUnique({
+          where: { id: seasonId },
+          select: { world_id: true },
+        });
+        resolvedWorldId = s?.world_id ?? 1n;
+      }
+
       // Repair old per-competition rows once; keep the preseason row and its ID.
       const legacy = await this.prisma.player_statistics.findMany({
         where: { season_id: seasonId, competition_season_id: { gt: 0n } },
@@ -1498,7 +1516,8 @@ export class CompetitionsService implements OnModuleInit {
           0, 0, 0, 0, 
           0, 0, 0.0000, 0
         FROM players p
-        WHERE p.current_club_id IS NOT NULL
+        WHERE p.world_id = ${resolvedWorldId}
+          AND p.current_club_id IS NOT NULL
           AND NOT EXISTS (
             SELECT 1 FROM player_statistics ps 
             WHERE ps.player_id = p.id 
@@ -1506,7 +1525,7 @@ export class CompetitionsService implements OnModuleInit {
               AND ps.club_id = p.current_club_id
           )
       `;
-      this.logger.log(`✅ [PLAYER_STATISTICS] Đã khởi tạo/đồng bộ player_statistics mùa ${seasonId} cho toàn bộ cầu thủ.`);
+      this.logger.log(`✅ [PLAYER_STATISTICS] Đã khởi tạo/đồng bộ player_statistics mùa ${seasonId} (World ${resolvedWorldId}) cho toàn bộ cầu thủ.`);
     } catch (err) {
       this.logger.warn(`[ensurePlayerStatisticsForSeason] Lỗi khởi tạo player_statistics mùa ${seasonId}:`, err);
     }
@@ -1558,6 +1577,35 @@ export class CompetitionsService implements OnModuleInit {
     });
   }
 
+  private async ensureStageGroupsBatch(
+    stageId: bigint,
+    specs: Array<{ name: string; code: string; orderNo: number }>,
+  ) {
+    if (specs.length === 0) return [];
+    const existing = await this.prisma.stage_groups.findMany({
+      where: { stage_id: stageId },
+      orderBy: [{ order_no: 'asc' }, { id: 'asc' }],
+    });
+    const byCode = new Map(existing.map((group) => [group.code, group]));
+    const missing = specs.filter((spec) => !byCode.has(spec.code));
+    if (missing.length > 0) {
+      await this.prisma.stage_groups.createMany({
+        data: missing.map((spec) => ({
+          stage_id: stageId,
+          name: spec.name,
+          code: spec.code,
+          order_no: spec.orderNo,
+        })),
+      });
+    }
+    const groups = await this.prisma.stage_groups.findMany({
+      where: { stage_id: stageId },
+      orderBy: [{ order_no: 'asc' }, { id: 'asc' }],
+    });
+    const byFreshCode = new Map(groups.map((group) => [group.code, group]));
+    return specs.map((spec) => byFreshCode.get(spec.code)).filter((group) => group !== undefined);
+  }
+
   private async ensureStageRound(
     stageId: bigint,
     season: { start_date: Date },
@@ -1583,6 +1631,35 @@ export class CompetitionsService implements OnModuleInit {
         end_date: roundDate,
       },
     });
+  }
+
+  private async ensureStageRoundsBatch(
+    stageId: bigint,
+    season: { start_date: Date },
+    specs: Array<{ roundNo: number; day: number; name: string }>,
+  ) {
+    if (specs.length === 0) return 0;
+    const existing = await this.prisma.stage_rounds.findMany({
+      where: { stage_id: stageId },
+      select: { round_no: true },
+    });
+    const existingRoundNos = new Set(existing.map((round) => round.round_no));
+    const missing = specs.filter((round) => !existingRoundNos.has(round.roundNo));
+    for (let offset = 0; offset < missing.length; offset += 250) {
+      const rows = missing.slice(offset, offset + 250).map((round) => {
+        const roundDate = this.getSeasonDate(season, round.day);
+        return {
+          stage_id: stageId,
+          name: round.name,
+          round_no: round.roundNo,
+          round_season_day: round.day,
+          start_date: roundDate,
+          end_date: roundDate,
+        };
+      });
+      await this.prisma.stage_rounds.createMany({ data: rows });
+    }
+    return missing.length;
   }
 
   private async ensureStageParticipants(
@@ -1639,6 +1716,77 @@ export class CompetitionsService implements OnModuleInit {
     return existingTeamsCount === 0 ? clubs.length : 0;
   }
 
+  private async ensureStageParticipantsBatch(
+    stageId: bigint,
+    entries: Array<{
+      clubs: Array<{ id: bigint; country_id: bigint | null }>;
+      groupId: bigint | null;
+      qualificationSource: string;
+    }>,
+  ) {
+    const nonEmptyEntries = entries.filter((entry) => entry.clubs.length > 0);
+    if (nonEmptyEntries.length === 0) return 0;
+    const [existingTeams, existingStandings] = await Promise.all([
+      this.prisma.stage_teams.findMany({ where: { stage_id: stageId }, select: { group_id: true, club_id: true } }),
+      this.prisma.stage_standings.findMany({ where: { stage_id: stageId }, select: { group_id: true, club_id: true } }),
+    ]);
+    const key = (groupId: bigint | null, clubId: bigint) => `${groupId?.toString() ?? 'null'}:${clubId.toString()}`;
+    const existingTeamKeys = new Set(existingTeams
+      .filter((row) => row.club_id !== null)
+      .map((row) => key(row.group_id, row.club_id!)));
+    const existingStandingKeys = new Set(existingStandings
+      .filter((row) => row.club_id !== null)
+      .map((row) => key(row.group_id, row.club_id!)));
+    const teamRows: Prisma.stage_teamsCreateManyInput[] = [];
+    const standingRows: Prisma.stage_standingsCreateManyInput[] = [];
+    for (const entry of nonEmptyEntries) {
+      const seen = new Set<string>();
+      entry.clubs.forEach((club, index) => {
+        const rowKey = key(entry.groupId, club.id);
+        if (!seen.has(rowKey) && !existingTeamKeys.has(rowKey)) {
+          teamRows.push({
+            stage_id: stageId,
+            group_id: entry.groupId,
+            club_id: club.id,
+            country_id: club.country_id,
+            seed: index + 1,
+            status: 'ACTIVE',
+            qualification_source: entry.qualificationSource,
+          });
+          existingTeamKeys.add(rowKey);
+        }
+        if (!seen.has(rowKey) && !existingStandingKeys.has(rowKey)) {
+          standingRows.push({
+            stage_id: stageId,
+            group_id: entry.groupId,
+            club_id: club.id,
+            country_id: club.country_id,
+            played: 0,
+            wins: 0,
+            draws: 0,
+            losses: 0,
+            goals_for: 0,
+            goals_against: 0,
+            goal_difference: 0,
+            points: 0,
+            position: index + 1,
+          });
+          existingStandingKeys.add(rowKey);
+        }
+        seen.add(rowKey);
+      });
+    }
+    let enrolledCount = 0;
+    for (let offset = 0; offset < teamRows.length; offset += 250) {
+      const result = await this.prisma.stage_teams.createMany({ data: teamRows.slice(offset, offset + 250) });
+      enrolledCount += result.count;
+    }
+    for (let offset = 0; offset < standingRows.length; offset += 250) {
+      await this.prisma.stage_standings.createMany({ data: standingRows.slice(offset, offset + 250) });
+    }
+    return enrolledCount;
+  }
+
   /**
    * Sinh Lịch Thi Đấu (Fixtures) cho các giải đấu trong Mùa Giải
    */
@@ -1646,7 +1794,7 @@ export class CompetitionsService implements OnModuleInit {
     // 1. Xác định Season
     let season: any = null;
     if (dto.seasonId) {
-      season = await this.prisma.seasons.findUnique({ where: { id: BigInt(dto.seasonId) } });
+      season = await this.prisma.seasons.findUnique({ where: { id: parsePositiveBigInt(dto.seasonId, 'ID mùa giải') } });
     } else {
       season = await this.prisma.seasons.findFirst({ where: { status: 'ACTIVE' }, orderBy: { id: 'desc' } });
     }
@@ -1655,12 +1803,20 @@ export class CompetitionsService implements OnModuleInit {
       throw new NotFoundException('Không tìm thấy mùa giải hợp lệ để sinh lịch thi đấu');
     }
 
-    // Pre-load map sân vận động cho các CLB
-    const stadiums = await this.prisma.stadiums.findMany({ select: { id: true, club_id: true } });
+    const filterCompetitionId = parseOptionalPositiveBigInt(dto.competitionId, 'ID giải đấu');
+    const filterCountryId = parseOptionalPositiveBigInt(dto.countryId, 'ID quốc gia');
+    const filterCompSeasonId = parseOptionalPositiveBigInt(dto.competitionSeasonId, 'ID mùa giải đấu');
+
+    // Pre-load map sân vận động & quốc gia cho các CLB thuộc đúng world
+    const stadiums = await this.prisma.stadiums.findMany({
+      where: { clubs: { world_id: season.world_id } },
+      select: { id: true, club_id: true },
+    });
     const stadiumMap = new Map<string, bigint>();
     stadiums.forEach((s) => stadiumMap.set(s.club_id.toString(), s.id));
 
     const clubCountries = await this.prisma.clubs.findMany({
+      where: { world_id: season.world_id },
       select: {
         id: true,
         countries: { select: { code: true, continent: true } },
@@ -1689,14 +1845,17 @@ export class CompetitionsService implements OnModuleInit {
       });
     };
 
-    // A. NẾU YÊU CẦU REGENERATE: XÓA CÁC TRẬN SCHEDULED CŨ
+    // A. NẾU YÊU CẦU REGENERATE: XÓA CÁC TRẬN SCHEDULED CŨ ĐÚNG PHẠM VI LỌC
     if (dto.regenerate) {
       const deleteWhere: any = { season_id: season.id, status: 'SCHEDULED' };
-      if (dto.countryId) {
-        deleteWhere.competition_seasons = { country_id: BigInt(dto.countryId) };
+      const csFilter: any = {};
+      if (filterCountryId) csFilter.country_id = filterCountryId;
+      if (filterCompetitionId) csFilter.competition_id = filterCompetitionId;
+      if (Object.keys(csFilter).length > 0) {
+        deleteWhere.competition_seasons = csFilter;
       }
-      if (dto.competitionSeasonId) {
-        deleteWhere.competition_season_id = BigInt(dto.competitionSeasonId);
+      if (filterCompSeasonId) {
+        deleteWhere.competition_season_id = filterCompSeasonId;
       }
       await this.prisma.matches.deleteMany({ where: deleteWhere });
       teamDailyLoad.clear();
@@ -1711,8 +1870,9 @@ export class CompetitionsService implements OnModuleInit {
       season_id: season.id,
       competitions: { competition_type: 'DOMESTIC_LEAGUE' },
     };
-    if (dto.competitionSeasonId) whereLeagueCS.id = BigInt(dto.competitionSeasonId);
-    if (dto.countryId) whereLeagueCS.country_id = BigInt(dto.countryId);
+    if (filterCompSeasonId) whereLeagueCS.id = filterCompSeasonId;
+    if (filterCompetitionId) whereLeagueCS.competition_id = filterCompetitionId;
+    if (filterCountryId) whereLeagueCS.country_id = filterCountryId;
 
     const leagueCompSeasons = await this.prisma.competition_seasons.findMany({
       where: whereLeagueCS,
@@ -1810,11 +1970,11 @@ export class CompetitionsService implements OnModuleInit {
     // =========================================================================
     // 2. SIÊU CÚP QUỐC GIA (DOMESTIC_SUPER_CUP - DAY 3 MỞ MÀN MÙA GIẢI)
     // =========================================================================
-    if (!dto.competitionSeasonId || dto.competitionId === '7') {
+    if (!filterCompSeasonId && (!filterCompetitionId || filterCompetitionId === 7n)) {
       const superCupMatches: any[] = [];
       for (const c of countries) {
         const topClubs = await this.prisma.clubs.findMany({
-          where: { country_id: c.id, current_competition_id: 1n },
+          where: { world_id: season.world_id, country_id: c.id, current_competition_id: 1n },
           take: 2,
           orderBy: { reputation: 'desc' },
         });
@@ -1891,11 +2051,11 @@ export class CompetitionsService implements OnModuleInit {
     // =========================================================================
     // 3. CÚP QUỐC GIA (DOMESTIC_CUP - VÒNG 1 KNOCKOUT - DAY 6)
     // =========================================================================
-    if (!dto.competitionSeasonId || dto.competitionId === '6') {
+    if (!filterCompSeasonId && (!filterCompetitionId || filterCompetitionId === 6n)) {
       const cupMatches: any[] = [];
       for (const c of countries) {
         let tier4Clubs = await this.prisma.clubs.findMany({
-          where: { country_id: c.id, current_competition_id: 4n },
+          where: { world_id: season.world_id, country_id: c.id, current_competition_id: 4n },
           select: { id: true, name: true, country_id: true, reputation: true },
           orderBy: { id: 'asc' },
         });
@@ -1903,7 +2063,7 @@ export class CompetitionsService implements OnModuleInit {
         // Fallback nếu chưa gán current_competition_id: lấy 128 CLB có thứ hạng thấp nhất (hạng 113-240)
         if (tier4Clubs.length < 128) {
           tier4Clubs = await this.prisma.clubs.findMany({
-            where: { country_id: c.id },
+            where: { world_id: season.world_id, country_id: c.id },
             skip: 112,
             take: 128,
             select: { id: true, name: true, country_id: true, reputation: true },
@@ -2008,7 +2168,10 @@ export class CompetitionsService implements OnModuleInit {
     // =========================================================================
     // 4. VÒNG BẢNG CÚP CHÂU LỤC C1, C2, C3 (6 LƯỢT TRẬN VÒNG BẢNG - DAYS 5, 11, 17, 23, 29, 35)
     // =========================================================================
-    if (!dto.countryId && (!dto.competitionSeasonId || ['8', '9', '10'].includes(dto.competitionId || ''))) {
+    if (
+      !filterCountryId &&
+      (!filterCompetitionId || filterCompetitionId === 8n || filterCompetitionId === 9n || filterCompetitionId === 10n)
+    ) {
       // Continental Group Stage (6 matchdays): Days [5, 9, 13, 17, 23, 26]
     const contCupDays = [5, 8, 11, 14, 17, 22];
       const contMatches: any[] = [];
@@ -2125,7 +2288,7 @@ export class CompetitionsService implements OnModuleInit {
     // =========================================================================
     // 5. CÚP TRẺ U21 QUỐC NỘI (DOMESTIC_YOUTH_CUP - HYBRID: VÒNG BẢNG DAY 7, 12, 17)
     // =========================================================================
-    if (!dto.competitionSeasonId || dto.competitionId === '13') {
+    if (!filterCompSeasonId && (!filterCompetitionId || filterCompetitionId === 13n)) {
       const youthMatches: any[] = [];
       const youthGroupDays = [7, 12, 17];
       const groupLetters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
@@ -2312,14 +2475,15 @@ export class CompetitionsService implements OnModuleInit {
       });
     } else if (dto.seasonNumber && dto.seasonNumber > currentSeason.season_number) {
       // Tạo season mới theo yêu cầu số mùa
+      const prevDays = currentSeason.total_days || 36;
       targetSeason = await this.prisma.seasons.create({
         data: {
           world_id: worldId,
           name: `Season ${dto.seasonNumber}`,
           season_number: dto.seasonNumber,
-          total_days: 36,
+          total_days: prevDays,
           current_day: 1,
-          start_date: new Date(currentSeason.start_date.getTime() + 36 * 24 * 60 * 60 * 1000),
+          start_date: new Date(currentSeason.start_date.getTime() + prevDays * 24 * 60 * 60 * 1000),
           status: 'ACTIVE',
           is_transfer_window_open: true,
         },
@@ -2330,7 +2494,7 @@ export class CompetitionsService implements OnModuleInit {
 
     await this.ensureServerTimeline(worldId, targetSeason);
     await this.academyService.initializeSeason(targetSeason.id);
-    await this.ensurePlayerStatisticsForSeason(targetSeason.id);
+    await this.ensurePlayerStatisticsForSeason(targetSeason.id, worldId);
 
     // 2. Phân loại giải đấu: Quốc nội (Domestic Tiers 1..5) và Châu lục (Continental C1, C2, C3)
     const domesticComps = await this.prisma.competitions.findMany({
@@ -2366,32 +2530,81 @@ export class CompetitionsService implements OnModuleInit {
 
     let activatedCompSeasons = 0;
     let enrolledClubsCount = 0;
+    const compSeasonKey = (competitionId: bigint, countryId: bigint | null, confederationId: bigint | null) =>
+      `${competitionId.toString()}:${countryId?.toString() ?? 'null'}:${confederationId?.toString() ?? 'null'}`;
+    const ensureCompetitionSeasonBatch = async (
+      where: any,
+      createRows: Prisma.competition_seasonsCreateManyInput[],
+    ) => {
+      if (createRows.length === 0 && (!where.competition_id?.in?.length || !where.country_id?.in?.length)) {
+        return { byKey: new Map<string, any>(), createdCount: 0 };
+      }
+      const existingRows = await this.prisma.competition_seasons.findMany({
+        where,
+        orderBy: { id: 'asc' },
+      });
+      const existingKeys = new Set(existingRows.map((row) => compSeasonKey(row.competition_id, row.country_id, row.confederation_id)));
+      const missingRows = createRows.filter(
+        (row) => !existingKeys.has(compSeasonKey(BigInt(row.competition_id), row.country_id ? BigInt(row.country_id) : null, row.confederation_id ? BigInt(row.confederation_id) : null)),
+      );
+      for (let offset = 0; offset < missingRows.length; offset += 250) {
+        await this.prisma.competition_seasons.createMany({ data: missingRows.slice(offset, offset + 250) });
+      }
+      const rows = missingRows.length > 0
+        ? await this.prisma.competition_seasons.findMany({ where, orderBy: { id: 'asc' } })
+        : existingRows;
+      const byKey = new Map<string, any>();
+      for (const row of rows) {
+        const key = compSeasonKey(row.competition_id, row.country_id, row.confederation_id);
+        if (!byKey.has(key)) byKey.set(key, row);
+      }
+      return { byKey, createdCount: missingRows.length };
+    };
+
+    const countryIds = countries.map((country) => country.id);
+    const domesticCompSeasonRows: Prisma.competition_seasonsCreateManyInput[] = countries.flatMap((country) =>
+      domesticComps.map((comp) => ({
+        competition_id: comp.id,
+        season_id: targetSeason.id,
+        country_id: country.id,
+        confederation_id: country.confederation_id,
+        name: `${country.name} League ${comp.tier}`,
+        status: 'ACTIVE',
+      })),
+    );
+    const domesticCompSeasonBatch = await ensureCompetitionSeasonBatch({
+      season_id: targetSeason.id,
+      competition_id: { in: domesticComps.map((comp) => comp.id) },
+      country_id: { in: countryIds },
+    }, domesticCompSeasonRows);
+    activatedCompSeasons += domesticCompSeasonBatch.createdCount;
+
+    const domesticCupSeasonRows: Prisma.competition_seasonsCreateManyInput[] = countries.flatMap((country) =>
+      domesticCupComps.map((comp) => ({
+        competition_id: comp.id,
+        season_id: targetSeason.id,
+        country_id: country.id,
+        confederation_id: country.confederation_id,
+        name: comp.competition_type === 'DOMESTIC_SUPER_CUP'
+          ? `${country.name} Super Cup`
+          : comp.competition_type === 'DOMESTIC_YOUTH_CUP'
+            ? `${country.name} U21 Cup`
+            : `${country.name} Cup`,
+        status: 'ACTIVE',
+      })),
+    );
+    const domesticCupSeasonBatch = await ensureCompetitionSeasonBatch({
+      season_id: targetSeason.id,
+      competition_id: { in: domesticCupComps.map((comp) => comp.id) },
+      country_id: { in: countryIds },
+    }, domesticCupSeasonRows);
+    activatedCompSeasons += domesticCupSeasonBatch.createdCount;
 
     // 2a. Khởi tạo giải Quốc nội cho từng quốc gia
     for (const country of countries) {
       for (const comp of domesticComps) {
-        // Tìm hoặc tạo competition_seasons
-        let compSeason = await this.prisma.competition_seasons.findFirst({
-          where: {
-            competition_id: comp.id,
-            season_id: targetSeason.id,
-            country_id: country.id,
-          },
-        });
-
-        if (!compSeason) {
-          compSeason = await this.prisma.competition_seasons.create({
-            data: {
-              competition_id: comp.id,
-              season_id: targetSeason.id,
-              country_id: country.id,
-              confederation_id: country.confederation_id,
-              name: `${country.name} League ${comp.tier}`,
-              status: 'ACTIVE',
-            },
-          });
-          activatedCompSeasons++;
-        }
+        const compSeason = domesticCompSeasonBatch.byKey.get(compSeasonKey(comp.id, country.id, country.confederation_id));
+        if (!compSeason) continue;
 
         // Tạo stage chính (Regular Season)
         let stage = await this.prisma.competition_stages.findFirst({
@@ -2423,6 +2636,12 @@ export class CompetitionsService implements OnModuleInit {
           const tierGroupsCount: { [tier: number]: number } = { 1: 1, 2: 2, 3: 4, 4: 8 };
           const groupsCount = tierGroupsCount[comp.tier] || 1;
           const groupLetters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+          const groupSpecs = Array.from({ length: groupsCount }, (_, gIdx) => ({
+            name: groupsCount > 1 ? `Group ${groupLetters[gIdx]}` : 'Main Table',
+            code: groupsCount > 1 ? `GROUP_${groupLetters[gIdx]}` : 'MAIN',
+            orderNo: gIdx + 1,
+          }));
+          const stageGroups = await this.ensureStageGroupsBatch(stage.id, groupSpecs);
 
           // Phân bổ CLB đều vào các bảng A, B, C... (mỗi bảng 16 đội)
           const groupsClubs: Array<typeof clubs> = Array.from({ length: groupsCount }, () => []);
@@ -2433,28 +2652,33 @@ export class CompetitionsService implements OnModuleInit {
             groupsClubs[gIdx].push(clubs[i]);
           }
 
+          const participantEntries: Array<{
+            clubs: Array<{ id: bigint; country_id: bigint | null }>;
+            groupId: bigint | null;
+            qualificationSource: string;
+          }> = [];
           for (let gIdx = 0; gIdx < groupsCount; gIdx++) {
-            const letter = groupLetters[gIdx];
-            const groupName = groupsCount > 1 ? `Group ${letter}` : 'Main Table';
-            const groupCode = groupsCount > 1 ? `GROUP_${letter}` : 'MAIN';
-            const group = await this.ensureStageGroup(stage.id, groupName, groupCode, gIdx + 1);
+            const group = stageGroups[gIdx];
+            if (!group) continue;
 
             const thisGroupClubs = groupsClubs[gIdx];
             if (thisGroupClubs.length > 0) {
-              enrolledClubsCount += await this.ensureStageParticipants(stage.id, thisGroupClubs, group.id, 'Direct Entry');
+              participantEntries.push({ clubs: thisGroupClubs, groupId: group.id, qualificationSource: 'Direct Entry' });
 
               const pairings = this.generateBergerPairings(thisGroupClubs.map((c) => c.id));
               const maxRound = pairings.length > 0 ? Math.max(...pairings.map((p) => p.round)) : 0;
               const roundDays = this.getLeagueRoundDays(thisGroupClubs.length, maxRound);
-              for (let roundNo = 1; roundNo <= maxRound; roundNo++) {
-                const seasonDay = roundDays[roundNo - 1] || this.leagueSeasonDays[this.leagueSeasonDays.length - 1];
-                await this.ensureStageRound(stage.id, targetSeason, roundNo, seasonDay, `Round ${roundNo}`);
-              }
+              await this.ensureStageRoundsBatch(stage.id, targetSeason, Array.from({ length: maxRound }, (_, roundIdx) => ({
+                roundNo: roundIdx + 1,
+                day: roundDays[roundIdx] || this.leagueSeasonDays[this.leagueSeasonDays.length - 1],
+                name: `Round ${roundIdx + 1}`,
+              })));
             }
           }
+          enrolledClubsCount += await this.ensureStageParticipantsBatch(stage.id, participantEntries);
 
           // Gán competition_season_qualification_rules bám sát theo thứ hạng châu lục của quốc gia
-          await this.assignQualificationRulesForSeason(compSeason.id, comp.id, country.id, country.confederation_id);
+          await this.assignQualificationRulesForSeason(compSeason.id, comp.id, country.id, country.confederation_id, worldId);
         }
       }
     }
@@ -2462,34 +2686,8 @@ export class CompetitionsService implements OnModuleInit {
     // 2b. Khởi tạo Cúp Quốc nội, Siêu Cúp và Cúp Trẻ cho từng quốc gia
     for (const country of countries) {
       for (const comp of domesticCupComps) {
-        let compSeason = await this.prisma.competition_seasons.findFirst({
-          where: {
-            competition_id: comp.id,
-            season_id: targetSeason.id,
-            country_id: country.id,
-          },
-        });
-
-        if (!compSeason) {
-          const compName =
-            comp.competition_type === 'DOMESTIC_SUPER_CUP'
-              ? `${country.name} Super Cup`
-              : comp.competition_type === 'DOMESTIC_YOUTH_CUP'
-                ? `${country.name} U21 Cup`
-                : `${country.name} Cup`;
-
-          compSeason = await this.prisma.competition_seasons.create({
-            data: {
-              competition_id: comp.id,
-              season_id: targetSeason.id,
-              country_id: country.id,
-              confederation_id: country.confederation_id,
-              name: compName,
-              status: 'ACTIVE',
-            },
-          });
-          activatedCompSeasons++;
-        }
+        const compSeason = domesticCupSeasonBatch.byKey.get(compSeasonKey(comp.id, country.id, country.confederation_id));
+        if (!compSeason) continue;
 
         let stage = await this.prisma.competition_stages.findFirst({
           where: { competition_season_id: compSeason.id, stage_type: comp.competition_type === 'DOMESTIC_YOUTH_CUP' ? 'GROUP' : 'KNOCKOUT' },
@@ -2544,17 +2742,34 @@ export class CompetitionsService implements OnModuleInit {
               groupsClubs[gIdx].push(clubs[i]);
             }
 
-            for (let gIdx = 0; gIdx < 8; gIdx++) {
-              const letter = groupLetters[gIdx];
-              const grp = await this.ensureStageGroup(stage.id, `Group ${letter}`, `GROUP_${letter}`, gIdx + 1);
-              enrolledClubsCount += await this.ensureStageParticipants(stage.id, groupsClubs[gIdx], grp.id, 'Youth Cup Group Entry');
+            const youthGroups = await this.ensureStageGroupsBatch(stage.id, groupLetters.map((letter, index) => ({
+              name: `Group ${letter}`,
+              code: `GROUP_${letter}`,
+              orderNo: index + 1,
+            })));
+            const youthParticipantEntries: Array<{
+              clubs: Array<{ id: bigint; country_id: bigint | null }>;
+              groupId: bigint | null;
+              qualificationSource: string;
+            }> = [];
+            for (let gIdx = 0; gIdx < youthGroups.length; gIdx++) {
+              const grp = youthGroups[gIdx];
+              if (!grp) continue;
+              youthParticipantEntries.push({
+                clubs: groupsClubs[gIdx],
+                groupId: grp.id,
+                qualificationSource: 'Youth Cup Group Entry',
+              });
             }
+            enrolledClubsCount += await this.ensureStageParticipantsBatch(stage.id, youthParticipantEntries);
 
             // Tạo 3 rounds vòng bảng (Day 7, 12, 17)
             const youthGroupDays = [7, 12, 17];
-            for (let rNo = 1; rNo <= 3; rNo++) {
-              await this.ensureStageRound(stage.id, targetSeason, rNo, youthGroupDays[rNo - 1], `Group Stage - Matchday ${rNo}`);
-            }
+            await this.ensureStageRoundsBatch(stage.id, targetSeason, youthGroupDays.map((day, index) => ({
+              roundNo: index + 1,
+              day,
+              name: `Group Stage - Matchday ${index + 1}`,
+            })));
 
             // Khởi tạo trước Stage 2 (Knockout Stage)
             let knockoutStage = await this.prisma.competition_stages.findFirst({
@@ -2577,9 +2792,7 @@ export class CompetitionsService implements OnModuleInit {
               { roundNo: 3, day: 27, name: 'Semi-finals' },
               { roundNo: 4, day: 33, name: 'Youth Cup Final' },
             ];
-            for (const r of youthKnockoutRoundsSpec) {
-              await this.ensureStageRound(knockoutStage.id, targetSeason, r.roundNo, r.day, r.name);
-            }
+            await this.ensureStageRoundsBatch(knockoutStage.id, targetSeason, youthKnockoutRoundsSpec);
           }
         } else {
           // DOMESTIC_CUP: Đăng ký toàn bộ 240 CLB của quốc gia và khởi tạo đủ 9 rounds chuẩn Master Calendar
@@ -2601,14 +2814,12 @@ export class CompetitionsService implements OnModuleInit {
               { roundNo: 8, day: 27, name: 'Semi-finals' },
               { roundNo: 9, day: 33, name: 'Final' },
             ];
-            for (const r of cupRoundsSpec) {
-              await this.ensureStageRound(stage.id, targetSeason, r.roundNo, r.day, r.name);
-            }
+            await this.ensureStageRoundsBatch(stage.id, targetSeason, cupRoundsSpec);
           }
         }
 
         // Gán competition_season_qualification_rules cho Cúp Quốc Gia / Siêu Cúp
-        await this.assignQualificationRulesForSeason(compSeason.id, comp.id, country.id, country.confederation_id);
+        await this.assignQualificationRulesForSeason(compSeason.id, comp.id, country.id, country.confederation_id, worldId);
       }
     }
 
@@ -2677,17 +2888,12 @@ export class CompetitionsService implements OnModuleInit {
           });
         }
 
-        let groups = await this.prisma.stage_groups.findMany({
-          where: { stage_id: stage.id },
-          orderBy: { order_no: 'asc' },
-        });
-
-        if (groups.length === 0) {
-          const groupLetters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
-          for (let g = 0; g < 8; g++) {
-            groups.push(await this.ensureStageGroup(stage.id, `Group ${groupLetters[g]}`, `GROUP_${groupLetters[g]}`, g + 1));
-          }
-        }
+        const groupLetters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+        const groups = await this.ensureStageGroupsBatch(stage.id, groupLetters.map((letter, index) => ({
+          name: `Group ${letter}`,
+          code: `GROUP_${letter}`,
+          orderNo: index + 1,
+        })));
 
         const candidateClubs = await this.prisma.clubs.findMany({
           where: {
@@ -2705,28 +2911,30 @@ export class CompetitionsService implements OnModuleInit {
         });
 
         // Gán rule vô địch Cúp Châu Lục
-        await this.assignQualificationRulesForSeason(compSeason.id, comp.id, null, confed.id);
+        await this.assignQualificationRulesForSeason(compSeason.id, comp.id, null, confed.id, worldId);
 
         if (candidateClubs.length > 0) {
           // 100% 32 đội vào thẳng 8 bảng đấu (4 đội / bảng), 0 đá sơ loại
           const tournament32Clubs = candidateClubs.slice(0, 32);
           const groupSize = 4;
+          const participantEntries: Array<{
+            clubs: Array<{ id: bigint; country_id: bigint | null }>;
+            groupId: bigint | null;
+            qualificationSource: string;
+          }> = [];
           for (let g = 0; g < groups.length; g++) {
             const groupClubs = tournament32Clubs.slice(g * groupSize, g * groupSize + groupSize);
-            enrolledClubsCount += await this.ensureStageParticipants(
-              stage.id,
-              groupClubs,
-              groups[g].id,
-              'Continental Berth',
-            );
+            participantEntries.push({ clubs: groupClubs, groupId: groups[g].id, qualificationSource: 'Continental Berth' });
           }
+          enrolledClubsCount += await this.ensureStageParticipantsBatch(stage.id, participantEntries);
 
           // Vòng bảng 6 lượt: Days [5, 8, 11, 14, 17, 22]
           const contGroupDays = [5, 8, 11, 14, 17, 22];
-          for (let roundNo = 1; roundNo <= 6; roundNo++) {
-            const seasonDay = contGroupDays[roundNo - 1];
-            await this.ensureStageRound(stage.id, targetSeason, roundNo, seasonDay, `Matchday ${roundNo}`);
-          }
+          await this.ensureStageRoundsBatch(stage.id, targetSeason, contGroupDays.map((day, index) => ({
+            roundNo: index + 1,
+            day,
+            name: `Matchday ${index + 1}`,
+          })));
 
           // Tạo Knockout Stage và 7 rounds loại trực tiếp chuẩn Master Calendar
           let knockoutStage = await this.prisma.competition_stages.findFirst({
@@ -2752,9 +2960,7 @@ export class CompetitionsService implements OnModuleInit {
             { roundNo: 6, day: 32, name: 'Semi-finals - 2nd Leg' },
             { roundNo: 7, day: 34, name: 'Continental Cup Final' },
           ];
-          for (const r of contKnockoutRoundsSpec) {
-            await this.ensureStageRound(knockoutStage.id, targetSeason, r.roundNo, r.day, r.name);
-          }
+          await this.ensureStageRoundsBatch(knockoutStage.id, targetSeason, contKnockoutRoundsSpec);
         }
       }
     }
@@ -2804,6 +3010,7 @@ export class CompetitionsService implements OnModuleInit {
     competitionId: bigint,
     countryId: bigint | null,
     confedId: bigint | null,
+    worldId?: bigint,
   ): Promise<number> {
     try {
       let applicableRules: any[] = [];
@@ -2811,7 +3018,11 @@ export class CompetitionsService implements OnModuleInit {
       if (competitionId === 1n && countryId) {
         // Giải VĐQG Tier 1: Lấy rank Hệ số giải VĐQG (LEAGUE_COEFFICIENT)
         const countryRankInfo = await this.prisma.country_rankings.findFirst({
-          where: { country_id: countryId, ranking_type: 'LEAGUE_COEFFICIENT' },
+          where: {
+            country_id: countryId,
+            ranking_type: 'LEAGUE_COEFFICIENT',
+            ...(worldId ? { world_id: worldId } : {}),
+          },
           orderBy: { ranking_date: 'desc' },
         });
         const cRank = countryRankInfo?.rank || 1;
@@ -2832,26 +3043,16 @@ export class CompetitionsService implements OnModuleInit {
         });
       }
 
-      let count = 0;
-      for (const r of applicableRules) {
-        await this.prisma.competition_season_qualification_rules.upsert({
-          where: {
-            competition_season_id_rule_id: {
-              competition_season_id: compSeasonId,
-              rule_id: r.id,
-            },
-          },
-          update: {},
-          create: {
-            competition_season_id: compSeasonId,
-            rule_id: r.id,
-          },
-        });
-        count++;
+      for (let offset = 0; offset < applicableRules.length; offset += 250) {
+        const rows = applicableRules.slice(offset, offset + 250).map((rule) => ({
+          competition_season_id: compSeasonId,
+          rule_id: rule.id,
+        }));
+        await this.prisma.competition_season_qualification_rules.createMany({ data: rows, skipDuplicates: true });
       }
-      return count;
+      return applicableRules.length;
     } catch (err) {
-      console.warn(`[assignQualificationRulesForSeason] compSeasonId=${compSeasonId} error:`, err);
+      this.logger.warn(`[assignQualificationRulesForSeason] compSeasonId=${compSeasonId} error:`, err);
       return 0;
     }
   }
@@ -2860,7 +3061,7 @@ export class CompetitionsService implements OnModuleInit {
    * Tính toán số suất tham dự Cúp Châu Lục (C1, C2, C3) cho từng quốc gia
    * dựa trên thứ hạng Hệ số giải VĐQG (LEAGUE_COEFFICIENT) trong liên đoàn châu lục.
    */
-  async getContinentalSlotsByCountry(countryId: bigint): Promise<{
+  async getContinentalSlotsByCountry(countryId: bigint, worldId?: bigint): Promise<{
     c1: number;
     c2: number;
     c3: number;
@@ -2873,7 +3074,10 @@ export class CompetitionsService implements OnModuleInit {
       include: {
         confederations_countries_confederation_idToconfederations: true,
         country_rankings: {
-          where: { ranking_type: 'LEAGUE_COEFFICIENT' },
+          where: {
+            ranking_type: 'LEAGUE_COEFFICIENT',
+            ...(worldId ? { world_id: worldId } : {}),
+          },
           orderBy: { ranking_date: 'desc' },
           take: 1,
         },
@@ -2918,7 +3122,7 @@ export class CompetitionsService implements OnModuleInit {
   // =========================================================================
   // 1. KHÂU THĂNG HẠNG / XUỐNG HẠNG VÀ CẤP VÉ CÚP CHÂU LỤC
   // =========================================================================
-  async processPromotionsAndRelegations(completedSeasonId: bigint, countryId?: string) {
+  async processPromotionsAndRelegations(completedSeasonId: bigint, countryId?: string, worldId?: bigint) {
     const whereCs: any = {
       season_id: completedSeasonId,
       competitions: {
@@ -2927,7 +3131,7 @@ export class CompetitionsService implements OnModuleInit {
       },
     };
     if (countryId) {
-      whereCs.country_id = BigInt(countryId);
+      whereCs.country_id = parsePositiveBigInt(countryId, 'ID quốc gia');
     }
 
     const domesticCompSeasons = await this.prisma.competition_seasons.findMany({
@@ -2937,6 +3141,19 @@ export class CompetitionsService implements OnModuleInit {
         countries: true,
         competition_stages: {
           include: {
+            stage_groups: {
+              orderBy: { order_no: 'asc' },
+              include: {
+                stage_standings: {
+                  include: { clubs: true },
+                  orderBy: [
+                    { points: 'desc' },
+                    { goal_difference: 'desc' },
+                    { goals_for: 'desc' },
+                  ],
+                },
+              },
+            },
             stage_standings: {
               include: { clubs: true },
               orderBy: [
@@ -2974,12 +3191,13 @@ export class CompetitionsService implements OnModuleInit {
         const standings = tier1.competition_stages?.[0]?.stage_standings || [];
         if (standings.length > 0) {
           const countryIdBigInt = BigInt(cId);
-          const slots = await this.getContinentalSlotsByCountry(countryIdBigInt);
+          const slots = await this.getContinentalSlotsByCountry(countryIdBigInt, worldId);
 
           let currentPointer = 0;
           if (slots.c1 > 0) {
             const c1Teams = standings.slice(currentPointer, currentPointer + slots.c1);
             c1Teams.forEach((s, idx) => {
+              if (!s.club_id) return;
               continentalQualifications.push({
                 clubId: s.club_id.toString(),
                 clubName: s.clubs?.name,
@@ -2997,6 +3215,7 @@ export class CompetitionsService implements OnModuleInit {
           if (slots.c2 > 0) {
             const c2Teams = standings.slice(currentPointer, currentPointer + slots.c2);
             c2Teams.forEach((s, idx) => {
+              if (!s.club_id) return;
               continentalQualifications.push({
                 clubId: s.club_id.toString(),
                 clubName: s.clubs?.name,
@@ -3014,6 +3233,7 @@ export class CompetitionsService implements OnModuleInit {
           if (slots.c3 > 0) {
             const c3Teams = standings.slice(currentPointer, currentPointer + slots.c3);
             c3Teams.forEach((s, idx) => {
+              if (!s.club_id) return;
               continentalQualifications.push({
                 clubId: s.club_id.toString(),
                 clubName: s.clubs?.name,
@@ -3029,9 +3249,10 @@ export class CompetitionsService implements OnModuleInit {
             currentPointer += slots.c3;
           }
 
-          // Hạng 15, 16 rớt xuống Tier 2 (League 16 đội)
-          const relegated = standings.slice(14, 16);
+          // 2 đội cuối bảng rớt xuống Tier 2
+          const relegated = standings.length > 2 ? standings.slice(-2) : [];
           for (const s of relegated) {
+            if (!s.club_id) continue;
             await this.prisma.clubs.update({
               where: { id: s.club_id },
               data: { current_competition_id: 2n },
@@ -3064,7 +3285,7 @@ export class CompetitionsService implements OnModuleInit {
           if (standings.length > 0) {
             // Đội Vô Địch bảng thăng hạng lên Tier 1
             const champ = standings[0];
-            if (champ) {
+            if (champ?.club_id) {
               await this.prisma.clubs.update({
                 where: { id: champ.club_id },
                 data: { current_competition_id: 1n },
@@ -3078,9 +3299,10 @@ export class CompetitionsService implements OnModuleInit {
               });
             }
 
-            // 2 đội cuối bảng rớt xuống Tier 3
-            const relegated = standings.slice(14, 16);
+            // 2 đội cuối mỗi bảng rớt xuống Tier 3
+            const relegated = standings.length > 2 ? standings.slice(-2) : [];
             for (const s of relegated) {
+              if (!s.club_id) continue;
               await this.prisma.clubs.update({
                 where: { id: s.club_id },
                 data: { current_competition_id: 3n },
@@ -3104,7 +3326,7 @@ export class CompetitionsService implements OnModuleInit {
           if (standings.length > 0) {
             // Đội Vô Địch bảng thăng hạng lên Tier 2
             const champ = standings[0];
-            if (champ) {
+            if (champ?.club_id) {
               await this.prisma.clubs.update({
                 where: { id: champ.club_id },
                 data: { current_competition_id: 2n },
@@ -3118,9 +3340,10 @@ export class CompetitionsService implements OnModuleInit {
               });
             }
 
-            // 2 đội cuối bảng rớt xuống Tier 4
-            const relegated = standings.slice(14, 16);
+            // 2 đội cuối mỗi bảng rớt xuống Tier 4
+            const relegated = standings.length > 2 ? standings.slice(-2) : [];
             for (const s of relegated) {
+              if (!s.club_id) continue;
               await this.prisma.clubs.update({
                 where: { id: s.club_id },
                 data: { current_competition_id: 4n },
@@ -3144,7 +3367,7 @@ export class CompetitionsService implements OnModuleInit {
           if (standings.length > 0) {
             // Đội Vô Địch bảng thăng hạng lên Tier 3
             const champ = standings[0];
-            if (champ) {
+            if (champ?.club_id) {
               await this.prisma.clubs.update({
                 where: { id: champ.club_id },
                 data: { current_competition_id: 3n },
@@ -3158,9 +3381,10 @@ export class CompetitionsService implements OnModuleInit {
               });
             }
 
-            // 2 đội cuối bảng rớt xuống phong trào / nghiệp dư
-            const relegated = standings.slice(14, 16);
+            // 2 đội cuối mỗi bảng rớt xuống phong trào / nghiệp dư
+            const relegated = standings.length > 2 ? standings.slice(-2) : [];
             for (const s of relegated) {
+              if (!s.club_id) continue;
               await this.prisma.clubs.update({
                 where: { id: s.club_id },
                 data: { current_competition_id: null },
@@ -3200,18 +3424,31 @@ export class CompetitionsService implements OnModuleInit {
   }
 
   // =========================================================================
-  // 3. KHÂU XỬ LÝ LỊCH SỬ ÁN TREO GIÒ MÙA CŨ (MỤC 3)
+  // 3. KHÂU XỬ LÝ LỊCH SỬ ÁN TREO GIÒ MÙA CŨ (MỤC 3 - GIỚI HẠN ĐÚNG WORLD)
   // =========================================================================
-  async cleanPlayerSuspensions(completedSeasonId: bigint) {
-    // 1. Reset cờ nhanh cấm thi đấu
+  async cleanPlayerSuspensions(completedSeasonId: bigint, worldId?: bigint) {
+    let resolvedWorldId = worldId;
+    if (!resolvedWorldId) {
+      const s = await this.prisma.seasons.findUnique({
+        where: { id: completedSeasonId },
+        select: { world_id: true },
+      });
+      resolvedWorldId = s?.world_id ?? 1n;
+    }
+
+    // 1. Reset cờ nhanh cấm thi đấu chỉ cho cầu thủ thuộc world này
     await this.prisma.$executeRaw`
-      UPDATE player_status
-      SET is_suspended = 0
+      UPDATE player_status ps
+      INNER JOIN players p ON p.id = ps.player_id
+      SET ps.is_suspended = 0
+      WHERE p.world_id = ${resolvedWorldId}
+        AND ps.is_suspended = 1
     `;
 
-    // 2. Chuyển các án phạt cũ / đang active sang EXPIRED
+    // 2. Chuyển các án phạt cũ / đang active trong world này sang EXPIRED
     const result = await this.prisma.player_suspensions.updateMany({
       where: {
+        players: { world_id: resolvedWorldId },
         OR: [
           { status: 'ACTIVE' },
           { status: 'PENDING' },
@@ -3237,14 +3474,9 @@ export class CompetitionsService implements OnModuleInit {
     nextSeason: any,
     domesticCompSeasons: any[],
   ) {
-    let totalPrizesDistributed = 0;
-    let clubsRewardedCount = 0;
-    let objectivesProcessedCount = 0;
-
-    const defaultCurrency = await this.prisma.currencies.findFirst({
-      where: { is_active: true },
-      orderBy: { id: 'asc' },
-    });
+    const defaultCurrency =
+      (await this.prisma.currencies.findFirst({ where: { is_active: true, code: 'CASH' } })) ||
+      (await this.prisma.currencies.findFirst({ where: { is_active: true }, orderBy: { id: 'asc' } }));
     const currencyId = defaultCurrency?.id || 1n;
 
     // Định mức tiền thưởng (CASH) theo thứ hạng giải đấu
@@ -3256,68 +3488,259 @@ export class CompetitionsService implements OnModuleInit {
       5: { first: 1000000, second: 600000, top4: 400000, rest: 100000 },
     };
 
+    const countryIds = Array.from(new Set<bigint>(
+      domesticCompSeasons.map((cs) => cs.country_id).filter((id): id is bigint => id !== null && id !== undefined),
+    ));
+    const countryRankRows = countryIds.length > 0
+      ? await this.prisma.country_rankings.findMany({
+          where: {
+            world_id: completedSeason.world_id,
+            country_id: { in: countryIds },
+            ranking_type: 'LEAGUE_COEFFICIENT',
+          },
+          orderBy: [{ ranking_date: 'desc' }, { id: 'desc' }],
+          select: { country_id: true, rank: true },
+        })
+      : [];
+    const countryRankById = new Map<bigint, number>();
+    for (const row of countryRankRows) {
+      if (!countryRankById.has(row.country_id)) countryRankById.set(row.country_id, row.rank);
+    }
+
+    const prizePlans: Array<{
+      clubId: bigint;
+      competitionSeasonId: bigint;
+      rank: number;
+      amount: number;
+      description: string;
+    }> = [];
+    const objectiveByClub = new Map<bigint, { tier: number; rank: number }>();
     for (const cs of domesticCompSeasons) {
       const tier = cs.competitions?.tier || 1;
-      const standings = cs.competition_stages?.[0]?.stage_standings || [];
+      const stage = cs.competition_stages?.[0];
+      const groupTables: any[][] =
+        stage?.stage_groups && stage.stage_groups.length > 0
+          ? stage.stage_groups.map((g: any) => g.stage_standings || []).filter((rows: any[]) => rows.length > 0)
+          : stage?.stage_standings?.length > 0
+            ? [stage.stage_standings]
+            : [];
       const scale = prizeScaleByTier[tier] || prizeScaleByTier[1];
 
-      // Hệ số tiền thưởng giải Quốc nội biến động theo thứ hạng quốc gia mùa này
-      const countryMultiplier = cs.country_id
-        ? await this.continentalCoefficientService.getCountryPrizeMultiplier(cs.country_id)
-        : 1.0;
+      const countryRank = cs.country_id ? countryRankById.get(cs.country_id) || 20 : 20;
+      const countryMultiplier = countryRank <= 4 ? 2.0
+        : countryRank <= 10 ? 1.5
+          : countryRank <= 18 ? 1.2
+            : countryRank <= 25 ? 1.0
+              : 0.8;
 
-      for (let i = 0; i < standings.length; i++) {
-        const s = standings[i];
-        const rank = i + 1;
-        let basePrize = scale.rest;
-        if (rank === 1) basePrize = scale.first;
-        else if (rank === 2) basePrize = scale.second;
-        else if (rank <= 4) basePrize = scale.top4;
+      for (const standings of groupTables) {
+        for (let i = 0; i < standings.length; i++) {
+          const s = standings[i];
+          if (!s.club_id) continue;
+          const rank = i + 1;
+          let basePrize = scale.rest;
+          if (rank === 1) basePrize = scale.first;
+          else if (rank === 2) basePrize = scale.second;
+          else if (rank <= 4) basePrize = scale.top4;
 
-        // Tiền thưởng thực tế = Định mức gốc x Hệ số quốc gia
-        const prizeAmount = Math.round(basePrize * countryMultiplier);
-
-        if (prizeAmount > 0 && s.club_id) {
-          const paid = await paySeasonPrize(this.prisma, {
-            clubId: s.club_id, seasonId: completedSeason.id, seasonDay: completedSeason.total_days || 36,
-            competitionSeasonId: cs.id, amount: prizeAmount, rank, currencyId, category: 'SEASON_REWARDS',
-            description: `Tiền thưởng Hạng ${rank} giải ${cs.name} - Mùa ${completedSeason.season_number}`,
-          });
-          if (paid) { totalPrizesDistributed += prizeAmount; clubsRewardedCount++; }
-
-        }
-
-        // 3. Đánh giá và khởi tạo mục tiêu CLB (club_objectives)
-        const oldObjectives = await this.prisma.club_objectives.findMany({
-          where: { club_id: s.club_id, season_id: completedSeason.id, status: 'ACTIVE' },
-        });
-        for (const obj of oldObjectives) {
-          const targetRank = Number(obj.target_value) || 1;
-          const isAchieved = rank <= targetRank;
-          await this.prisma.club_objectives.update({
-            where: { id: obj.id },
-            data: { status: isAchieved ? 'ACHIEVED' : 'FAILED' },
-          });
-          objectivesProcessedCount++;
-        }
-
-        // Khởi tạo mục tiêu mùa mới nếu có nextSeason
-        if (nextSeason) {
-          const nextTargetRank = tier === 1 ? 4 : 2;
-          try {
-            await this.prisma.club_objectives.create({
-              data: {
-                club_id: s.club_id,
-                season_id: BigInt(nextSeason.id),
-                objective_type: tier === 1 ? 'LEAGUE_FINISH_TOP4' : 'LEAGUE_PROMOTION',
-                target_value: nextTargetRank,
-                reward: tier === 1 ? 5000000 : 3000000,
-                status: 'ACTIVE',
-              },
+          // Tiền thưởng thực tế = Định mức gốc x Hệ số quốc gia
+          const prizeAmount = Math.round(basePrize * countryMultiplier);
+          if (prizeAmount > 0) {
+            prizePlans.push({
+              clubId: s.club_id,
+              competitionSeasonId: cs.id,
+              rank,
+              amount: prizeAmount,
+              description: `Tiền thưởng Hạng ${rank} giải ${cs.name} - Mùa ${completedSeason.season_number}`,
             });
-          } catch (e) {
-            // bỏ qua nếu đã tồn tại
           }
+          objectiveByClub.set(s.club_id, { tier, rank });
+        }
+      }
+    }
+
+    const batch = <T>(items: T[], size = 250): T[][] => {
+      const chunks: T[][] = [];
+      for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
+      return chunks;
+    };
+    const prizeClubIds = Array.from(new Set(prizePlans.map((plan) => plan.clubId)))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const prizeCompSeasonIds = Array.from(new Set(prizePlans.map((plan) => plan.competitionSeasonId)));
+    let totalPrizesDistributed = 0;
+    let clubsRewardedCount = 0;
+
+    if (prizePlans.length > 0) {
+      const payoutResult = await this.prisma.$transaction(async (tx) => {
+        for (const ids of batch(prizeClubIds)) {
+          const idSql = Prisma.join(ids.map((id) => Prisma.sql`${id}`));
+          await tx.$queryRaw(Prisma.sql`SELECT id FROM clubs WHERE id IN (${idSql}) ORDER BY id FOR UPDATE`);
+        }
+
+        const existingMarkers = await tx.club_bonuses.findMany({
+          where: {
+            season_id: completedSeason.id,
+            club_id: { in: prizeClubIds },
+            status: 'PAID',
+            bonus_type: { startsWith: 'FIN_PRIZE_' },
+          },
+          select: { club_id: true, bonus_type: true },
+        });
+        const markerKeys = new Set(existingMarkers.map((row) => `${row.club_id}:${row.bonus_type}`));
+        const existingLegacyTransactions = await tx.financial_transactions.findMany({
+          where: {
+            season_id: completedSeason.id,
+            club_id: { in: prizeClubIds },
+            reference_id: { in: prizeCompSeasonIds },
+            reference_type: 'COMPETITION_SEASON',
+            type: 'PRIZE_MONEY',
+          },
+          select: { club_id: true, reference_id: true },
+        });
+        const legacyKeys = new Set(existingLegacyTransactions.map((row) => `${row.club_id}:${row.reference_id}`));
+
+        const markersToCreate: Prisma.club_bonusesCreateManyInput[] = [];
+        const transactionsToCreate: Prisma.financial_transactionsCreateManyInput[] = [];
+        const cashByClub = new Map<bigint, number>();
+        const plannedMarkerKeys = new Set<string>();
+        let paidAmount = 0;
+        let rewardedCount = 0;
+        for (const plan of prizePlans) {
+          const markerKey = `${plan.clubId}:FIN_PRIZE_${plan.competitionSeasonId}`;
+          if (markerKeys.has(markerKey) || plannedMarkerKeys.has(markerKey)) continue;
+          plannedMarkerKeys.add(markerKey);
+          markersToCreate.push({
+            club_id: plan.clubId,
+            season_id: completedSeason.id,
+            bonus_type: `FIN_PRIZE_${plan.competitionSeasonId}`,
+            condition_value: plan.rank,
+            amount: plan.amount,
+            currency_id: currencyId,
+            status: 'PAID',
+          });
+          if (legacyKeys.has(`${plan.clubId}:${plan.competitionSeasonId}`)) continue;
+          transactionsToCreate.push({
+            club_id: plan.clubId,
+            financial_account_id: 0n,
+            type: 'PRIZE_MONEY',
+            category: 'SEASON_REWARDS',
+            amount: plan.amount,
+            currency_type: 'CASH',
+            reference_type: 'COMPETITION_SEASON',
+            reference_id: plan.competitionSeasonId,
+            season_id: completedSeason.id,
+            season_day: completedSeason.total_days || 36,
+            description: plan.description,
+            transaction_date: new Date(),
+            idempotency_key: `PRIZE_${completedSeason.id}_${plan.competitionSeasonId}_${plan.clubId}`,
+          });
+          cashByClub.set(plan.clubId, (cashByClub.get(plan.clubId) || 0) + plan.amount);
+          paidAmount += plan.amount;
+          rewardedCount++;
+        }
+
+        const existingAccounts = await tx.financial_accounts.findMany({
+          where: { club_id: { in: prizeClubIds } },
+          select: { id: true, club_id: true },
+        });
+        const accountByClub = new Map(existingAccounts.map((account) => [account.club_id, account.id]));
+        const missingClubIds = prizeClubIds.filter((clubId) => !accountByClub.has(clubId));
+        for (const ids of batch(missingClubIds)) {
+          await tx.financial_accounts.createMany({
+            data: ids.map((club_id) => ({ club_id, balance_cash: 0, balance_gold: 0, status: 'ACTIVE' })),
+            skipDuplicates: true,
+          });
+        }
+        if (missingClubIds.length > 0) {
+          const refreshedAccounts = await tx.financial_accounts.findMany({
+            where: { club_id: { in: missingClubIds } },
+            select: { id: true, club_id: true },
+          });
+          for (const account of refreshedAccounts) accountByClub.set(account.club_id, account.id);
+        }
+
+        const accountDeltas = new Map<bigint, number>();
+        for (const [clubId, amount] of cashByClub.entries()) {
+          const accountId = accountByClub.get(clubId);
+          if (!accountId) throw new Error(`Missing financial account for club ${clubId}`);
+          accountDeltas.set(accountId, (accountDeltas.get(accountId) || 0) + amount);
+        }
+        for (const row of transactionsToCreate) {
+          const accountId = accountByClub.get(row.club_id as bigint);
+          if (!accountId) throw new Error(`Missing financial account for club ${row.club_id}`);
+          row.financial_account_id = accountId;
+        }
+
+        const accountDeltaRows = Array.from(accountDeltas.entries());
+        if (typeof tx.$executeRaw === 'function') {
+          for (const rows of batch(accountDeltaRows)) {
+            const deltaCases = Prisma.join(rows.map(([accountId, amount]) => Prisma.sql`WHEN ${accountId} THEN ${amount}`), ' ');
+            const ids = Prisma.join(rows.map(([accountId]) => Prisma.sql`${accountId}`));
+            await tx.$executeRaw(Prisma.sql`
+              UPDATE financial_accounts
+              SET balance_cash = balance_cash + CASE id ${deltaCases} ELSE 0 END
+              WHERE id IN (${ids})
+            `);
+          }
+        } else {
+          for (const [accountId, amount] of accountDeltaRows) {
+            await tx.financial_accounts.update({ where: { id: accountId }, data: { balance_cash: { increment: amount } } });
+          }
+        }
+        for (const rows of batch(transactionsToCreate)) {
+          const created = await tx.financial_transactions.createMany({ data: rows, skipDuplicates: true });
+          if (created.count !== rows.length) throw new Error('Season prize ledger changed during payout; retry the transition');
+        }
+        for (const rows of batch(markersToCreate)) {
+          await tx.club_bonuses.createMany({ data: rows });
+        }
+        return { paidAmount, rewardedCount };
+      }, { timeout: 120000, isolationLevel: 'ReadCommitted' });
+      totalPrizesDistributed += payoutResult.paidAmount;
+      clubsRewardedCount += payoutResult.rewardedCount;
+    }
+
+    const objectiveClubIds = Array.from(objectiveByClub.keys());
+    let objectivesProcessedCount = 0;
+    if (objectiveClubIds.length > 0) {
+      const oldObjectives = await this.prisma.club_objectives.findMany({
+        where: { club_id: { in: objectiveClubIds }, season_id: completedSeason.id, status: 'ACTIVE' },
+        select: { id: true, club_id: true, target_value: true },
+      });
+      const achievedIds: bigint[] = [];
+      const failedIds: bigint[] = [];
+      for (const objective of oldObjectives) {
+        const rank = objectiveByClub.get(objective.club_id)?.rank ?? 1;
+        const targetRank = Number(objective.target_value) || 1;
+        (rank <= targetRank ? achievedIds : failedIds).push(objective.id);
+      }
+      for (const ids of batch(achievedIds)) {
+        const updated = await this.prisma.club_objectives.updateMany({
+          where: { id: { in: ids }, status: 'ACTIVE' }, data: { status: 'ACHIEVED' },
+        });
+        objectivesProcessedCount += updated.count;
+      }
+      for (const ids of batch(failedIds)) {
+        const updated = await this.prisma.club_objectives.updateMany({
+          where: { id: { in: ids }, status: 'ACTIVE' }, data: { status: 'FAILED' },
+        });
+        objectivesProcessedCount += updated.count;
+      }
+
+      if (nextSeason && typeof this.prisma.club_objectives?.createMany === 'function') {
+        const objectiveRows: Prisma.club_objectivesCreateManyInput[] = objectiveClubIds.map((clubId) => {
+          const tier = objectiveByClub.get(clubId)?.tier ?? 1;
+          return {
+            club_id: clubId,
+            season_id: BigInt(nextSeason.id),
+            objective_type: tier === 1 ? 'LEAGUE_FINISH_TOP4' : 'LEAGUE_PROMOTION',
+            target_value: tier === 1 ? 4 : 2,
+            reward: tier === 1 ? 5000000 : 3000000,
+            status: 'ACTIVE',
+          };
+        });
+        for (const rows of batch(objectiveRows)) {
+          await this.prisma.club_objectives.createMany({ data: rows, skipDuplicates: true });
         }
       }
     }
@@ -3364,11 +3787,24 @@ export class CompetitionsService implements OnModuleInit {
 
     const awardsGiven: any[] = [];
 
-    // 2. Lấy thống kê của mùa giải completedSeason
+    // 2. Lấy thống kê của mùa giải completedSeason (chỉ cầu thủ thực sự ra sân trong world này)
     const allStats = await this.prisma.player_statistics.findMany({
-      where: { season_id: completedSeason.id },
+      where: {
+        season_id: completedSeason.id,
+        appearances: { gt: 0 },
+        players: { world_id: worldId },
+      },
       include: {
-        players: { select: { id: true, first_name: true, last_name: true } },
+        players: {
+          select: {
+            id: true,
+            first_name: true,
+            last_name: true,
+            player_positions: {
+              select: { is_preferred: true, positions: { select: { code: true } } },
+            },
+          },
+        },
         clubs: { select: { id: true, name: true } },
       },
     });
@@ -3377,35 +3813,44 @@ export class CompetitionsService implements OnModuleInit {
       return { awardsGiven, message: 'Chưa có dữ liệu thống kê cầu thủ cho mùa này' };
     }
 
-    // Gom dữ liệu tổng theo player_id
+    // Gom dữ liệu tổng theo player_id (tính điểm trung bình có trọng số theo số trận ra sân)
     const playerAggMap = new Map<string, {
       playerId: bigint;
       clubId: bigint | null;
       playerName: string;
       clubName: string;
+      isGoalkeeper: boolean;
       goals: number;
       assists: number;
       cleanSheets: number;
       appearances: number;
       motm: number;
+      ratingWeightedSum: number;
       avgRating: number;
       compositeScore: number;
     }>();
 
     for (const stat of allStats) {
       const pId = stat.player_id.toString();
-      const ratingNum = Number(stat.average_rating) || 6.0;
+      const ratingNum = Number(stat.average_rating) || 0;
+      const apps = Math.max(0, Number(stat.appearances) || 0);
+      const posList = stat.players?.player_positions || [];
+      const primaryPos = posList.find((pp) => pp.is_preferred)?.positions?.code || posList[0]?.positions?.code || '';
+      const isGk = primaryPos.toUpperCase() === 'GK';
+
       if (!playerAggMap.has(pId)) {
         playerAggMap.set(pId, {
           playerId: stat.player_id,
           clubId: stat.club_id,
           playerName: `${stat.players?.first_name || ''} ${stat.players?.last_name || ''}`.trim() || `Player #${pId}`,
           clubName: stat.clubs?.name || 'Unknown',
+          isGoalkeeper: isGk,
           goals: 0,
           assists: 0,
           cleanSheets: 0,
           appearances: 0,
           motm: 0,
+          ratingWeightedSum: 0,
           avgRating: 0,
           compositeScore: 0,
         });
@@ -3414,12 +3859,15 @@ export class CompetitionsService implements OnModuleInit {
       agg.goals += stat.goals;
       agg.assists += stat.assists;
       agg.cleanSheets += stat.clean_sheets;
-      agg.appearances += stat.appearances;
+      agg.appearances += apps;
       agg.motm += stat.motm;
-      agg.avgRating = (agg.avgRating + ratingNum) / 2;
+      if (ratingNum > 0 && apps > 0) {
+        agg.ratingWeightedSum += ratingNum * apps;
+      }
     }
 
     playerAggMap.forEach((agg) => {
+      agg.avgRating = agg.appearances > 0 ? agg.ratingWeightedSum / agg.appearances : 0;
       agg.compositeScore = Number(
         (agg.avgRating * 10 + agg.motm * 5 + agg.goals * 2 + agg.assists).toFixed(2),
       );
@@ -3460,13 +3908,15 @@ export class CompetitionsService implements OnModuleInit {
 
       let sorted = [...playerList];
       if (def.sortField === 'goals') {
-        sorted = sorted.filter((p) => p.goals > 0).sort((a, b) => b.goals - a.goals);
+        sorted = sorted.filter((p) => p.goals > 0).sort((a, b) => b.goals - a.goals || b.avgRating - a.avgRating);
       } else if (def.sortField === 'assists') {
-        sorted = sorted.filter((p) => p.assists > 0).sort((a, b) => b.assists - a.assists);
+        sorted = sorted.filter((p) => p.assists > 0).sort((a, b) => b.assists - a.assists || b.avgRating - a.avgRating);
       } else if (def.sortField === 'clean_sheets') {
-        sorted = sorted.filter((p) => p.cleanSheets > 0).sort((a, b) => b.cleanSheets - a.cleanSheets);
+        sorted = sorted
+          .filter((p) => p.isGoalkeeper && p.cleanSheets > 0)
+          .sort((a, b) => b.cleanSheets - a.cleanSheets || b.avgRating - a.avgRating);
       } else {
-        sorted = sorted.sort((a, b) => b.compositeScore - a.compositeScore);
+        sorted = sorted.filter((p) => p.appearances > 0).sort((a, b) => b.compositeScore - a.compositeScore);
       }
 
       const top3 = sorted.slice(0, 3);
@@ -3540,13 +3990,13 @@ export class CompetitionsService implements OnModuleInit {
   // HÀM ĐIỀU PHỐI CHÍNH: CHUYỂN GIAO MÙA GIẢI (SEASON TRANSITION ENGINE)
   // =========================================================================
   async processSeasonTransition(dto: ProcessSeasonTransitionDto) {
-    const worldId = dto.worldId ? BigInt(dto.worldId) : 1n;
+    const worldId = dto.worldId ? parsePositiveBigInt(dto.worldId, 'ID thế giới') : 1n;
 
     // 1. Xác định mùa giải cần kết thúc
     let completedSeason: any = null;
     if (dto.completedSeasonId) {
       completedSeason = await this.prisma.seasons.findUnique({
-        where: { id: BigInt(dto.completedSeasonId) },
+        where: { id: parsePositiveBigInt(dto.completedSeasonId, 'ID mùa giải') },
       });
     } else {
       completedSeason = await this.prisma.seasons.findFirst({
@@ -3562,192 +4012,261 @@ export class CompetitionsService implements OnModuleInit {
       throw new BadRequestException('Mùa giải không thuộc thế giới đang chuyển giao');
     }
 
-    const nextSeasonNumber = dto.newSeasonNumber || (completedSeason.season_number + 1);
-
-    // 2. Chốt sổ và cập nhật Rank Quốc Gia mới dựa trên kết quả Cúp Châu Lục mùa vừa qua (UEFA Coefficient Engine)
-    let countryRankingUpdate: any = { updatedCountriesCount: 0, topCountriesByConfed: {} };
-    try {
-      countryRankingUpdate = await this.continentalCoefficientService.updateCountryRankingsForNewSeason(
-        worldId,
-        completedSeason.id,
-      );
-    } catch (err) {
-      console.warn('[processSeasonTransition] Lỗi cập nhật hệ số quốc gia:', err);
-    }
-
-    // 3. Khâu 1: Xử lý Thăng/Xuống hạng và Suất vé Cúp Châu Lục (dùng Rank mới nhất)
-    const promoResult = await this.processPromotionsAndRelegations(completedSeason.id, dto.countryId);
-    const { promotions, relegations, continentalQualifications, domesticCompSeasons } = promoResult;
-
-    // 4. Khâu 2: Xử lý Hợp đồng cầu thủ & nhân sự, Trả mượn, Auto-renew CLB AI & Giải nghệ (Mục 1)
-    let contractResult: any = {
-      expiredLoansCount: 0,
-      expiredContractsCount: 0,
-      retiredPlayersCount: 0,
-      retiredPlayersConvertedToStaffCount: 0,
-      ownedExpiredPlayerContracts: 0,
-      ownedExpiredStaffContracts: 0,
-      aiRenewedPlayerContracts: 0,
-      aiReleasedOutgrownPlayers: 0,
-      aiReleasedOtherPlayers: 0,
-      aiRenewedStaffContracts: 0,
-      retiredStaffCount: 0,
-    };
-    if (dto.processContracts !== false) {
-      contractResult = await this.processContractsAndRetirements(worldId, completedSeason.id, dto.countryId);
-    }
-
-    // 5. Khâu 3: Xử lý Lịch sử Án treo giò (Mục 3)
-    let suspensionResult: any = { expiredSuspensionsCount: 0 };
-    if (dto.processSuspensions !== false) {
-      suspensionResult = await this.cleanPlayerSuspensions(completedSeason.id);
-    }
-
-    // 6. Khâu 4: Lão hóa cầu thủ & nhân sự (+1 tuổi)
-    let playersAgedCount = 0;
-    let staffAgedCount = 0;
-    if (dto.agePlayers !== false) {
-      const updateResult = await this.prisma.$executeRaw`
-        UPDATE players 
-        SET age = age + 1
-        WHERE world_id = ${worldId}
-          AND age < 45
-      `;
-      playersAgedCount = Number(updateResult);
-      staffAgedCount = await this.getAiClubMaintenanceService().ageWorldStaff(worldId);
-    }
-
-    // 6. Khâu 5: Lễ trao giải cá nhân Day 39 & Vinh danh (Mục 5)
-    let awardResult: any = { awardsGiven: [], totalAwardsProcessed: 0 };
-    if (dto.processAwards !== false) {
-      awardResult = await this.processSeasonIndividualAwards(worldId, completedSeason);
-    }
-
-    // 6.5. Khâu Trao Cúp & Danh hiệu Tập thể cho các CLB (VĐQG, Cúp QG, Siêu Cúp, Cúp Châu Lục)
-    let trophyAwardsResult: any = { newlyCreatedCount: 0, awards: [] };
-    try {
-      trophyAwardsResult = await this.seasonTrophiesService.awardSeasonTrophies(
-        completedSeason.id,
-        completedSeason.season_number,
-      );
-    } catch (err) {
-      console.warn('[processSeasonTransition] Lỗi tự động trao cúp mùa giải:', err);
-    }
-
-    // 6.6. Reset growth only for this world's players; other worlds may still be mid-season.
-    try {
-      await this.prisma.player_attribute_history.deleteMany({
-        where: { players: { world_id: worldId } },
+    // Khóa nguyên tử mùa giải (ACTIVE -> TRANSITIONING) để chống chạy trùng đồng thời (double transition)
+    if (typeof this.prisma.seasons?.updateMany === 'function') {
+      const claimed = await this.prisma.seasons.updateMany({
+        where: { id: completedSeason.id, status: 'ACTIVE' },
+        data: { status: 'TRANSITIONING' },
       });
-    } catch (err) {
-      console.warn('[processSeasonTransition] Lỗi dọn dẹp player_attribute_history:', err);
+      if (!claimed.count) {
+        throw new ConflictException('Mùa giải này đang được chuyển giao hoặc đã hoàn tất trước đó');
+      }
     }
 
-    // 6.7. Xóa toàn bộ các đề nghị chuyển nhượng & nhân sự REJECTED và CANCELLED của mùa cũ khi chuyển giao sang mùa giải mới
     try {
-      await this.prisma.transfer_offers.deleteMany({
-        where: {
-          status: { in: ['REJECTED', 'CANCELLED'] },
-        },
-      });
-      if (typeof this.prisma.staff_offers?.deleteMany === 'function') {
-        await this.prisma.staff_offers.deleteMany({
+      const nextSeasonNumber = dto.newSeasonNumber || (completedSeason.season_number + 1);
+
+      // 2. Chốt sổ và cập nhật Rank Quốc Gia mới dựa trên kết quả Cúp Châu Lục mùa vừa qua (UEFA Coefficient Engine)
+      let countryRankingUpdate: any = { updatedCountriesCount: 0, topCountriesByConfed: {} };
+      try {
+        countryRankingUpdate = await this.continentalCoefficientService.updateCountryRankingsForNewSeason(
+          worldId,
+          completedSeason.id,
+        );
+      } catch (err) {
+        this.logger.warn('[processSeasonTransition] Lỗi cập nhật hệ số quốc gia:', err);
+      }
+
+      // 3. Khâu 1: Xử lý Thăng/Xuống hạng và Suất vé Cúp Châu Lục (dùng Rank mới nhất)
+      const promoResult = await this.processPromotionsAndRelegations(completedSeason.id, dto.countryId, worldId);
+      const { promotions, relegations, continentalQualifications, domesticCompSeasons } = promoResult;
+
+      // 3.5. Sa thải HLV trưởng ở các CLB AI rớt hạng / sa sút nặng trước bước gia hạn hợp đồng
+      let endSeasonCoachSackingResult: any = { clubsSackedCount: 0, promotedYouthCoachesCount: 0, reasons: {} };
+      let endSeasonExcludedStaffByClub: Map<bigint, Set<bigint>> | undefined;
+      let endSeasonAvoidStyleByClub: Map<bigint, string> | undefined;
+      if (dto.maintainAiClubs !== false && domesticCompSeasons.length > 0) {
+        const sackRes = await this.getAiStaffLifecycleService().processEndOfSeasonCoachSackings(
+          worldId,
+          completedSeason,
+          domesticCompSeasons,
+        );
+        endSeasonExcludedStaffByClub = sackRes.excludedStaffByClub;
+        endSeasonAvoidStyleByClub = sackRes.avoidStyleByClub;
+        endSeasonCoachSackingResult = {
+          clubsSackedCount: sackRes.clubsSackedCount,
+          promotedYouthCoachesCount: sackRes.promotedYouthCoachesCount,
+          reasons: sackRes.reasons,
+        };
+      }
+
+      // 4. Khâu 2: Xử lý Hợp đồng cầu thủ & nhân sự, Trả mượn, Auto-renew CLB AI & Giải nghệ (Mục 1)
+      let contractResult: any = {
+        expiredLoansCount: 0,
+        expiredContractsCount: 0,
+        retiredPlayersCount: 0,
+        retiredPlayersConvertedToStaffCount: 0,
+        ownedExpiredPlayerContracts: 0,
+        ownedExpiredStaffContracts: 0,
+        aiRenewedPlayerContracts: 0,
+        aiReleasedOutgrownPlayers: 0,
+        aiReleasedOtherPlayers: 0,
+        aiRenewedStaffContracts: 0,
+        retiredStaffCount: 0,
+      };
+      if (dto.processContracts !== false) {
+        contractResult = await this.processContractsAndRetirements(worldId, completedSeason.id, dto.countryId);
+      }
+
+      // 5. Khâu 3: Xử lý Lịch sử Án treo giò (Mục 3)
+      let suspensionResult: any = { expiredSuspensionsCount: 0 };
+      if (dto.processSuspensions !== false) {
+        suspensionResult = await this.cleanPlayerSuspensions(completedSeason.id, worldId);
+      }
+
+      // 6. Khâu 4: Lão hóa cầu thủ & nhân sự (+1 tuổi)
+      let playersAgedCount = 0;
+      let staffAgedCount = 0;
+      if (dto.agePlayers !== false) {
+        const updateResult = await this.prisma.$executeRaw`
+          UPDATE players 
+          SET age = age + 1
+          WHERE world_id = ${worldId}
+            AND age < 45
+        `;
+        playersAgedCount = Number(updateResult);
+        staffAgedCount = await this.getAiClubMaintenanceService().ageWorldStaff(worldId);
+      }
+
+      // 6. Khâu 5: Lễ trao giải cá nhân Day 39 & Vinh danh (Mục 5)
+      let awardResult: any = { awardsGiven: [], totalAwardsProcessed: 0 };
+      if (dto.processAwards !== false) {
+        awardResult = await this.processSeasonIndividualAwards(worldId, completedSeason);
+      }
+
+      // 6.5. Khâu Trao Cúp & Danh hiệu Tập thể cho các CLB (VĐQG, Cúp QG, Siêu Cúp, Cúp Châu Lục)
+      let trophyAwardsResult: any = { newlyAwardedCount: 0, totalCompetitionsProcessed: 0 };
+      try {
+        trophyAwardsResult = await this.seasonTrophiesService.awardSeasonTrophies(
+          completedSeason.id,
+          completedSeason.season_number,
+        );
+      } catch (err) {
+        this.logger.warn('[processSeasonTransition] Lỗi tự động trao cúp mùa giải:', err);
+      }
+
+      // 6.6. Reset growth only for this world's players; other worlds may still be mid-season.
+      try {
+        await this.prisma.player_attribute_history.deleteMany({
+          where: { players: { world_id: worldId } },
+        });
+      } catch (err) {
+        this.logger.warn('[processSeasonTransition] Lỗi dọn dẹp player_attribute_history:', err);
+      }
+
+      // 6.7. Xóa toàn bộ các đề nghị chuyển nhượng & nhân sự REJECTED và CANCELLED của mùa cũ trong thế giới này
+      try {
+        await this.prisma.transfer_offers.deleteMany({
           where: {
             status: { in: ['REJECTED', 'CANCELLED'] },
+            players: { world_id: worldId },
           },
         });
+        if (typeof this.prisma.staff_offers?.deleteMany === 'function') {
+          await this.prisma.staff_offers.deleteMany({
+            where: {
+              status: { in: ['REJECTED', 'CANCELLED'] },
+              clubs_staff_offers_club_idToclubs: { world_id: worldId },
+            },
+          });
+        }
+        this.logger.log('🧹 [processSeasonTransition] Đã xóa toàn bộ đề nghị chuyển nhượng & nhân sự REJECTED và CANCELLED của mùa cũ khi chuyển sang mùa mới.');
+      } catch (err) {
+        this.logger.warn('[processSeasonTransition] Lỗi dọn dẹp transfer_offers/staff_offers mùa cũ:', err);
       }
-      this.logger.log('🧹 [processSeasonTransition] Đã xóa toàn bộ đề nghị chuyển nhượng & nhân sự REJECTED và CANCELLED của mùa cũ khi chuyển sang mùa mới.');
-    } catch (err) {
-      console.warn('[processSeasonTransition] Lỗi dọn dẹp transfer_offers/staff_offers mùa cũ:', err);
-    }
 
-    // 7. Đóng mùa giải cũ
-    await this.prisma.$transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${completedSeason.id} FOR UPDATE`;
-      await tx.seasons.update({ where: { id: completedSeason.id }, data: { status: 'COMPLETED' } });
-      await tx.club_sponsorships.updateMany({
-        where: { status: { in: ['ACTIVE', 'OFFERED'] }, OR: [
-          { season_id: completedSeason.id },
-          { season_id: null, clubs: { world_id: worldId } },
-        ] },
-        data: { status: 'EXPIRED', end_date: new Date() },
+      // 7. Đóng mùa giải cũ
+      await this.prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${completedSeason.id} FOR UPDATE`;
+        await tx.seasons.update({ where: { id: completedSeason.id }, data: { status: 'COMPLETED' } });
+        await tx.club_sponsorships.updateMany({
+          where: { status: { in: ['ACTIVE', 'OFFERED'] }, OR: [
+            { season_id: completedSeason.id },
+            { season_id: null, clubs: { world_id: worldId } },
+          ] },
+          data: { status: 'EXPIRED', end_date: new Date() },
+        });
       });
-    });
-    await this.academyService.expireSeason(completedSeason.id);
+      await this.academyService.expireSeason(completedSeason.id);
 
-    // 8. Khởi tạo Mùa giải mới & Sinh toàn bộ lịch đấu Day 1
-    let newSeasonResult: any = null;
-    if (dto.initializeNewSeason !== false) {
-      newSeasonResult = await this.initializeNewSeason({
-        worldId: worldId.toString(),
-        seasonNumber: nextSeasonNumber,
-        autoGenerateFixtures: true,
-        countryId: dto.countryId,
-      }, continentalQualifications);
+      // 8. Khởi tạo Mùa giải mới & Sinh toàn bộ lịch đấu Day 1
+      let newSeasonResult: any = null;
+      if (dto.initializeNewSeason !== false) {
+        newSeasonResult = await this.initializeNewSeason({
+          worldId: worldId.toString(),
+          seasonNumber: nextSeasonNumber,
+          autoGenerateFixtures: true,
+          countryId: dto.countryId,
+        }, continentalQualifications);
 
-      // Cập nhật ngày thế giới tích lũy
-      await this.prisma.$executeRaw`
-        UPDATE server_timeline 
-        SET world_day = world_day + 1,
-            updated_at = UTC_TIMESTAMP()
-        WHERE world_id = ${worldId}
-      `;
-    }
+        // Cập nhật ngày thế giới tích lũy
+        await this.prisma.$executeRaw`
+          UPDATE server_timeline 
+          SET world_day = world_day + 1,
+              updated_at = UTC_TIMESTAMP()
+          WHERE world_id = ${worldId}
+        `;
+      }
 
-    // 9. Khâu 6: Phân phối Tài chính, Tiền thưởng thứ hạng & Mục tiêu CLB (Mục 4)
-    let financeResult: any = { totalPrizesDistributed: 0, clubsRewardedCount: 0, objectivesProcessedCount: 0 };
-    if (dto.distributeFinances !== false) {
-      financeResult = await this.distributeSeasonFinancesAndObjectives(
-        completedSeason,
-        newSeasonResult ? newSeasonResult.season : null,
-        domesticCompSeasons,
-      );
-    }
+      // 9. Khâu 6: Phân phối Tài chính, Tiền thưởng thứ hạng & Mục tiêu CLB (Mục 4)
+      let financeResult: any = { totalPrizesDistributed: 0, clubsRewardedCount: 0, objectivesProcessedCount: 0 };
+      if (dto.distributeFinances !== false) {
+        financeResult = await this.distributeSeasonFinancesAndObjectives(
+          completedSeason,
+          newSeasonResult ? newSeasonResult.season : null,
+          domesticCompSeasons,
+        );
+      }
 
-    const financeHistoryCleanup = newSeasonResult?.season?.id
-      ? await purgePreviousSeasonFinances(this.prisma, worldId, BigInt(newSeasonResult.season.id)) : { count: 0 };
+      const financeHistoryCleanup = newSeasonResult?.season?.id
+        ? await purgePreviousSeasonFinances(this.prisma, worldId, BigInt(newSeasonResult.season.id)) : { count: 0 };
 
-    // 10. Khâu 7: Duy trì CLB không có chủ (đôn U21 quá tuổi, bổ sung Đội 1, sinh cầu thủ trẻ mới khi hụt, đủ 5 HLV, tài trợ & nền tài chính)
-    let aiMaintenanceResult: any = null;
-    if (dto.maintainAiClubs !== false && newSeasonResult?.season?.id) {
-      aiMaintenanceResult = await this.getAiClubMaintenanceService().maintainUnownedClubsForNewSeason(
-        worldId,
-        {
-          id: BigInt(newSeasonResult.season.id),
-          season_number: Number(newSeasonResult.season.seasonNumber || nextSeasonNumber),
-          start_date: newSeasonResult.season.startDate ? new Date(newSeasonResult.season.startDate) : new Date(),
-          total_days: Number(newSeasonResult.season.totalDays || 36),
+      // 10. Khâu 7: Duy trì CLB không có chủ (đôn U21 quá tuổi, bổ sung Đội 1, sinh cầu thủ trẻ mới khi hụt, tài trợ & nền tài chính)
+      //     + gọi duy nhất AiStaffLifecycleService.ensureAiClubsStaffCoverage (truyền danh sách HLV vừa sa thải ở Step 3.5 để không đề nghị lại)
+      let aiMaintenanceResult: any = null;
+      if (dto.maintainAiClubs !== false && newSeasonResult?.season?.id) {
+        const nextSeasonNumberVal = Number(newSeasonResult.season.seasonNumber || nextSeasonNumber);
+        const nextSeasonStartDate = newSeasonResult.season.startDate ? new Date(newSeasonResult.season.startDate) : new Date();
+        const nextSeasonTotalDays = Number(newSeasonResult.season.totalDays || 36);
+        const baseMaintenance = await this.getAiClubMaintenanceService().maintainUnownedClubsForNewSeason(
+          worldId,
+          {
+            id: BigInt(newSeasonResult.season.id),
+            season_number: nextSeasonNumberVal,
+            start_date: nextSeasonStartDate,
+            total_days: nextSeasonTotalDays,
+          },
+          dto.countryId,
+          Math.random,
+          { skipStaffCoverage: true },
+        );
+        const staffCoverage = await this.getAiStaffLifecycleService().ensureAiClubsStaffCoverage(
+          worldId,
+          {
+            seasonNumber: nextSeasonNumberVal,
+            seasonDay: 1,
+            totalDays: nextSeasonTotalDays,
+            referenceDate: nextSeasonStartDate,
+          },
+          {
+            countryId: dto.countryId,
+            excludedStaffByClub: endSeasonExcludedStaffByClub,
+            avoidStyleByClub: endSeasonAvoidStyleByClub,
+          },
+        );
+        aiMaintenanceResult = {
+          ...baseMaintenance,
+          aiStaffOffersSentCount: staffCoverage.offersCreatedCount,
+          aiGeneratedStaffCount: staffCoverage.fallbackGeneratedStaffCount,
+          aiStaffCoverage: staffCoverage,
+        };
+      }
+
+      return {
+        success: true,
+        message: `Chuyển giao thành công từ Mùa ${completedSeason.season_number} sang Mùa ${nextSeasonNumber}`,
+        completedSeason: {
+          id: completedSeason.id.toString(),
+          name: completedSeason.name,
+          seasonNumber: completedSeason.season_number,
         },
-        dto.countryId,
-      );
+        nextSeason: newSeasonResult ? newSeasonResult.season : null,
+        summary: `Đã xử lý ${promotions.length} suất thăng hạng, ${relegations.length} suất rớt hạng, ${continentalQualifications.length} suất dự Cúp Châu Lục. Trao ${financeResult.totalPrizesDistributed.toLocaleString()} CASH tiền thưởng cho ${financeResult.clubsRewardedCount} CLB.`,
+        countryRankingUpdate,
+        promotions,
+        relegations,
+        continentalQualifications,
+        playersAgedCount,
+        staffAgedCount,
+        contractResult,
+        suspensionResult,
+        financeResult,
+        financeHistoryCleanup,
+        endSeasonCoachSackingResult,
+        aiMaintenanceResult,
+        awardResult,
+        trophyAwardsResult,
+        newSeasonResult,
+      };
+    } catch (err) {
+      if (typeof this.prisma.seasons?.updateMany === 'function') {
+        await this.prisma.seasons.updateMany({
+          where: { id: completedSeason.id, status: 'TRANSITIONING' },
+          data: { status: 'ACTIVE' },
+        }).catch(() => undefined);
+      }
+      throw err;
     }
-
-    return {
-      success: true,
-      message: `Chuyển giao thành công từ Mùa ${completedSeason.season_number} sang Mùa ${nextSeasonNumber}`,
-      completedSeason: {
-        id: completedSeason.id.toString(),
-        name: completedSeason.name,
-        seasonNumber: completedSeason.season_number,
-      },
-      nextSeason: newSeasonResult ? newSeasonResult.season : null,
-      summary: `Đã xử lý ${promotions.length} suất thăng hạng, ${relegations.length} suất rớt hạng, ${continentalQualifications.length} suất dự Cúp Châu Lục. Trao ${financeResult.totalPrizesDistributed.toLocaleString()} CASH tiền thưởng cho ${financeResult.clubsRewardedCount} CLB.`,
-      countryRankingUpdate,
-      promotions,
-      relegations,
-      continentalQualifications,
-      playersAgedCount,
-      staffAgedCount,
-      contractResult,
-      suspensionResult,
-      financeResult,
-      financeHistoryCleanup,
-      aiMaintenanceResult,
-      awardResult,
-      trophyAwardsResult,
-      newSeasonResult,
-    };
   }
 
 
@@ -3832,54 +4351,54 @@ export class CompetitionsService implements OnModuleInit {
         }
       };
 
-      // Vòng 1 -> Vòng 2 (Sau Day 4: lấy 64 đội thắng V1 + 64 đội Tier 3 -> 64 trận Day 7)
+      // Vòng 1 -> Vòng 2 (Sau Day 4: lấy các đội thắng V1 + 64 đội Tier 3 -> Day 7)
       if (currentSeasonDay >= 5) {
         const r2Matches = await this.prisma.matches.count({ where: { competition_season_id: cs.id, season_day: 7 } });
         if (r2Matches === 0) {
           const r1Matches = await this.prisma.matches.findMany({ where: { competition_season_id: cs.id, season_day: 4 } });
           const r1Completed = r1Matches.filter((m) => isFinishedMatch(m) && singleMatchWinner(m) !== null);
-          if (r1Matches.length === 64 && r1Completed.length === r1Matches.length) {
+          if (r1Matches.length > 0 && r1Completed.length === r1Matches.length) {
             const winnersV1 = r1Matches.map(getMatchWinnerId).filter((id): id is bigint => id !== null);
             let tier3Clubs = await this.prisma.clubs.findMany({
-              where: { country_id: cs.country_id, current_competition_id: 3n },
+              where: { world_id: season.world_id, country_id: cs.country_id, current_competition_id: 3n },
               select: { id: true },
               orderBy: { id: 'asc' },
             });
             if (tier3Clubs.length < 64) {
               tier3Clubs = await this.prisma.clubs.findMany({
-                where: { country_id: cs.country_id },
+                where: { world_id: season.world_id, country_id: cs.country_id },
                 skip: 48,
                 take: 64,
                 select: { id: true },
                 orderBy: { reputation: 'desc' },
               });
             }
+            const pool = [...tier3Clubs.map((c) => c.id), ...winnersV1];
             const pairs: Array<{ home: bigint; away: bigint }> = [];
-            const count = Math.min(winnersV1.length, tier3Clubs.length);
-            for (let i = 0; i < count; i++) {
-              pairs.push({ home: tier3Clubs[i].id, away: winnersV1[i] });
+            for (let i = 0; i < Math.floor(pool.length / 2); i++) {
+              pairs.push({ home: pool[i], away: pool[pool.length - 1 - i] });
             }
             await scheduleRoundMatches(2, 7, 'Round 2 (+ Tier 3)', pairs);
           }
         }
       }
 
-      // Vòng 2 -> Vòng 3 (Sau Day 7: lấy 64 đội thắng V2 + 32 đội Tier 2 -> 48 trận Day 10)
+      // Vòng 2 -> Vòng 3 (Sau Day 7: lấy các đội thắng V2 + 32 đội Tier 2 -> Day 10)
       if (currentSeasonDay >= 8) {
         const r3Matches = await this.prisma.matches.count({ where: { competition_season_id: cs.id, season_day: 10 } });
         if (r3Matches === 0) {
           const r2Matches = await this.prisma.matches.findMany({ where: { competition_season_id: cs.id, season_day: 7 } });
           const r2Completed = r2Matches.filter((m) => isFinishedMatch(m) && singleMatchWinner(m) !== null);
-          if (r2Matches.length === 64 && r2Completed.length === r2Matches.length) {
+          if (r2Matches.length > 0 && r2Completed.length === r2Matches.length) {
             const winnersV2 = r2Matches.map(getMatchWinnerId).filter((id): id is bigint => id !== null);
             let tier2Clubs = await this.prisma.clubs.findMany({
-              where: { country_id: cs.country_id, current_competition_id: 2n },
+              where: { world_id: season.world_id, country_id: cs.country_id, current_competition_id: 2n },
               select: { id: true },
               orderBy: { id: 'asc' },
             });
             if (tier2Clubs.length < 32) {
               tier2Clubs = await this.prisma.clubs.findMany({
-                where: { country_id: cs.country_id },
+                where: { world_id: season.world_id, country_id: cs.country_id },
                 skip: 16,
                 take: 32,
                 select: { id: true },
@@ -3896,22 +4415,22 @@ export class CompetitionsService implements OnModuleInit {
         }
       }
 
-      // Vòng 3 -> Vòng 4 (Sau Day 10: lấy 48 đội thắng V3 + 16 đội Tier 1 -> 32 trận Day 13)
+      // Vòng 3 -> Vòng 4 (Sau Day 10: lấy các đội thắng V3 + 16 đội Tier 1 -> Day 13)
       if (currentSeasonDay >= 11) {
         const r4Matches = await this.prisma.matches.count({ where: { competition_season_id: cs.id, season_day: 13 } });
         if (r4Matches === 0) {
           const r3Matches = await this.prisma.matches.findMany({ where: { competition_season_id: cs.id, season_day: 10 } });
           const r3Completed = r3Matches.filter((m) => isFinishedMatch(m) && singleMatchWinner(m) !== null);
-          if (r3Matches.length === 48 && r3Completed.length === r3Matches.length) {
+          if (r3Matches.length > 0 && r3Completed.length === r3Matches.length) {
             const winnersV3 = r3Matches.map(getMatchWinnerId).filter((id): id is bigint => id !== null);
             let tier1Clubs = await this.prisma.clubs.findMany({
-              where: { country_id: cs.country_id, current_competition_id: 1n },
+              where: { world_id: season.world_id, country_id: cs.country_id, current_competition_id: 1n },
               select: { id: true },
               orderBy: { id: 'asc' },
             });
             if (tier1Clubs.length < 16) {
               tier1Clubs = await this.prisma.clubs.findMany({
-                where: { country_id: cs.country_id },
+                where: { world_id: season.world_id, country_id: cs.country_id },
                 take: 16,
                 select: { id: true },
                 orderBy: { reputation: 'desc' },
@@ -3927,13 +4446,13 @@ export class CompetitionsService implements OnModuleInit {
         }
       }
 
-      // Vòng 4 -> Vòng 5 (Sau Day 13: 32 đội thắng V4 -> 16 trận Day 16)
+      // Vòng 4 -> Vòng 5 (Sau Day 13 -> Day 16)
       if (currentSeasonDay >= 14) {
         const r5Matches = await this.prisma.matches.count({ where: { competition_season_id: cs.id, season_day: 16 } });
         if (r5Matches === 0) {
           const r4Matches = await this.prisma.matches.findMany({ where: { competition_season_id: cs.id, season_day: 13 } });
           const r4Completed = r4Matches.filter((m) => isFinishedMatch(m) && singleMatchWinner(m) !== null);
-          if (r4Matches.length === 32 && r4Completed.length === r4Matches.length) {
+          if (r4Matches.length > 0 && r4Completed.length === r4Matches.length) {
             const pool = r4Matches.map(getMatchWinnerId).filter((id): id is bigint => id !== null);
             const pairs: Array<{ home: bigint; away: bigint }> = [];
             for (let i = 0; i < Math.floor(pool.length / 2); i++) {
@@ -3944,13 +4463,13 @@ export class CompetitionsService implements OnModuleInit {
         }
       }
 
-      // Vòng 5 -> Vòng 6 (Sau Day 16: 16 đội thắng V5 -> 8 trận Day 21 - Vòng 1/8)
+      // Vòng 5 -> Vòng 6 (Sau Day 16 -> Day 21 - Vòng 1/8)
       if (currentSeasonDay >= 17) {
         const r6Matches = await this.prisma.matches.count({ where: { competition_season_id: cs.id, season_day: 21 } });
         if (r6Matches === 0) {
           const r5Matches = await this.prisma.matches.findMany({ where: { competition_season_id: cs.id, season_day: 16 } });
           const r5Completed = r5Matches.filter((m) => isFinishedMatch(m) && singleMatchWinner(m) !== null);
-          if (r5Matches.length === 16 && r5Completed.length === r5Matches.length) {
+          if (r5Matches.length > 0 && r5Completed.length === r5Matches.length) {
             const pool = r5Matches.map(getMatchWinnerId).filter((id): id is bigint => id !== null);
             const pairs: Array<{ home: bigint; away: bigint }> = [];
             for (let i = 0; i < Math.floor(pool.length / 2); i++) {
@@ -3961,13 +4480,13 @@ export class CompetitionsService implements OnModuleInit {
         }
       }
 
-      // Vòng 6 -> Vòng 7 (Sau Day 21: 8 đội thắng V6 -> 4 trận Day 24 - Tứ Kết)
+      // Vòng 6 -> Vòng 7 (Sau Day 21 -> Day 24 - Tứ Kết)
       if (currentSeasonDay >= 22) {
         const r7Matches = await this.prisma.matches.count({ where: { competition_season_id: cs.id, season_day: 24 } });
         if (r7Matches === 0) {
           const r6Matches = await this.prisma.matches.findMany({ where: { competition_season_id: cs.id, season_day: 21 } });
           const r6Completed = r6Matches.filter((m) => isFinishedMatch(m) && singleMatchWinner(m) !== null);
-          if (r6Matches.length === 8 && r6Completed.length === r6Matches.length) {
+          if (r6Matches.length > 0 && r6Completed.length === r6Matches.length) {
             const pool = r6Matches.map(getMatchWinnerId).filter((id): id is bigint => id !== null);
             const pairs: Array<{ home: bigint; away: bigint }> = [];
             for (let i = 0; i < Math.floor(pool.length / 2); i++) {
@@ -3978,13 +4497,13 @@ export class CompetitionsService implements OnModuleInit {
         }
       }
 
-      // Vòng 7 -> Vòng 8 (Sau Day 24: 4 đội thắng V7 -> 2 trận Day 27 - Bán Kết)
+      // Vòng 7 -> Vòng 8 (Sau Day 24 -> Day 27 - Bán Kết)
       if (currentSeasonDay >= 25) {
         const r8Matches = await this.prisma.matches.count({ where: { competition_season_id: cs.id, season_day: 27 } });
         if (r8Matches === 0) {
           const r7Matches = await this.prisma.matches.findMany({ where: { competition_season_id: cs.id, season_day: 24 } });
           const r7Completed = r7Matches.filter((m) => isFinishedMatch(m) && singleMatchWinner(m) !== null);
-          if (r7Matches.length === 4 && r7Completed.length === r7Matches.length) {
+          if (r7Matches.length > 0 && r7Completed.length === r7Matches.length) {
             const pool = r7Matches.map(getMatchWinnerId).filter((id): id is bigint => id !== null);
             const pairs: Array<{ home: bigint; away: bigint }> = [];
             for (let i = 0; i < Math.floor(pool.length / 2); i++) {
@@ -3995,13 +4514,13 @@ export class CompetitionsService implements OnModuleInit {
         }
       }
 
-      // Vòng 8 -> Vòng 9 (Sau Day 27: 2 đội thắng V8 -> 1 trận Day 33 - Chung Kết)
+      // Vòng 8 -> Vòng 9 (Sau Day 27 -> Day 33 - Chung Kết)
       if (currentSeasonDay >= 28) {
         const r9Matches = await this.prisma.matches.count({ where: { competition_season_id: cs.id, season_day: 33 } });
         if (r9Matches === 0) {
           const r8Matches = await this.prisma.matches.findMany({ where: { competition_season_id: cs.id, season_day: 27 } });
           const r8Completed = r8Matches.filter((m) => isFinishedMatch(m) && singleMatchWinner(m) !== null);
-          if (r8Matches.length === 2 && r8Completed.length === r8Matches.length) {
+          if (r8Matches.length > 0 && r8Completed.length === r8Matches.length) {
             const pool = r8Matches.map(getMatchWinnerId).filter((id): id is bigint => id !== null);
             if (pool.length >= 2) {
               const pairs = [{ home: pool[0], away: pool[1] }];
@@ -4064,7 +4583,7 @@ export class CompetitionsService implements OnModuleInit {
           const groupMatches = await this.prisma.matches.findMany({
             where: { competition_season_id: cs.id, stage_id: groupStage.id },
           });
-          const allGroupCompleted = groupMatches.length === 96 && groupMatches.every((m) => isFinishedMatch(m));
+          const allGroupCompleted = groupMatches.length > 0 && groupMatches.every((m) => isFinishedMatch(m));
           if (allGroupCompleted) {
             // Tính BXH 8 bảng
             const firstPlaces: bigint[] = [];
@@ -4395,7 +4914,7 @@ export class CompetitionsService implements OnModuleInit {
           const groupMatches = await this.prisma.matches.findMany({
             where: { competition_season_id: cs.id, stage_id: groupStage.id },
           });
-          const allGroupCompleted = groupMatches.length === 48 && groupMatches.every((m) => isFinishedMatch(m));
+          const allGroupCompleted = groupMatches.length > 0 && groupMatches.every((m) => isFinishedMatch(m));
           if (allGroupCompleted) {
             // Lấy Nhất và Nhì 8 bảng A..H (16 đội)
             const firstPlaces: bigint[] = [];

@@ -24,7 +24,7 @@ export class ClubRankingsService implements OnApplicationBootstrap {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async onApplicationBootstrap() { await this.runDailyRankings(); }
+  onApplicationBootstrap() { void this.runDailyRankings(); }
 
   @Cron(CLUB_RANKING_CRON, { name: 'daily-club-rankings', timeZone: GAME_TIME_ZONE })
   async runDailyRankings(now = new Date()) {

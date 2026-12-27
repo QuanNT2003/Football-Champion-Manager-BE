@@ -3,16 +3,15 @@ import { NameGenerator } from '../../common/utils/name-generator';
 import { AvatarGenerator } from '../../common/utils/avatar-generator';
 import { defaultStyleForPosition, PlayStyle, PLAYER_TACTIC_HABITS as habitKeys, PlayerTacticsCreateData } from '../../common/player-play-styles';
 
-/** Academy contracts use season numbers, so gaps/shared world IDs cannot shorten a contract. */
+/** All contracts use season_number in end_season_id so multi-world season PKs never shorten contracts. */
 export function academyContractExpirationWhere(
-  worldId: bigint, completedSeasonId: bigint, completedSeasonNumber: number,
+  worldId: bigint, _completedSeasonId: bigint, completedSeasonNumber: number,
 ): Prisma.player_contractsWhereInput {
   return {
-    is_loan_contract: false, status: 'ACTIVE', players: { world_id: worldId },
-    OR: [
-      { squad_role: 'ACADEMY', end_season_id: { lte: BigInt(completedSeasonNumber) } },
-      { squad_role: { not: 'ACADEMY' }, end_season_id: { lte: completedSeasonId } },
-    ],
+    is_loan_contract: false,
+    status: 'ACTIVE',
+    players: { world_id: worldId },
+    end_season_id: { lte: BigInt(completedSeasonNumber) },
   };
 }
 

@@ -4,7 +4,9 @@ export interface AuthUser {
   id: string;
   username: string;
   email: string;
-  clubId?: string;
+  role: 'USER' | 'ADMIN';
+  clubId?: string | null;
+  clubName?: string | null;
 }
 
 export const CurrentUser = createParamDecorator(

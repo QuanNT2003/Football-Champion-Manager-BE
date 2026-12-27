@@ -45,12 +45,13 @@ export function isYouthSquadType(squadType?: string | null): boolean {
 }
 
 export function isFirstTeamSquadType(squadType?: string | null): boolean {
-  return !squadType || squadType === 'FIRST_TEAM';
+  // RESERVES are still part of the first-team registration cap; they cannot be used as an uncapped overflow squad.
+  return !squadType || squadType === 'FIRST_TEAM' || squadType === 'RESERVES';
 }
 
 export function squadCapacityGroup(squadType?: string | null): SquadCapacityGroup {
   if (isYouthSquadType(squadType)) return 'YOUTH';
-  if (squadType === 'RESERVES') return 'RESERVES';
+  if (squadType === 'RESERVES') return 'FIRST_TEAM';
   return 'FIRST_TEAM';
 }
 

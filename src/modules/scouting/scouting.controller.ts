@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, Post, Query, UseGuards, BadRequestExcepti
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser, AuthUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { parsePositiveBigInt } from '../../common/pipes/parse-bigint.pipe';
 import { ScoutingService } from './scouting.service';
 
 @ApiTags('Tuyển trạch')
@@ -11,8 +12,7 @@ import { ScoutingService } from './scouting.service';
 export class ScoutingController {
   constructor(private readonly service: ScoutingService) {}
   private id(value: string) {
-    if (!/^[1-9]\d*$/.test(value)) throw new BadRequestException('ID CLB không hợp lệ');
-    return BigInt(value);
+    return parsePositiveBigInt(value, 'ID CLB');
   }
   @Get()
   overview(@CurrentUser() user: AuthUser, @Param('clubId') clubId: string, @Query('page') page = '1') {

@@ -10,7 +10,7 @@ export class FacilityUpgradeScheduler implements OnApplicationBootstrap {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async onApplicationBootstrap() { await this.process(); }
+  onApplicationBootstrap() { void this.process(); }
 
   @Cron(CronExpression.EVERY_MINUTE)
   async process(now = new Date()) {

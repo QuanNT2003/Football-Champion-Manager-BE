@@ -4,6 +4,7 @@ import { CompetitionsController } from './competitions.controller';
 import { ContinentalCoefficientService } from './continental-coefficient.service';
 import { SeasonTrophiesService } from './season-trophies.service';
 import { AiClubMaintenanceService } from './ai-club-maintenance.service';
+import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { AcademyModule } from '../academy/academy.module';
 
 @Module({
@@ -14,12 +15,14 @@ import { AcademyModule } from '../academy/academy.module';
     ContinentalCoefficientService,
     SeasonTrophiesService,
     AiClubMaintenanceService,
+    AiStaffLifecycleService,
   ],
   exports: [
     CompetitionsService,
     ContinentalCoefficientService,
     SeasonTrophiesService,
     AiClubMaintenanceService,
+    AiStaffLifecycleService,
   ],
 })
 export class CompetitionsModule {}

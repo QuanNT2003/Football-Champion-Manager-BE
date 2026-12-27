@@ -11,6 +11,7 @@ import { AuthService } from './auth.service';
 import { RegisterDto, LoginDto, GoogleLoginDto } from './dto/auth.dto';
 import { GoogleAuthService } from './google-auth.service';
 import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
+import { AuthRateLimitGuard } from '@/common/guards/rate-limit.guard';
 import { CurrentUser, AuthUser } from '@/common/decorators/current-user.decorator';
 
 @ApiTags('Auth & HLV')
@@ -24,16 +25,19 @@ export class AuthController {
   googleConfig() { return this.googleAuth.getConfig(); }
 
   @Post('google')
+  @UseGuards(AuthRateLimitGuard)
   @ApiOperation({ summary: 'Đăng nhập, đăng ký hoặc liên kết tài khoản bằng Google ID token' })
   googleLogin(@Body() dto: GoogleLoginDto) { return this.googleAuth.login(dto); }
 
   @Post('register')
+  @UseGuards(AuthRateLimitGuard)
   @ApiOperation({ summary: 'Đăng ký tài khoản Huấn Luyện Viên mới' })
   async register(@Body() dto: RegisterDto) {
     return this.authService.register(dto);
   }
 
   @Post('login')
+  @UseGuards(AuthRateLimitGuard)
   @ApiOperation({ summary: 'Đăng nhập và nhận JWT token' })
   async login(@Body() dto: LoginDto) {
     return this.authService.login(dto);

@@ -5,6 +5,7 @@ import { PrismaService } from '@/prisma/prisma.service';
 import { MatchSimulatorService } from './match-simulator.service';
 
 const BATCH_SIZE = 50;
+const MAX_BATCHES_PER_TICK = 40;
 const MAX_CONCURRENT_MATCHES = 8;
 const DUE_MATCH_STATUSES = ['SCHEDULED', 'NOT_STARTED', 'WAITING', ''] as const;
 
@@ -46,7 +47,7 @@ export class MatchAutoSchedulerService implements OnApplicationBootstrap {
       let totalDue = 0;
       let totalFailed = 0;
 
-      while (true) {
+      for (let batchIndex = 0; batchIndex < MAX_BATCHES_PER_TICK; batchIndex++) {
         const whereParts: Prisma.Sql[] = [
           Prisma.sql`status IN (${Prisma.join(DUE_MATCH_STATUSES)})`,
           Prisma.sql`home_club_id IS NOT NULL`,

@@ -149,12 +149,14 @@ export class TrainingService {
       throw new BadRequestException('Chọn đúng 6 bài tập và ít nhất 1 cầu thủ, không lặp cầu thủ');
     }
     return this.prisma.$transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
-      const club = await this.ownedClub(tx, userId, clubId);
-      const initial = await tx.server_timeline.findUnique({ where: { world_id: club.world_id } });
+      // Pre-read ownership to resolve worldId before locking in canonical order: seasons -> server_timeline -> clubs -> players
+      const preClub = await this.ownedClub(tx, userId, clubId);
+      const initial = await tx.server_timeline.findUnique({ where: { world_id: preClub.world_id } });
       if (!initial) throw new BadRequestException('Thế giới chưa có mùa giải đang hoạt động');
       await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${initial.season_id} FOR UPDATE`;
-      await tx.$queryRaw`SELECT id FROM server_timeline WHERE world_id = ${club.world_id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM server_timeline WHERE world_id = ${preClub.world_id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
+      const club = await this.ownedClub(tx, userId, clubId);
       const timeline = await tx.server_timeline.findUnique({ where: { world_id: club.world_id }, include: { seasons: true } });
       if (timeline.season_id !== initial.season_id) throw new ConflictException('Mùa giải vừa thay đổi. Vui lòng tải lại.');
       if (timeline.seasons.status !== 'ACTIVE' || timeline.seasons.world_id !== club.world_id) {
@@ -222,7 +224,7 @@ export class TrainingService {
               const nextOvr = calculateDynamicOvr({ ...attributes, [gain.attribute]: gain.to }, weights);
               if (nextOvr > player.potential) continue;
               attributes[gain.attribute] = gain.to;
-              ovr = nextOvr;
+              ovr = Math.max(ovr, nextOvr);
               gains.push(gain);
             }
           }

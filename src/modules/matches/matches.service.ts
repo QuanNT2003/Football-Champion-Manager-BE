@@ -1,10 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import { MatchSimulatorService } from './match-simulator.service';
 import { formatKickoffTime } from '@/common/match-schedule';
 import { singleMatchWinner } from './match-result.rules';
 import { matchScorers, publicEngineLineup, scorerEventsQuery } from './match-report';
 import { EngineTeam, EngineTeamResult } from './match-engine';
+import { parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 
 @Injectable()
 export class MatchesService {
@@ -21,20 +22,21 @@ export class MatchesService {
     seasonDay?: number,
     status?: string,
   ) {
-    const p = Math.max(1, Number(page) || 1);
-    const l = Math.max(1, Number(limit) || 20);
+    const p = Math.max(1, Math.trunc(Number(page) || 1));
+    const l = Math.min(100, Math.max(1, Math.trunc(Number(limit) || 20)));
     const skip = (p - 1) * l;
     const where: any = {};
 
-    if (clubId) {
-      const cId = BigInt(clubId);
-      where.OR = [{ home_club_id: cId }, { away_club_id: cId }];
+    const parsedClubId = parseOptionalPositiveBigInt(clubId, 'ID CLB');
+    if (parsedClubId) {
+      where.OR = [{ home_club_id: parsedClubId }, { away_club_id: parsedClubId }];
     }
-    if (seasonId) {
-      where.season_id = BigInt(seasonId);
+    const parsedSeasonId = parseOptionalPositiveBigInt(seasonId, 'ID mùa giải');
+    if (parsedSeasonId) {
+      where.season_id = parsedSeasonId;
     }
     if (seasonDay) {
-      where.season_day = Number(seasonDay);
+      where.season_day = Math.trunc(Number(seasonDay));
     }
     if (status) {
       where.status = status;
@@ -267,6 +269,40 @@ export class MatchesService {
   }
 
   async simulate(matchId: bigint) {
+    const match = await this.prisma.matches.findUnique({
+      where: { id: matchId },
+      select: { status: true, season_id: true, season_day: true, kickoff_time: true },
+    });
+    if (!match) throw new NotFoundException('Trận đấu không tồn tại');
+    if (match.status === 'FINISHED' || match.status === 'COMPLETED') {
+      return this.simulator.simulateMatch(matchId);
+    }
+    if (!match.season_id) {
+      throw new BadRequestException('Trận đấu chưa thuộc một mùa giải đang hoạt động');
+    }
+
+    const season = await this.prisma.seasons.findUnique({
+      where: { id: match.season_id },
+      select: { current_day: true, status: true },
+    });
+    if (!season || season.status !== 'ACTIVE') {
+      throw new BadRequestException('Mùa giải của trận đấu không còn hoạt động');
+    }
+    if (match.season_day > season.current_day) {
+      throw new BadRequestException('Chưa đến ngày thi đấu được lên lịch');
+    }
+
+    if (match.season_day === season.current_day) {
+      const kickoff = `${formatKickoffTime(match.kickoff_time, '20:00')}:00`;
+      const now = new Date();
+      const currentUtcTime = [now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds()]
+        .map((part) => String(part).padStart(2, '0'))
+        .join(':');
+      if (kickoff > currentUtcTime) {
+        throw new BadRequestException('Chưa đến giờ bóng lăn được lên lịch');
+      }
+    }
+
     return this.simulator.simulateMatch(matchId);
   }
 }

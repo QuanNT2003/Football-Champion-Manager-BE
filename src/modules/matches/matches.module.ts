@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { AuthModule } from '../auth/auth.module';
 import { MatchesService } from './matches.service';
 import { MatchesController } from './matches.controller';
 import { MatchSimulatorService } from './match-simulator.service';
@@ -8,6 +9,7 @@ import { MatchResultService } from './match-result.service';
 import { MatchAutoSchedulerService } from './match-auto-scheduler.service';
 
 @Module({
+  imports: [AuthModule],
   controllers: [MatchesController],
   providers: [MatchesService, MatchSimulatorService, MatchLineupService, MatchResultService, MatchesGateway, MatchAutoSchedulerService],
   exports: [MatchesService, MatchSimulatorService],

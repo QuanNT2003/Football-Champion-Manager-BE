@@ -11,7 +11,7 @@ export class WeeklyFinanceScheduler implements OnApplicationBootstrap {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async onApplicationBootstrap() { await this.process(); }
+  onApplicationBootstrap() { void this.process(); }
 
   // A persisted calendar cursor makes startup/retry and multiple workers safe.
   @Cron(CronExpression.EVERY_MINUTE, { timeZone: FINANCE_TIME_ZONE })

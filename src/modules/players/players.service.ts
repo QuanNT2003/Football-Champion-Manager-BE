@@ -1,6 +1,8 @@
 import { matchSquadType, nextClubMatch } from './discipline-scope';
 import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
+import { parseBoundedInt, parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
+import { squadAgeLimit } from './squad-eligibility';
 import { playerAvailability, playerAvailabilityInclude } from './player-availability';
 import { mergePlayerStatistics } from './player-statistics';
 import { loadYellowCards, yellowCardMatchScopes } from './player-yellow-cards';
@@ -74,25 +76,34 @@ export class PlayersService {
     clubId?: string,
     nationalityId?: string,
     squadType?: string,
+    worldId?: bigint,
   ) {
-    const p = Math.max(1, Number(page) || 1);
-    const l = Math.max(1, Number(limit) || 20);
+    const p = parseBoundedInt(page, 1, 1, 10_000);
+    const l = parseBoundedInt(limit, 20, 1, 100);
     const skip = (p - 1) * l;
     const where: any = {};
 
+    if (worldId) {
+      where.world_id = worldId;
+    }
     if (search) {
       where.OR = [
         { first_name: { contains: search } },
         { last_name: { contains: search } },
       ];
     }
-    if (clubId) {
-      where.current_club_id = BigInt(clubId);
+    const parsedClubId = parseOptionalPositiveBigInt(clubId, 'ID CLB');
+    if (parsedClubId) {
+      where.current_club_id = parsedClubId;
     }
-    if (nationalityId) {
-      where.nationality_id = BigInt(nationalityId);
+    const parsedNatId = parseOptionalPositiveBigInt(nationalityId, 'ID quốc tịch');
+    if (parsedNatId) {
+      where.nationality_id = parsedNatId;
     }
     if (squadType) {
+      if (!['FIRST_TEAM', 'RESERVES', 'YOUTH_U19', 'YOUTH_U21'].includes(squadType)) {
+        throw new BadRequestException('Loại đội hình (squadType) không hợp lệ');
+      }
       where.squad_type = squadType;
     }
 
@@ -395,7 +406,7 @@ export class PlayersService {
     if (player.player_attribute_history && player.player_attribute_history.length > 0) {
       player.player_attribute_history.forEach((h, idx) => {
         qualityProgress.push({
-          age: (player.age || 20) - idx,
+          age: Math.max(14, (player.age || 20) - idx),
           season: `Lần ${idx + 1}`,
           quality: h.new_value,
         });
@@ -403,9 +414,10 @@ export class PlayersService {
     }
 
     // --- TAB 2: CURRENT SEASON MATCHES (100% PURE DB) ---
-    const matchesList = (player.match_players || []).map((mp, index) => {
+    const matchesList = (player.match_players || []).map((mp: any, index) => {
       const m = mp.matches;
-      const isHome = m?.home_club_id === player.current_club_id;
+      const playedClubId = mp.match_lineups?.club_id ?? player.current_club_id;
+      const isHome = m?.home_club_id === playedClubId;
       const opponentClub = isHome
         ? m?.clubs_matches_away_club_idToclubs
         : m?.clubs_matches_home_club_idToclubs;
@@ -473,10 +485,6 @@ export class PlayersService {
     const currentSeasonNumber = timeline?.season_number || 1;
 
     // --- TAB 4: TRANSFERS HISTORY (100% PURE DB) ---
-    const allSeasons = await this.prisma.seasons.findMany({
-      orderBy: { season_number: 'asc' },
-    });
-
     const formatTransferFee = (fee: any) => {
       const num = Number(fee || 0);
       if (num <= 0) return 'Miễn phí';
@@ -675,6 +683,7 @@ export class PlayersService {
       } : null,
       status: {
         ...availability,
+        ...(canViewConfidential ? {} : { active_injuries: [], injury_days_remaining: 0 }),
         condition: player.player_status?.condition,
         fitness: player.player_status?.fitness,
         form: player.player_status?.form,
@@ -758,6 +767,9 @@ export class PlayersService {
   async getClubSquad(clubId: bigint, squadType?: string) {
     const where: any = { current_club_id: clubId };
     if (squadType) {
+      if (!['FIRST_TEAM', 'RESERVES', 'YOUTH_U19', 'YOUTH_U21'].includes(squadType)) {
+        throw new BadRequestException('Loại đội hình (squadType) không hợp lệ');
+      }
       where.squad_type = squadType;
     }
 
@@ -828,8 +840,8 @@ export class PlayersService {
     playerId: bigint,
     isTransferListed: boolean,
     isLoanListed: boolean,
-    askingPrice?: number,
-    userClubId?: bigint,
+    askingPrice: number | undefined,
+    userClubId: bigint,
   ) {
     const player = await this.prisma.players.findUnique({
       where: { id: playerId },
@@ -839,7 +851,7 @@ export class PlayersService {
       throw new NotFoundException('Không tìm thấy cầu thủ');
     }
 
-    if (userClubId && player.current_club_id && player.current_club_id !== userClubId) {
+    if (!player.current_club_id || player.current_club_id !== userClubId) {
       throw new ForbiddenException('Bạn chỉ có quyền niêm yết chuyển nhượng cầu thủ thuộc CLB của mình');
     }
 
@@ -886,8 +898,8 @@ export class PlayersService {
   async updatePlayerSquad(
     playerId: bigint,
     targetSquadType: 'FIRST_TEAM' | 'YOUTH_U21' | 'RESERVES' | 'YOUTH_U19',
-    desiredSquadNumber?: number,
-    userClubId?: bigint,
+    desiredSquadNumber: number | undefined,
+    userClubId: bigint,
   ) {
     const initial = await this.prisma.players.findUnique({
       where: { id: playerId },
@@ -902,8 +914,12 @@ export class PlayersService {
       throw new BadRequestException('Cầu thủ tự do không thuộc biên chế CLB nào');
     }
 
-    if (userClubId && initial.current_club_id !== userClubId) {
+    if (initial.current_club_id !== userClubId) {
       throw new ForbiddenException('Bạn chỉ có quyền điều chuyển cầu thủ thuộc CLB của mình');
+    }
+
+    if (targetSquadType === 'RESERVES') {
+      throw new BadRequestException('Hệ thống chỉ hỗ trợ điều chuyển giữa Đội Một và Đội Trẻ');
     }
 
     const clubId = initial.current_club_id;
@@ -927,6 +943,13 @@ export class PlayersService {
       const previousSquadType = player.squad_type;
       const previousGroup = squadCapacityGroup(previousSquadType);
       const targetGroup = squadCapacityGroup(targetSquadType);
+
+      const ageLimit = squadAgeLimit(targetSquadType);
+      if (ageLimit != null && typeof player.age === 'number' && player.age > ageLimit) {
+        throw new BadRequestException(
+          `Cầu thủ ${player.age} tuổi vượt quá giới hạn độ tuổi (${ageLimit}) của ${targetSquadType}`,
+        );
+      }
 
       if (previousGroup !== targetGroup) {
         const capacity = await getClubSquadCapacity(tx, clubId, playerId);

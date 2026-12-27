@@ -1,6 +1,8 @@
 import { paySeasonPrize } from '../finances/season-finances';
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
+import { singleMatchWinner } from '../matches/match-result.rules';
+import { isStrictFinalRoundOrStage } from './season-trophies.service';
 
 export interface ContinentalPrizeConfig {
   champion: number;
@@ -129,6 +131,7 @@ export class ContinentalCoefficientService {
       include: {
         competition_seasons: { select: { competition_id: true } },
         competition_stages: { select: { name: true, stage_type: true } },
+        stage_rounds: { select: { name: true, round_no: true } },
         clubs_matches_home_club_idToclubs: { select: { id: true, country_id: true } },
         clubs_matches_away_club_idToclubs: { select: { id: true, country_id: true } },
       },
@@ -186,9 +189,8 @@ export class ContinentalCoefficientService {
         else if (homeScore === awayScore) item.totalMatchPoints += 1.0;
       }
 
-      // Điểm thưởng vượt qua các vòng Knockout (vào Tứ kết/Bán kết/Chung kết)
-      const stageName = (m.competition_stages?.name || '').toLowerCase();
-      if (stageName.includes('chung kết') || stageName.includes('final')) {
+      // Điểm thưởng chỉ trao cho trận Chung kết thực thụ (không phải Tứ kết/Bán kết)
+      if (isStrictFinalRoundOrStage(m.stage_rounds?.name, m.competition_stages?.name)) {
         if (homeCountryId && result.has(homeCountryId)) result.get(homeCountryId)!.bonusPoints += 1.0;
         if (awayCountryId && result.has(awayCountryId)) result.get(awayCountryId)!.bonusPoints += 1.0;
       }
@@ -213,13 +215,23 @@ export class ContinentalCoefficientService {
     topCountriesByConfed: Record<string, Array<{ countryName: string; rank: number; previousRank: number; points: number }>>;
   }> {
     const seasonCoeffMap = await this.calculateSeasonCountryCoefficients(completedSeasonId);
+    const completedSeason = await this.prisma.seasons.findUnique({
+      where: { id: completedSeasonId },
+      select: { end_date: true },
+    });
+    const rawDate = completedSeason?.end_date ? new Date(completedSeason.end_date) : new Date();
+    const rankingDate = new Date(Date.UTC(rawDate.getUTCFullYear(), rawDate.getUTCMonth(), rawDate.getUTCDate()));
 
-    // Lấy toàn bộ quốc gia kèm liên đoàn châu lục
+    // Lấy toàn bộ quốc gia kèm liên đoàn châu lục (baseline trước ngày snapshot hiện tại để retry luôn idempotent)
     const allCountries = await this.prisma.countries.findMany({
       include: {
         confederations_countries_confederation_idToconfederations: true,
         country_rankings: {
-          where: { world_id: worldId, ranking_type: 'LEAGUE_COEFFICIENT' },
+          where: {
+            world_id: worldId,
+            ranking_type: 'LEAGUE_COEFFICIENT',
+            ranking_date: { lt: rankingDate },
+          },
           orderBy: { ranking_date: 'desc' },
           take: 1,
         },
@@ -267,7 +279,16 @@ export class ContinentalCoefficientService {
 
     let updatedCountriesCount = 0;
     const topCountriesByConfed: Record<string, any[]> = {};
-    const rankingDate = new Date();
+    const rowsToInsert: Array<{
+      world_id: bigint;
+      country_id: bigint;
+      ranking_type: 'LEAGUE_COEFFICIENT';
+      ranking_date: Date;
+      rank: number;
+      previous_rank: number;
+      points: number;
+      coefficient: number;
+    }> = [];
 
     for (const [confedCode, countryList] of byConfed.entries()) {
       // Sắp xếp các quốc gia trong liên đoàn theo điểm hệ số mới giảm dần
@@ -279,18 +300,15 @@ export class ContinentalCoefficientService {
         const item = countryList[r];
         const newRank = r + 1;
 
-        // Lưu snapshot mới vào country_rankings
-        await this.prisma.country_rankings.create({
-          data: {
-            world_id: worldId,
-            country_id: item.countryId,
-            ranking_type: 'LEAGUE_COEFFICIENT',
-            ranking_date: rankingDate,
-            rank: newRank,
-            previous_rank: item.oldRank,
-            points: item.newPoints,
-            coefficient: Number((item.newPoints / 10).toFixed(4)),
-          },
+        rowsToInsert.push({
+          world_id: worldId,
+          country_id: item.countryId,
+          ranking_type: 'LEAGUE_COEFFICIENT',
+          ranking_date: rankingDate,
+          rank: newRank,
+          previous_rank: item.oldRank,
+          points: item.newPoints,
+          coefficient: Number((item.newPoints / 10).toFixed(4)),
         });
 
         updatedCountriesCount++;
@@ -306,6 +324,20 @@ export class ContinentalCoefficientService {
       }
     }
 
+    // Ghi snapshot nguyên tử & idempotent cho ngày kết thúc mùa
+    await this.prisma.$transaction(async (tx) => {
+      await tx.country_rankings.deleteMany({
+        where: {
+          world_id: worldId,
+          ranking_type: 'LEAGUE_COEFFICIENT',
+          ranking_date: rankingDate,
+        },
+      });
+      if (rowsToInsert.length > 0) {
+        await tx.country_rankings.createMany({ data: rowsToInsert });
+      }
+    });
+
     this.logger.log(`✅ [updateCountryRankingsForNewSeason] Đã xếp hạng lại thành công ${updatedCountriesCount} quốc gia theo hệ số mới.`);
 
     return {
@@ -317,9 +349,13 @@ export class ContinentalCoefficientService {
   /**
    * Tra cứu hệ số nhân tiền thưởng giải VĐQG mùa mới (Prize Multiplier) dựa trên thứ hạng quốc gia
    */
-  async getCountryPrizeMultiplier(countryId: bigint): Promise<number> {
+  async getCountryPrizeMultiplier(countryId: bigint, worldId: bigint): Promise<number> {
     const latestRank = await this.prisma.country_rankings.findFirst({
-      where: { country_id: countryId, ranking_type: 'LEAGUE_COEFFICIENT' },
+      where: {
+        country_id: countryId,
+        ranking_type: 'LEAGUE_COEFFICIENT',
+        world_id: worldId,
+      },
       orderBy: { ranking_date: 'desc' },
       select: { rank: true },
     });
@@ -339,7 +375,8 @@ export class ContinentalCoefficientService {
   }
 
   /**
-   * Trao tiền thưởng Cúp Châu Lục CỐ ĐỊNH 100% cho các CLB tham dự (Không phân biệt quốc gia)
+   * Trao tiền thưởng Cúp Châu Lục CỐ ĐỊNH 100% cho các CLB tham dự (Không phân biệt quốc gia).
+   * Xác định Quán quân / Á quân / Bán kết / Tứ kết / Vòng 16 từ vòng KNOCKOUT thay vì standings vòng bảng.
    */
   async distributeContinentalFixedPrizes(completedSeason: any): Promise<{
     totalContinentalPrizes: number;
@@ -347,6 +384,9 @@ export class ContinentalCoefficientService {
   }> {
     let totalContinentalPrizes = 0;
     let clubsRewardedCount = 0;
+
+    const currency = await this.prisma.currencies.findUnique({ where: { code: 'CASH' } });
+    if (!currency) throw new Error('CASH currency is not configured');
 
     const prizeConfigs = this.getContinentalFixedPrizeConfig();
 
@@ -360,44 +400,110 @@ export class ContinentalCoefficientService {
         competition_stages: {
           include: {
             stage_standings: {
-              include: { clubs: true },
-              orderBy: [{ points: 'desc' }, { goal_difference: 'desc' }],
+              select: { club_id: true },
             },
           },
         },
       },
     });
 
+    const classifyKnockoutRoundTier = (roundNameRaw?: string | null): { rank: number; prizeKey: keyof ContinentalPrizeConfig } => {
+      const name = (roundNameRaw || '').toLowerCase();
+      if (isStrictFinalRoundOrStage(roundNameRaw)) return { rank: 2, prizeKey: 'runnerUp' };
+      if (name.includes('semi') || name.includes('bán kết')) return { rank: 4, prizeKey: 'semiFinal' };
+      if (name.includes('quarter') || name.includes('tứ kết')) return { rank: 8, prizeKey: 'quarterFinal' };
+      if (name.includes('16') || name.includes('1/8') || name.includes('vòng 1/8')) return { rank: 16, prizeKey: 'round16' };
+      return { rank: 16, prizeKey: 'round16' };
+    };
+
     for (const cs of continentalCompSeasons) {
       const compIdStr = cs.competition_id.toString();
       const cfg = prizeConfigs[compIdStr] || prizeConfigs['8'];
 
-      for (const stage of cs.competition_stages) {
-        const standings = stage.stage_standings || [];
-        for (let i = 0; i < standings.length; i++) {
-          const s = standings[i];
-          const rank = i + 1;
-          let prize = 0;
+      // Map<clubIdStr, { clubId, rank, prize, label }> — chỉ giữ thành tích cao nhất (rank nhỏ nhất) mỗi CLB
+      const bestTierByClub = new Map<string, { clubId: bigint; rank: number; prize: number; label: string }>();
+      const upgradeClubTier = (clubId: bigint, rank: number, prize: number, label: string) => {
+        const key = clubId.toString();
+        const prev = bestTierByClub.get(key);
+        if (!prev || rank < prev.rank) {
+          bestTierByClub.set(key, { clubId, rank, prize, label });
+        }
+      };
 
-          // Thưởng thành tích vòng bảng / chung cuộc Cúp Châu Lục
-          if (rank === 1) prize = cfg.champion;
-          else if (rank === 2) prize = cfg.runnerUp;
-          else if (rank <= 4) prize = cfg.semiFinal;
-          else if (rank <= 8) prize = cfg.quarterFinal;
-          else if (rank <= 16) prize = cfg.round16;
-          else prize = cfg.groupWin;
-
-          if (prize > 0 && s.club_id) {
-            const currency = await this.prisma.currencies.findUnique({ where: { code: 'CASH' } });
-            if (!currency) throw new Error('CASH currency is not configured');
-            const paid = await paySeasonPrize(this.prisma, {
-              clubId: s.club_id, seasonId: completedSeason.id, seasonDay: completedSeason.total_days || 36,
-              competitionSeasonId: cs.id, amount: prize, rank, currencyId: currency.id, category: 'CONTINENTAL_CUP_PRIZE',
-              description: `Tiền thưởng ${cs.name} (Hạng ${rank}) - Mùa ${completedSeason.season_number}`,
-            });
-            if (paid) { totalContinentalPrizes += prize; clubsRewardedCount++; }
-
+      // 1. Ghi nhận tất cả CLB tham dự vòng bảng ở mức cơ sở (vòng bảng)
+      for (const stage of cs.competition_stages || []) {
+        for (const s of stage.stage_standings || []) {
+          if (s.club_id) {
+            upgradeClubTier(s.club_id, 32, cfg.groupWin, 'Vòng Bảng');
           }
+        }
+      }
+
+      // 2. Xác định thành tích thực tế từ các trận KNOCKOUT đã kết thúc
+      const knockoutStageIds = (cs.competition_stages || [])
+        .filter((st: any) => st.stage_type === 'KNOCKOUT')
+        .map((st: any) => st.id);
+
+      if (knockoutStageIds.length > 0) {
+        const koMatches = await this.prisma.matches.findMany({
+          where: {
+            competition_season_id: cs.id,
+            stage_id: { in: knockoutStageIds },
+            status: { in: ['FINISHED', 'COMPLETED'] },
+          },
+          include: {
+            stage_rounds: { select: { name: true, round_no: true } },
+          },
+        });
+
+        for (const m of koMatches) {
+          const rName = m.stage_rounds?.name || '';
+          const tier = classifyKnockoutRoundTier(rName);
+          if (isStrictFinalRoundOrStage(rName)) {
+            const winnerId = singleMatchWinner(m);
+            if (m.home_club_id) {
+              const isWinner = winnerId === m.home_club_id;
+              upgradeClubTier(
+                m.home_club_id,
+                isWinner ? 1 : 2,
+                isWinner ? cfg.champion : cfg.runnerUp,
+                isWinner ? 'Vô Địch' : 'Á Quân',
+              );
+            }
+            if (m.away_club_id) {
+              const isWinner = winnerId === m.away_club_id;
+              upgradeClubTier(
+                m.away_club_id,
+                isWinner ? 1 : 2,
+                isWinner ? cfg.champion : cfg.runnerUp,
+                isWinner ? 'Vô Địch' : 'Á Quân',
+              );
+            }
+          } else {
+            const roundLabel =
+              tier.rank === 4 ? 'Bán Kết' : tier.rank === 8 ? 'Tứ Kết' : 'Vòng 1/8';
+            if (m.home_club_id) upgradeClubTier(m.home_club_id, tier.rank, cfg[tier.prizeKey], roundLabel);
+            if (m.away_club_id) upgradeClubTier(m.away_club_id, tier.rank, cfg[tier.prizeKey], roundLabel);
+          }
+        }
+      }
+
+      for (const entry of bestTierByClub.values()) {
+        if (entry.prize <= 0) continue;
+        const paid = await paySeasonPrize(this.prisma, {
+          clubId: entry.clubId,
+          seasonId: completedSeason.id,
+          seasonDay: completedSeason.total_days || 36,
+          competitionSeasonId: cs.id,
+          amount: entry.prize,
+          rank: entry.rank,
+          currencyId: currency.id,
+          category: 'CONTINENTAL_CUP_PRIZE',
+          description: `Tiền thưởng ${cs.name} (${entry.label}) - Mùa ${completedSeason.season_number}`,
+        });
+        if (paid) {
+          totalContinentalPrizes += entry.prize;
+          clubsRewardedCount++;
         }
       }
     }

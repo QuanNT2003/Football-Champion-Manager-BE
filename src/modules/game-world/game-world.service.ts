@@ -10,6 +10,8 @@ import { StaffLicenseService } from '../staff-licenses/staff-license.service';
 @Injectable()
 export class GameWorldService implements OnApplicationBootstrap {
   private readonly logger = new Logger(GameWorldService.name);
+  private readonly advancingWorlds = new Set<string>();
+  private midnightRunning = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -24,7 +26,9 @@ export class GameWorldService implements OnApplicationBootstrap {
    */
   async onApplicationBootstrap() {
     this.logger.log('GameWorldService: Kiểm tra trạng thái tự động hóa Day 1...');
-    await this.checkAndTriggerDay1AutoGeneration(1n);
+    void this.checkAndTriggerDay1AutoGeneration(1n).catch((err) => {
+      this.logger.error('Lỗi khởi động tự động Day 1:', err);
+    });
   }
 
   /**
@@ -32,16 +36,22 @@ export class GameWorldService implements OnApplicationBootstrap {
    */
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT, { timeZone: GAME_TIME_ZONE })
   async handleAutomaticMidnightCycle() {
-    this.logger.log('Online Game Server: Tự động chạy chu kỳ chuyển ngày nửa đêm (Midnight Cycle)...');
-    const worlds = await this.prisma.seasons.findMany({
-      where: { status: 'ACTIVE' }, select: { world_id: true }, distinct: ['world_id'],
-    });
-    for (const { world_id } of worlds) {
-      try {
-        await this.advanceDay(world_id);
-      } catch (error) {
-        this.logger.error(`Không thể chuyển ngày cho thế giới ${world_id}`, error);
+    if (this.midnightRunning) return;
+    this.midnightRunning = true;
+    try {
+      this.logger.log('Online Game Server: Tự động chạy chu kỳ chuyển ngày nửa đêm (Midnight Cycle)...');
+      const worlds = await this.prisma.seasons.findMany({
+        where: { status: 'ACTIVE' }, select: { world_id: true }, distinct: ['world_id'],
+      });
+      for (const { world_id } of worlds) {
+        try {
+          await this.advanceDay(world_id);
+        } catch (error) {
+          this.logger.error(`Không thể chuyển ngày cho thế giới ${world_id}`, error);
+        }
       }
+    } finally {
+      this.midnightRunning = false;
     }
   }
 
@@ -143,151 +153,169 @@ export class GameWorldService implements OnApplicationBootstrap {
    * Khi hết Day 40 -> Tự động sang Season mới, Day 1 và tự động tạo giải đấu + lịch đấu!
    */
   async advanceDay(worldId: bigint = 1n) {
-    const season = await this.prisma.seasons.findFirst({
-      where: { world_id: worldId, status: 'ACTIVE' },
-    });
-
-    if (!season) {
-      return { message: 'Không có mùa giải đang hoạt động' };
+    const worldKey = worldId.toString();
+    if (this.advancingWorlds.has(worldKey)) {
+      throw new ConflictException('Thế giới này đang trong quá trình chuyển ngày, vui lòng thử lại sau');
     }
-
-    const nextDay = season.current_day + 1;
-    let seasonCompleted = false;
-    let newSeasonData: any = null;
-
-    if (nextDay > season.total_days) {
-      seasonCompleted = true;
-      const nextSeasonNumber = season.season_number + 1;
-      this.logger.log(
-        `🏁 Mùa ${season.season_number} đã kết thúc ${season.total_days} ngày! Bắt đầu chuyển giao sang Mùa ${nextSeasonNumber} Day 1...`,
-      );
-
-      // Chốt các đề nghị nhân sự tự do của ngày cuối mùa trước khi chuyển giao mùa mới
-      await this.prisma.$transaction(tx => this.freeAgentTransfers.settleDay(tx, worldId), {
-        timeout: 120000,
-        isolationLevel: 'ReadCommitted',
-      });
-
-      // 1. Chuyển giao mùa giải toàn diện:
-      // - Quét BXH thăng / xuống hạng Tier 1 -> 5
-      // - Phân bổ suất Cúp C1 / C2 Châu Lục
-      // - Tăng tuổi cầu thủ (+1 tuổi) & reset án phạt
-      // - Khởi tạo Mùa giải mới & sinh lịch thi đấu Day 1
-      const transitionResult = await this.competitionsService.processSeasonTransition({
-        worldId: worldId.toString(),
-        completedSeasonId: season.id.toString(),
-        newSeasonNumber: nextSeasonNumber,
-        agePlayers: true,
-        initializeNewSeason: true,
-      });
-
-      newSeasonData = transitionResult.nextSeason;
-      const nextSeason = await this.prisma.seasons.findFirst({ where: { world_id: worldId, status: 'ACTIVE' }, orderBy: { season_number: 'desc' } });
-      if (nextSeason) await this.prisma.$transaction(tx => settleDailyFinances(tx, worldId, nextSeason.id, nextSeason.current_day), { timeout: 120000, isolationLevel: 'ReadCommitted' });
-      this.logger.log(`🎉 [CHUYỂN GIAO MÙA THÀNH CÔNG] ${transitionResult.summary}`);
-    } else {
-      // Xác định thị trường chuyển nhượng: Mở vào Day 1 - 2 (đầu mùa) và Day 18 - 19 (giữa mùa)
-      const isTransferWindowOpen = (nextDay <= 2) || (nextDay >= 18 && nextDay <= 19);
-
-      // Tiếp tục ngày tiếp theo trong mùa hiện tại
-      await this.prisma.$transaction(async tx => {
-        const advanced = await tx.seasons.updateMany({
-          where: { id: season.id, current_day: season.current_day, status: 'ACTIVE' },
-          data: {
-            current_day: nextDay,
-            is_transfer_window_open: isTransferWindowOpen,
-          },
-        });
-        if (!advanced.count) throw new ConflictException('Ngày game đã được xử lý bởi một yêu cầu khác');
-        // Settle the ending day, including Day 2/19, before closing the window.
-        await this.freeAgentTransfers.settleDay(tx, worldId);
-        await tx.$executeRaw`
-        UPDATE server_timeline 
-        SET season_day = ${nextDay},
-            world_day = world_day + 1,
-            real_date = DATE_ADD(real_date, INTERVAL 1 DAY),
-            is_transfer_window_open = ${isTransferWindowOpen},
-            updated_at = UTC_TIMESTAMP()
-        WHERE world_id = ${worldId}
-        `;
-        await settleDailyFinances(tx, worldId, season.id, nextDay);
-      }, { timeout: 120000, isolationLevel: 'ReadCommitted' });
-
-      // Ở các ngày ngoài kỳ chuyển nhượng: Chỉ tự động hủy đề nghị CẦU THỦ chưa có kết quả (staff không phụ thuộc kỳ chuyển nhượng)
-      if (!isTransferWindowOpen) {
-        try {
-          await this.prisma.transfer_offers.updateMany({
-            where: { status: 'PENDING', players: { world_id: worldId } },
-            data: { status: 'CANCELLED' },
-          });
-        } catch (err) {
-          this.logger.warn('Lỗi khi tự động hủy các offer pending khi đóng cửa thị trường:', err);
-        }
-      }
-
-
-
-      // Tự động kiểm tra và tiến vòng Knockout Cúp Quốc Gia & Cúp Châu Lục cho ngày mới
-      try {
-        const progressRes = await this.competitionsService.progressKnockoutStages(season.id, nextDay);
-        if (progressRes.progressedCount > 0) {
-          this.logger.log(`🏆 [KNOCKOUT PROGRESS] Ngày ${nextDay}: Đã tự động sinh thêm ${progressRes.progressedCount} trận đấu Knockout cho các Cúp.`);
-        }
-      } catch (err) {
-        this.logger.error(`Lỗi khi tiến vòng Knockout Ngày ${nextDay}:`, err);
-      }
-
-      // Tự động kiểm tra và trao cúp tức thì cho các giải đấu vừa hạ màn trong ngày (Siêu cúp Day 3, Cúp QG, VĐQG...)
-      try {
-        const awardRes = await this.competitionsService.checkAndAwardCompletedCompetitions(season.id);
-        if (awardRes.awardedCount > 0) {
-          this.logger.log(`🏆 [TROPHIES AWARDED] Ngày ${nextDay}: Đã tự động trao cúp cho ${awardRes.awardedCount} giải đấu vừa khép lại!`);
-        }
-      } catch (err) {
-        this.logger.error(`Lỗi khi tự động trao cúp ngày ${nextDay}:`, err);
-      }
-    }
-
-    // Các tác vụ hồi phục & tài chính hàng ngày:
-    await this.prisma.$executeRaw`
-      UPDATE injuries 
-      SET days_remaining = GREATEST(0, days_remaining - 1)
-      WHERE days_remaining > 0
-    `;
-
-    await this.prisma.$executeRaw`
-      UPDATE player_status ps
-      SET ps.is_injured = 0
-      WHERE ps.is_injured = 1 AND NOT EXISTS (
-        SELECT 1 FROM injuries inj
-        WHERE inj.player_id = ps.player_id AND inj.days_remaining > 0
-          AND inj.status IN ('ACTIVE', 'RECOVERING')
-      )
-    `;
-
-    await this.prisma.$executeRaw`
-      UPDATE player_status 
-      SET \`condition\` = LEAST(100, \`condition\` + 10),
-          fitness = LEAST(100, fitness + 5)
-      WHERE is_injured = 0
-    `;
-
+    this.advancingWorlds.add(worldKey);
     try {
-      await this.staffLicenses.processDue(worldId);
-    } catch (error) {
-      this.logger.error('Không thể hoàn tất khóa tập huấn nhân sự. Sẽ thử lại ở lần chuyển ngày hoặc khi mở màn staff.', error);
-    }
+      const season = await this.prisma.seasons.findFirst({
+        where: { world_id: worldId, status: 'ACTIVE' },
+        orderBy: { season_number: 'desc' },
+      });
 
-    return {
-      message: seasonCompleted
-        ? `Mùa giải ${season.season_number} đã hoàn tất! Đã tự động tạo Mùa ${newSeasonData?.seasonNumber} và sinh toàn bộ giải đấu, lịch thi đấu Day 1!`
-        : `Đã chuyển sang Ngày ${nextDay} / ${season.total_days} của Mùa ${season.season_number}`,
-      current_day: seasonCompleted ? 1 : nextDay,
-      season_number: seasonCompleted ? newSeasonData?.seasonNumber : season.season_number,
-      season_completed: seasonCompleted,
-      auto_generated_fixtures: seasonCompleted,
-      daily_grant: 25000,
-      stamina_recovered: true,
-    };
+      if (!season) {
+        return { message: 'Không có mùa giải đang hoạt động' };
+      }
+
+      const nextDay = season.current_day + 1;
+      let seasonCompleted = false;
+      let newSeasonData: any = null;
+
+      if (nextDay > season.total_days) {
+        seasonCompleted = true;
+        const nextSeasonNumber = season.season_number + 1;
+        this.logger.log(
+          `🏁 Mùa ${season.season_number} đã kết thúc ${season.total_days} ngày! Bắt đầu chuyển giao sang Mùa ${nextSeasonNumber} Day 1...`,
+        );
+
+        // Chốt các đề nghị nhân sự tự do của ngày cuối mùa trước khi chuyển giao mùa mới
+        await this.prisma.$transaction(tx => this.freeAgentTransfers.settleDay(tx, worldId), {
+          timeout: 120000,
+          isolationLevel: 'ReadCommitted',
+        });
+
+        // 1. Chuyển giao mùa giải toàn diện:
+        // - Quét BXH thăng / xuống hạng Tier 1 -> 5
+        // - Phân bổ suất Cúp C1 / C2 Châu Lục
+        // - Tăng tuổi cầu thủ (+1 tuổi) & reset án phạt
+        // - Khởi tạo Mùa giải mới & sinh lịch thi đấu Day 1
+        const transitionResult = await this.competitionsService.processSeasonTransition({
+          worldId: worldId.toString(),
+          completedSeasonId: season.id.toString(),
+          newSeasonNumber: nextSeasonNumber,
+          agePlayers: true,
+          initializeNewSeason: true,
+        });
+
+        newSeasonData = transitionResult.nextSeason;
+        const nextSeason = await this.prisma.seasons.findFirst({ where: { world_id: worldId, status: 'ACTIVE' }, orderBy: { season_number: 'desc' } });
+        if (nextSeason) await this.prisma.$transaction(tx => settleDailyFinances(tx, worldId, nextSeason.id, nextSeason.current_day), { timeout: 120000, isolationLevel: 'ReadCommitted' });
+        this.logger.log(`🎉 [CHUYỂN GIAO MÙA THÀNH CÔNG] ${transitionResult.summary}`);
+      } else {
+        // Xác định thị trường chuyển nhượng: Mở vào Day 1 - 2 (đầu mùa) và Day 18 - 19 (giữa mùa)
+        const isTransferWindowOpen = (nextDay <= 2) || (nextDay >= 18 && nextDay <= 19);
+
+        // Tiếp tục ngày tiếp theo trong mùa hiện tại
+        await this.prisma.$transaction(async tx => {
+          const advanced = await tx.seasons.updateMany({
+            where: { id: season.id, current_day: season.current_day, status: 'ACTIVE' },
+            data: {
+              current_day: nextDay,
+              is_transfer_window_open: isTransferWindowOpen,
+            },
+          });
+          if (!advanced.count) throw new ConflictException('Ngày game đã được xử lý bởi một yêu cầu khác');
+          // Settle the ending day, including Day 2/19, before closing the window.
+          await this.freeAgentTransfers.settleDay(tx, worldId);
+          await tx.$executeRaw`
+          UPDATE server_timeline 
+          SET season_day = ${nextDay},
+              world_day = world_day + 1,
+              real_date = DATE_ADD(real_date, INTERVAL 1 DAY),
+              is_transfer_window_open = ${isTransferWindowOpen},
+              updated_at = UTC_TIMESTAMP()
+          WHERE world_id = ${worldId}
+          `;
+          await settleDailyFinances(tx, worldId, season.id, nextDay);
+        }, { timeout: 120000, isolationLevel: 'ReadCommitted' });
+
+        // Ở các ngày ngoài kỳ chuyển nhượng: Chỉ tự động hủy đề nghị CẦU THỦ chưa có kết quả (staff không phụ thuộc kỳ chuyển nhượng)
+        if (!isTransferWindowOpen) {
+          try {
+            await this.prisma.transfer_offers.updateMany({
+              where: { status: 'PENDING', players: { world_id: worldId } },
+              data: { status: 'CANCELLED' },
+            });
+          } catch (err) {
+            this.logger.warn('Lỗi khi tự động hủy các offer pending khi đóng cửa thị trường:', err);
+          }
+        }
+
+        // Tự động kiểm tra và tiến vòng Knockout Cúp Quốc Gia & Cúp Châu Lục cho ngày mới
+        try {
+          const progressRes = await this.competitionsService.progressKnockoutStages(season.id, nextDay);
+          if (progressRes.progressedCount > 0) {
+            this.logger.log(`🏆 [KNOCKOUT PROGRESS] Ngày ${nextDay}: Đã tự động sinh thêm ${progressRes.progressedCount} trận đấu Knockout cho các Cúp.`);
+          }
+        } catch (err) {
+          this.logger.error(`Lỗi khi tiến vòng Knockout Ngày ${nextDay}:`, err);
+        }
+
+        // Tự động kiểm tra và trao cúp tức thì cho các giải đấu vừa hạ màn trong ngày (Siêu cúp Day 3, Cúp QG, VĐQG...)
+        try {
+          const awardRes = await this.competitionsService.checkAndAwardCompletedCompetitions(season.id);
+          if (awardRes.awardedCount > 0) {
+            this.logger.log(`🏆 [TROPHIES AWARDED] Ngày ${nextDay}: Đã tự động trao cúp cho ${awardRes.awardedCount} giải đấu vừa khép lại!`);
+          }
+        } catch (err) {
+          this.logger.error(`Lỗi khi tự động trao cúp ngày ${nextDay}:`, err);
+        }
+      }
+
+      // Các tác vụ hồi phục chấn thương & thể lực hàng ngày (được giới hạn đúng world_id):
+      await this.prisma.$executeRaw`
+        UPDATE injuries inj
+        INNER JOIN players p ON p.id = inj.player_id
+        SET inj.status = CASE WHEN inj.days_remaining <= 1 THEN 'HEALED' ELSE inj.status END,
+            inj.actual_return_date = CASE WHEN inj.days_remaining <= 1 THEN UTC_DATE() ELSE inj.actual_return_date END,
+            inj.days_remaining = GREATEST(0, inj.days_remaining - 1)
+        WHERE p.world_id = ${worldId}
+          AND inj.days_remaining > 0
+          AND inj.status IN ('ACTIVE', 'RECOVERING')
+      `;
+
+      await this.prisma.$executeRaw`
+        UPDATE player_status ps
+        INNER JOIN players p ON p.id = ps.player_id
+        SET ps.is_injured = 0
+        WHERE p.world_id = ${worldId}
+          AND ps.is_injured = 1
+          AND NOT EXISTS (
+            SELECT 1 FROM injuries inj
+            WHERE inj.player_id = ps.player_id AND inj.days_remaining > 0
+              AND inj.status IN ('ACTIVE', 'RECOVERING')
+          )
+      `;
+
+      await this.prisma.$executeRaw`
+        UPDATE player_status ps
+        INNER JOIN players p ON p.id = ps.player_id
+        SET ps.\`condition\` = LEAST(100, ps.\`condition\` + 10),
+            ps.fitness = LEAST(100, ps.fitness + 5)
+        WHERE p.world_id = ${worldId}
+          AND ps.is_injured = 0
+      `;
+
+      try {
+        await this.staffLicenses.processDue(worldId);
+      } catch (error) {
+        this.logger.error('Không thể hoàn tất khóa tập huấn nhân sự. Sẽ thử lại ở lần chuyển ngày hoặc khi mở màn staff.', error);
+      }
+
+      return {
+        message: seasonCompleted
+          ? `Mùa giải ${season.season_number} đã hoàn tất! Đã tự động tạo Mùa ${newSeasonData?.seasonNumber} và sinh toàn bộ giải đấu, lịch thi đấu Day 1!`
+          : `Đã chuyển sang Ngày ${nextDay} / ${season.total_days} của Mùa ${season.season_number}`,
+        current_day: seasonCompleted ? 1 : nextDay,
+        season_number: seasonCompleted ? newSeasonData?.seasonNumber : season.season_number,
+        season_completed: seasonCompleted,
+        auto_generated_fixtures: seasonCompleted,
+        daily_grant: 25000,
+        stamina_recovered: true,
+      };
+    } finally {
+      this.advancingWorlds.delete(worldKey);
+    }
   }
 }

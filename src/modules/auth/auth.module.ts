@@ -14,7 +14,7 @@ import { GoogleAuthService, GoogleTokenVerifier } from './google-auth.service';
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: (configService: ConfigService) => ({
-        secret: configService.get<string>('JWT_SECRET') || 'qkaito_football_champion_secret_jwt_key_2026',
+        secret: configService.getOrThrow<string>('JWT_SECRET'),
         signOptions: {
           expiresIn: configService.get<string>('JWT_EXPIRATION') || '7d',
         },

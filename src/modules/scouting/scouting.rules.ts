@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PLAYER_ATTR_COL_MAP } from '../transfers/transfers.service';
+import { parsePositiveBigInt } from '../../common/pipes/parse-bigint.pipe';
 
 export const REPORT_ACCESS_MS = 72 * 60 * 60 * 1000;
 export interface ScoutingFilters {
@@ -36,7 +37,13 @@ export function normalizeFilters(value: unknown): ScoutingFilters {
     if (typeof raw[key] !== 'string' || raw[key].length > 100) throw new BadRequestException('Bộ lọc không hợp lệ');
     out[key] = raw[key].trim();
   }
-  if (out.nationalityId && !/^[1-9]\d*$/.test(out.nationalityId)) throw new BadRequestException('Quốc tịch không hợp lệ');
+  if (out.nationalityId) {
+    try {
+      out.nationalityId = parsePositiveBigInt(out.nationalityId, 'Quốc tịch').toString();
+    } catch {
+      throw new BadRequestException('Quốc tịch không hợp lệ');
+    }
+  }
   if (raw.styleId != null) {
     if (typeof raw.styleId !== 'number' || !Number.isSafeInteger(raw.styleId) || raw.styleId < 1 || raw.styleId > 4294967295) throw new BadRequestException('Phong cách cầu thủ không hợp lệ');
     out.styleId = raw.styleId;
@@ -74,7 +81,12 @@ export function searchScope(worldId: bigint, clubId: bigint, filters: ScoutingFi
   if (filters.status === 'TRANSFER') AND.push({ player_status: { is_transfer_listed: true } });
   if (filters.status === 'UNLISTED') AND.push({ current_club_id: { not: null }, NOT: { OR: [{ player_status: { is_transfer_listed: true } }, { player_status: { is_loan_listed: true } }] } });
   if (filters.search) AND.push({ OR: [{ first_name: { contains: filters.search } }, { last_name: { contains: filters.search } }, { countries_players_nationality_idTocountries: { name: { contains: filters.search } } }] });
-  const groups = { DEF: ['CB', 'LB', 'RB', 'LWB', 'RWB', 'SW'], MID: ['CM', 'CDM', 'CAM', 'LM', 'RM'], ATT: ['ST', 'CF', 'LW', 'RW'], FWD: ['ST', 'CF', 'LW', 'RW'] };
+  const groups = {
+    DEF: ['CB', 'LB', 'RB', 'LWB', 'RWB', 'SW'],
+    MID: ['CM', 'CDM', 'DM', 'CAM', 'AM', 'LAM', 'RAM', 'LM', 'RM'],
+    ATT: ['ST', 'CF', 'SS', 'LW', 'RW'],
+    FWD: ['ST', 'CF', 'SS', 'LW', 'RW'],
+  };
   if (filters.position && filters.position !== 'ALL') AND.push({ player_positions: { some: { positions: { code: { in: groups[filters.position] ?? [filters.position] } } } } });
   return { world_id: worldId, ...(filters.nationalityId ? { nationality_id: BigInt(filters.nationalityId) } : {}), AND };
 }
