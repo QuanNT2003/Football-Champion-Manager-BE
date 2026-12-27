@@ -6,6 +6,11 @@ import {
   getNextAvailableSquadNumber,
   resolveIncomingSquad,
 } from '../players/squad-limits';
+import {
+  calculateStaffWageValuation,
+  evaluatePlayerWageFromDb,
+  evaluateStaffWageFromDb,
+} from '@/common/wage-valuation';
 
 @Injectable()
 export class FreeAgentTransfersService {
@@ -39,6 +44,7 @@ export class FreeAgentTransfersService {
       const player = await tx.players.findUnique({ where: { id } });
       if (!player || player.current_club_id !== null) continue;
       if (await tx.player_contracts.findFirst({ where: { player_id: id, status: 'ACTIVE' } })) continue;
+      const playerWage = await evaluatePlayerWageFromDb(tx, id, { isFreeAgent: true });
       const offers = await tx.transfer_offers.findMany({
         where: {
           player_id: id, status: 'PENDING', to_club_id: null, is_loan: false,
@@ -51,7 +57,13 @@ export class FreeAgentTransfersService {
           { created_at: 'asc' }, { id: 'asc' },
         ],
       });
+      const rejectedLowWageOfferIds: bigint[] = [];
+      let signedOfferId: bigint | null = null;
       for (const offer of offers) {
+        if (playerWage && Number(offer.proposed_wage) < playerWage.minAcceptableWage) {
+          rejectedLowWageOfferIds.push(offer.id);
+          continue;
+        }
         // Lock the buyer as well to check squad capacity and allocate a unique shirt number.
         await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${offer.from_club_id} FOR UPDATE`;
         const capacity = await getClubSquadCapacity(tx, offer.from_club_id, id);
@@ -63,6 +75,7 @@ export class FreeAgentTransfersService {
           where: { id: offer.id, status: 'PENDING' }, data: { status: 'ACCEPTED' },
         });
         if (!accepted.count) continue;
+        signedOfferId = offer.id;
         const years = Math.min(5, Math.max(1, offer.contract_years || 3));
         const squadNumber = await getNextAvailableSquadNumber(tx, offer.from_club_id, targetSquad, id);
         await tx.players.update({
@@ -115,6 +128,12 @@ export class FreeAgentTransfersService {
         });
         break;
       }
+      if (!signedOfferId && rejectedLowWageOfferIds.length > 0) {
+        await tx.transfer_offers.updateMany({
+          where: { id: { in: rejectedLowWageOfferIds }, status: 'PENDING' },
+          data: { status: 'REJECTED' },
+        });
+      }
     }
 
     const staffMembers = await tx.staff.findMany({
@@ -127,6 +146,7 @@ export class FreeAgentTransfersService {
     for (const { id } of staffMembers) {
       await tx.$queryRaw`SELECT id FROM staff WHERE id = ${id} FOR UPDATE`;
       if (await tx.staff_contracts.findFirst({ where: { staff_id: id, status: 'ACTIVE' } })) continue;
+      const staffWage = await evaluateStaffWageFromDb(tx, id, { isFreeAgent: true });
       const offers = await tx.staff_offers.findMany({
         where: {
           staff_id: id, status: 'PENDING', current_club_id: null, proposed_wage: { gt: 0 },
@@ -137,7 +157,19 @@ export class FreeAgentTransfersService {
           { created_at: 'asc' }, { id: 'asc' },
         ],
       });
+      const rejectedLowWageOfferIds: bigint[] = [];
+      let signedOfferId: bigint | null = null;
       for (const offer of offers) {
+        if (staffWage) {
+          const roleValuation = calculateStaffWageValuation({
+            ...staffWage.baseInput,
+            roleOffered: offer.role_offered,
+          });
+          if (Number(offer.proposed_wage) < roleValuation.minAcceptableWage) {
+            rejectedLowWageOfferIds.push(offer.id);
+            continue;
+          }
+        }
         await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${offer.club_id} FOR UPDATE`;
         const bonus = offer.signing_bonus;
         const account = await tx.financial_accounts.findFirst({ where: { club_id: offer.club_id } });
@@ -146,6 +178,7 @@ export class FreeAgentTransfersService {
           where: { id: offer.id, status: 'PENDING' }, data: { status: 'ACCEPTED', updated_at: new Date() },
         });
         if (!accepted.count) continue;
+        signedOfferId = offer.id;
         if (bonus.gt(0)) {
           const paid = await tx.financial_accounts.updateMany({
             where: { id: account.id, balance_cash: { gte: bonus } },
@@ -189,6 +222,12 @@ export class FreeAgentTransfersService {
           data: { status: 'REJECTED', updated_at: new Date() },
         });
         break;
+      }
+      if (!signedOfferId && rejectedLowWageOfferIds.length > 0) {
+        await tx.staff_offers.updateMany({
+          where: { id: { in: rejectedLowWageOfferIds }, status: 'PENDING' },
+          data: { status: 'REJECTED', updated_at: new Date() },
+        });
       }
     }
   }

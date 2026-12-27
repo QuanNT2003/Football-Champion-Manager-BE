@@ -9,6 +9,11 @@ import {
   incomingSquadBlockedError,
   resolveIncomingSquad,
 } from '../players/squad-limits';
+import {
+  buildStaffRoleWages,
+  evaluatePlayerWageFromDb,
+  evaluateStaffWageFromDb,
+} from '@/common/wage-valuation';
 
 import { GetMarketFilterDto } from './dto';
 
@@ -482,6 +487,25 @@ export class TransfersService {
     if (isFreeAgent && dto.proposed_wage != null && Number(dto.proposed_wage) <= 0) {
       throw new BadRequestException('Mức lương phải lớn hơn 0');
     }
+    const playerWage = await evaluatePlayerWageFromDb(this.prisma, playerId, {
+      isFreeAgent,
+      isRenewal: false,
+    });
+    const finalProposedWage =
+      dto.proposed_wage != null && Number(dto.proposed_wage) > 0
+        ? Number(dto.proposed_wage)
+        : (playerWage?.recommendedWage ?? (isFreeAgent ? 1000 : 0));
+    if (!isLoan && playerWage && finalProposedWage < playerWage.minAcceptableWage) {
+      throw new BadRequestException({
+        code: 'PLAYER_WAGE_TOO_LOW',
+        message: `Mức lương đề nghị (€${finalProposedWage.toLocaleString()}/tuần) thấp hơn mức tối thiểu cầu thủ yêu cầu (€${playerWage.minAcceptableWage.toLocaleString()}/tuần, đề xuất €${playerWage.recommendedWage.toLocaleString()}/tuần).`,
+        params: {
+          proposed: finalProposedWage,
+          minWage: playerWage.minAcceptableWage,
+          recommendedWage: playerWage.recommendedWage,
+        },
+      });
+    }
     const capacityError = await checkTransferOfferCapacity(this.prisma, fromClubId, player.age, playerId);
     if (capacityError) {
       throw new BadRequestException(capacityError);
@@ -496,7 +520,7 @@ export class TransfersService {
         currency_type: 'CASH',
         status: 'PENDING',
         is_loan: isLoan,
-        proposed_wage: dto.proposed_wage ? Number(dto.proposed_wage) : (isFreeAgent ? 1000 : 0),
+        proposed_wage: finalProposedWage,
         contract_years: Math.min(5, Math.max(1, Math.trunc(Number(dto.contract_years) || 3))),
         season_number: timeline?.season_number,
         season_day: timeline?.season_day,
@@ -880,7 +904,10 @@ export class TransfersService {
       }
 
       // BƯỚC 6: Xử lý Hợp đồng cầu thủ (player_contracts)
-      const proposedWage = offer.proposed_wage ? Number(offer.proposed_wage) : 1000;
+      const fallbackWage = offer.proposed_wage && Number(offer.proposed_wage) > 0
+        ? Number(offer.proposed_wage)
+        : ((await evaluatePlayerWageFromDb(tx, offer.player_id, { isFreeAgent: !offer.to_club_id }))?.recommendedWage ?? 1000);
+      const proposedWage = fallbackWage;
       const contractYears = offer.contract_years || 3;
 
       const currentContractStartDate = timeline?.real_date ? new Date(timeline.real_date) : this.calculateGameDate(Number(seasonId || 1), seasonDay);
@@ -1431,7 +1458,16 @@ export class TransfersService {
       });
     }
 
-    const estimatedWage = Math.round((staff.reputation || 5000) * 1.8);
+    const isOwnStaff = Boolean(clubId && currentContract && currentContract.club_id === clubId);
+    const staffValuation = await evaluateStaffWageFromDb(this.prisma, staffId, {
+      roleOffered: existingOffer?.role_offered || currentContract?.role || staff.staff_type,
+      isFreeAgent: !currentContract,
+      isRenewal: isOwnStaff,
+      currentContractSalary: currentContract ? Number(currentContract.salary) : null,
+    });
+    const estimatedWage = staffValuation?.recommendedWage ?? Math.round((staff.reputation || 5000) * 1.8);
+    const minAcceptableWage = staffValuation?.minAcceptableWage ?? Math.round(estimatedWage * 0.8);
+    const roleWages = staffValuation ? buildStaffRoleWages(staffValuation.baseInput) : null;
 
     return {
       id: staff.id.toString(),
@@ -1469,6 +1505,15 @@ export class TransfersService {
           }
         : null,
       estimatedWage,
+      minAcceptableWage,
+      wageValuation: staffValuation
+        ? {
+            recommendedWage: staffValuation.recommendedWage,
+            minAcceptableWage: staffValuation.minAcceptableWage,
+            breakdown: staffValuation.breakdown,
+          }
+        : null,
+      roleWages,
       attributes,
       groupedAttributes,
       currentContract: currentContract
@@ -1547,11 +1592,42 @@ export class TransfersService {
       throw new BadRequestException('Nhân sự này đã và đang làm việc tại CLB của bạn!');
     }
 
-    const proposedWage = Number(data.proposed_wage) || Math.round((staff.reputation || 5000) * 1.8);
+    const requestedRole = data.role_offered?.trim() || staff.staff_type;
+    let roleOffered: staff_contracts_role;
+    // Older clients can submit a staff category as the contract role.
+    if (requestedRole === 'COACH' || requestedRole === 'DIRECTOR') {
+      roleOffered = defaultStaffRoles[requestedRole];
+    } else if (staffContractRoles.has(requestedRole)) {
+      roleOffered = requestedRole as staff_contracts_role;
+    } else {
+      throw new BadRequestException('Vai trò trong hợp đồng tuyển mộ không hợp lệ.');
+    }
+
+    const staffWage = await evaluateStaffWageFromDb(this.prisma, staffId, {
+      roleOffered,
+      isFreeAgent: !currentClubId,
+      isRenewal: false,
+    });
+    const proposedWage =
+      data.proposed_wage != null && Number(data.proposed_wage) > 0
+        ? Number(data.proposed_wage)
+        : (staffWage?.recommendedWage ?? Math.round((staff.reputation || 5000) * 1.8));
     const contractYears = Math.min(5, Math.max(1, Math.trunc(Number(data.contract_years) || 2)));
     const signingBonus = Math.max(0, Number(data.signing_bonus) || 0);
     const compensationFee = currentClubId ? Math.max(0, Number(data.compensation_fee) || 0) : 0;
     if (proposedWage <= 0) throw new BadRequestException('Mức lương phải lớn hơn 0');
+    if (staffWage && proposedWage < staffWage.minAcceptableWage) {
+      throw new BadRequestException({
+        code: 'STAFF_WAGE_TOO_LOW',
+        message: `Mức lương đề xuất (€${proposedWage.toLocaleString()}/tuần) thấp hơn mức tối thiểu nhân sự yêu cầu (€${staffWage.minAcceptableWage.toLocaleString()}/tuần, đề xuất €${staffWage.recommendedWage.toLocaleString()}/tuần).`,
+        params: {
+          proposed: proposedWage,
+          minWage: staffWage.minAcceptableWage,
+          recommendedWage: staffWage.recommendedWage,
+          role: roleOffered,
+        },
+      });
+    }
 
     const totalUpfrontCost = compensationFee + signingBonus;
     if (totalUpfrontCost > 0 && typeof this.prisma.financial_accounts?.findFirst === 'function') {
@@ -1564,16 +1640,6 @@ export class TransfersService {
           params: { required: totalUpfrontCost, balance: balanceCash, otherClub: 0 },
         });
       }
-    }
-    const requestedRole = data.role_offered?.trim() || staff.staff_type;
-    let roleOffered: staff_contracts_role;
-    // Older clients can submit a staff category as the contract role.
-    if (requestedRole === 'COACH' || requestedRole === 'DIRECTOR') {
-      roleOffered = defaultStaffRoles[requestedRole];
-    } else if (staffContractRoles.has(requestedRole)) {
-      roleOffered = requestedRole as staff_contracts_role;
-    } else {
-      throw new BadRequestException('Vai trò trong hợp đồng tuyển mộ không hợp lệ.');
     }
 
     const existing = await this.prisma.staff_offers.findFirst({
@@ -2193,6 +2259,22 @@ export class TransfersService {
     const additionalSeasons = Math.max(1, Math.min(5, Number(dto.additional_seasons) || 1));
     const newEndSeason = Number(contract.end_season_id || 1) + additionalSeasons;
     const newSalary = Number(dto.proposed_wage) > 0 ? Number(dto.proposed_wage) : Number(contract.salary);
+    const playerWage = await evaluatePlayerWageFromDb(this.prisma, playerId, {
+      isFreeAgent: false,
+      isRenewal: true,
+      currentContractSalary: Number(contract.salary),
+    });
+    if (playerWage && newSalary < playerWage.minAcceptableWage) {
+      throw new BadRequestException({
+        code: 'PLAYER_WAGE_TOO_LOW',
+        message: `Mức lương gia hạn (€${newSalary.toLocaleString()}/tuần) thấp hơn mức tối thiểu cầu thủ yêu cầu (€${playerWage.minAcceptableWage.toLocaleString()}/tuần, đề xuất €${playerWage.recommendedWage.toLocaleString()}/tuần).`,
+        params: {
+          proposed: newSalary,
+          minWage: playerWage.minAcceptableWage,
+          recommendedWage: playerWage.recommendedWage,
+        },
+      });
+    }
     const newEndDate = contract.squad_role === 'ACADEMY' && contract.end_date
       ? new Date(contract.end_date.getTime() + additionalSeasons * 36 * 86400000)
       : this.calculateGameDate(newEndSeason, 36);
@@ -2442,6 +2524,24 @@ export class TransfersService {
     const additionalSeasons = Math.max(1, Math.min(5, Number(dto.additional_seasons) || 1));
     const newEndSeason = Number(contract.end_season_id || 1) + additionalSeasons;
     const newSalary = Number(dto.proposed_wage) > 0 ? Number(dto.proposed_wage) : Number(contract.salary);
+    const staffWage = await evaluateStaffWageFromDb(this.prisma, staffId, {
+      roleOffered: contract.role,
+      isFreeAgent: false,
+      isRenewal: true,
+      currentContractSalary: Number(contract.salary),
+    });
+    if (staffWage && newSalary < staffWage.minAcceptableWage) {
+      throw new BadRequestException({
+        code: 'STAFF_WAGE_TOO_LOW',
+        message: `Mức lương gia hạn (€${newSalary.toLocaleString()}/tuần) thấp hơn mức tối thiểu nhân sự yêu cầu (€${staffWage.minAcceptableWage.toLocaleString()}/tuần, đề xuất €${staffWage.recommendedWage.toLocaleString()}/tuần).`,
+        params: {
+          proposed: newSalary,
+          minWage: staffWage.minAcceptableWage,
+          recommendedWage: staffWage.recommendedWage,
+          role: contract.role,
+        },
+      });
+    }
     const newEndDate = this.calculateGameDate(newEndSeason, 36);
 
     const updated = await this.prisma.staff_contracts.update({
@@ -2479,7 +2579,28 @@ export class TransfersService {
     const day = timeline?.season_day || 1;
     const startDate = timeline?.real_date ? new Date(timeline.real_date) : this.calculateGameDate(season, day);
     const years = Math.max(1, Math.min(5, Math.trunc(Number(dto.contract_years) || 1)));
-    const wage = Number(dto.proposed_wage) > 0 ? Number(dto.proposed_wage) : Number(current.salary);
+    const staffWage = await evaluateStaffWageFromDb(this.prisma, staffId, {
+      roleOffered: role,
+      isFreeAgent: false,
+      isRenewal: true,
+      currentContractSalary: Number(current.salary),
+    });
+    const hasExplicitWage = dto.proposed_wage != null && Number(dto.proposed_wage) > 0;
+    const wage = hasExplicitWage
+      ? Number(dto.proposed_wage)
+      : Math.max(Number(current.salary), staffWage?.recommendedWage ?? 0);
+    if (hasExplicitWage && staffWage && wage < staffWage.minAcceptableWage) {
+      throw new BadRequestException({
+        code: 'STAFF_WAGE_TOO_LOW',
+        message: `Mức lương đề xuất cho vai trò mới (€${wage.toLocaleString()}/tuần) thấp hơn mức tối thiểu nhân sự yêu cầu (€${staffWage.minAcceptableWage.toLocaleString()}/tuần).`,
+        params: {
+          proposed: wage,
+          minWage: staffWage.minAcceptableWage,
+          recommendedWage: staffWage.recommendedWage,
+          role,
+        },
+      });
+    }
     const squadType = staffRoleSquadType(role);
     const next = await this.prisma.$transaction(async tx => {
       if (isSingleSeatStaffRole(role)) {

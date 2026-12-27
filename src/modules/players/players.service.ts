@@ -13,6 +13,7 @@ import {
   squadTypesForNumberPool,
   youthTeamLimitError,
 } from './squad-limits';
+import { evaluatePlayerWageFromDb } from '@/common/wage-valuation';
 
 /**
  * Tính OVR động 100% từ CSDL:
@@ -553,6 +554,11 @@ export class PlayersService {
 
     const contractEndSeason = activeContract?.end_season_id ? Number(activeContract.end_season_id) : currentSeasonNumber;
     const remainingSeasons = activeContract ? Math.max(0, contractEndSeason - currentSeasonNumber) : 0;
+    const wageValuation = await evaluatePlayerWageFromDb(this.prisma, playerId, {
+      isFreeAgent: !player.current_club_id,
+      isRenewal: isOwner,
+      currentContractSalary: canViewConfidential && activeContract ? Number(activeContract.salary) : null,
+    });
 
     // Condition & Fitness from player_status DB
     const staminaCondition = player.player_status?.condition ?? 100;
@@ -582,6 +588,9 @@ export class PlayersService {
       worth_display: worthStr,
       weekly_wage: canViewConfidential ? contractSalary : null,
       weekly_wages_display: weeklyWagesStr,
+      estimated_wage: wageValuation?.recommendedWage ?? null,
+      min_acceptable_wage: wageValuation?.minAcceptableWage ?? null,
+      wage_valuation: wageValuation,
       squad_type: player.squad_type,
       squad_number: player.squad_number || '-',
       photo_url: player.photo_url,
