@@ -4,6 +4,7 @@ import { AppModule } from './app.module';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import * as fs from 'fs';
+import * as path from 'path';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 
 // Ensure BigInt can be serialized to JSON universally
@@ -60,12 +61,27 @@ async function bootstrap() {
     next();
   });
 
-  // Serve static facepack images only when FACEPACK_DIR is configured and exists
-  const facepackDir = (process.env.FACEPACK_DIR || '').trim();
-  if (facepackDir && fs.existsSync(facepackDir)) {
+  // Serve the existing local facepack by default; FACEPACK_DIR can override it.
+  const configuredFacepackDir = (process.env.FACEPACK_DIR || '').trim();
+  const defaultFacepackDirs =
+    process.platform === 'win32' ? ['D:/face pack', './facepack'] : ['./facepack'];
+  const isDirectory = (dir: string) =>
+    fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+  const facepackDir = configuredFacepackDir
+    ? path.resolve(configuredFacepackDir)
+    : defaultFacepackDirs
+        .map((dir) => path.resolve(dir))
+        .find(isDirectory) || path.resolve(defaultFacepackDirs[0]);
+
+  if (isDirectory(facepackDir)) {
     app.useStaticAssets(facepackDir, {
       prefix: '/facepack/',
     });
+    logger.log(`Serving facepack images from: ${facepackDir}`);
+  } else {
+    logger.warn(
+      `Facepack directory not found at ${facepackDir}; player and staff portraits will use frontend fallbacks. Set FACEPACK_DIR to override the default.`,
+    );
   }
 
   // Enable CORS with explicit allowlist (never wildcard '*' + credentials: true)
