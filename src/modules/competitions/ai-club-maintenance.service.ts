@@ -1,5 +1,5 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Prisma, staff_contracts_role, staff_contracts_squad_type } from '@prisma/client';
+import { Prisma, staff_contracts_role, staff_contracts_squad_type, staff_staff_type } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 import { calculatePlayerWageValuation, calculateStaffWageValuation } from '@/common/wage-valuation';
@@ -31,6 +31,7 @@ import {
   generateAiSeniorPlayerData,
   generateAiStaffData,
   generateAiYouthPlayerData,
+  getAiRequiredStaffRoles,
   getAiTierConfig,
   normalizeClubTier,
   pickBalancedPosition,
@@ -39,7 +40,10 @@ import {
   planAiClubExpiringPlayerDecisions,
   planAiClubSquadActions,
   planAiFinancialDistressListings,
+  planEndOfSeasonAttributeDecline,
   PLAYER_RETIREMENT_MIN_AGE,
+  POOR_SEASON_MIN_APPEARANCES,
+  POOR_SEASON_RATING_THRESHOLD,
   PositionLookup,
   shouldPlayerRetire,
   shouldStaffRetire,
@@ -101,6 +105,7 @@ interface FreeAgentStaffPoolItem {
   potential: number;
   reputation: number;
   nationalityId: bigint;
+  staffType: staff_staff_type;
   coachingLicense: string | null;
   claimed: boolean;
 }
@@ -1263,13 +1268,13 @@ export class AiClubMaintenanceService {
       }
     }
 
-    // Preload eligible Free Agent COACH staff pool (non-retired, age < 65) unless delegated to AiStaffLifecycleService
+    // Preload eligible Free Agent staff pool (COACH/PHYSIO/SCOUT, non-retired, age < 65) unless delegated to AiStaffLifecycleService
     const freeAgentCoachPool: FreeAgentStaffPoolItem[] = [];
     if (!skipStaffCoverage && typeof this.prisma.staff?.findMany === 'function') {
       const rawFreeStaff = await this.prisma.staff.findMany({
         where: {
           world_id: worldId,
-          staff_type: 'COACH',
+          staff_type: { in: ['COACH', 'PHYSIO', 'SCOUT'] },
           age: { lt: STAFF_RETIREMENT_MIN_AGE },
           staff_contracts: { none: { status: { in: ['ACTIVE', 'RETIRED'] } } },
         },
@@ -1280,12 +1285,13 @@ export class AiClubMaintenanceService {
           potential: true,
           reputation: true,
           nationality_id: true,
+          staff_type: true,
           coaching_license: true,
         },
         orderBy: [{ ovr: 'desc' }, { id: 'asc' }],
         take: 15000,
       });
-      for (const s of rawFreeStaff) {
+      for (const s of rawFreeStaff as any[]) {
         freeAgentCoachPool.push({
           id: s.id,
           age: s.age,
@@ -1293,6 +1299,7 @@ export class AiClubMaintenanceService {
           potential: s.potential || s.ovr,
           reputation: s.reputation || 1000,
           nationalityId: s.nationality_id,
+          staffType: s.staff_type ?? 'COACH',
           coachingLicense: s.coaching_license,
           claimed: false,
         });
@@ -1327,11 +1334,13 @@ export class AiClubMaintenanceService {
     const claimFreeAgentCoach = (
       tier: 1 | 2 | 3 | 4,
       countryIdTarget: bigint,
+      staffType: staff_staff_type = 'COACH',
     ): FreeAgentStaffPoolItem | null => {
       const cfg = getAiTierConfig(tier);
       let fallbackMatch: FreeAgentStaffPoolItem | null = null;
       for (const item of freeAgentCoachPool) {
         if (item.claimed) continue;
+        if (item.staffType !== staffType) continue;
         if (item.ovr > cfg.coachOvrMax + 4) continue;
         if (item.ovr < cfg.coachOvrMin - 6) break;
         if (item.nationalityId === countryIdTarget) {
@@ -1606,9 +1615,9 @@ export class AiClubMaintenanceService {
         if (!skipStaffCoverage) {
           const existingRoles = activeStaffRolesByClub.get(club.id) || new Set<staff_contracts_role>();
           const pendingRoles = pendingStaffRolesByClub.get(club.id) || new Set<staff_contracts_role>();
-          for (const roleSpec of AI_BASELINE_STAFF_ROLES) {
+          for (const roleSpec of getAiRequiredStaffRoles(tier)) {
             if (existingRoles.has(roleSpec.role) || pendingRoles.has(roleSpec.role)) continue;
-            const freeCoach = claimFreeAgentCoach(tier, club.country_id);
+            const freeCoach = claimFreeAgentCoach(tier, club.country_id, roleSpec.staffType);
             if (freeCoach) {
               const years = pickStaggeredStaffRenewalSeasons(freeCoach.age, random);
               const wage = calculateStaffWageValuation({
@@ -1616,7 +1625,7 @@ export class AiClubMaintenanceService {
                 potential: freeCoach.potential,
                 age: freeCoach.age,
                 reputation: freeCoach.reputation,
-                staffType: 'COACH',
+                staffType: freeCoach.staffType,
                 roleOffered: roleSpec.role,
                 coachingLicense: freeCoach.coachingLicense,
                 isFreeAgent: true,
@@ -1934,7 +1943,7 @@ export class AiClubMaintenanceService {
               birth_season: spec.birthSeason,
               birth_season_day: spec.birthSeasonDay,
               age: spec.age,
-              staff_type: 'COACH',
+              staff_type: spec.staffType,
               nationality_id: spec.nationalityId,
               reputation: spec.reputation,
               ovr: spec.ovr,
@@ -2257,5 +2266,226 @@ export class AiClubMaintenanceService {
       );
     }
     return result;
+  }
+
+  /**
+   * Step 6.1 of Season Transition (runs right after `age = age + 1`):
+   * Applies end-of-season attribute decline for ALL active players (both human & AI clubs):
+   * 1. Veterans (outfield >= 30, GK >= 33) decline in physical/technical attributes scaled by `professionalism`.
+   * 2. Any player who played >= 8 matches in `completedSeasonId` with weighted `average_rating < 6.0`
+   *    suffers poor-season attribute drops.
+   */
+  async applySeasonalAttributeDecline(
+    worldId: bigint,
+    completedSeasonId: bigint,
+    random: () => number = Math.random,
+  ): Promise<{
+    playersChecked: number;
+    agingDeclinedCount: number;
+    poorSeasonDeclinedCount: number;
+    totalAttributeDrops: number;
+  }> {
+    const summary = {
+      playersChecked: 0,
+      agingDeclinedCount: 0,
+      poorSeasonDeclinedCount: 0,
+      totalAttributeDrops: 0,
+    };
+
+    if (
+      typeof this.prisma.players?.findMany !== 'function' ||
+      typeof this.prisma.player_attributes?.update !== 'function'
+    ) {
+      return summary;
+    }
+
+    // 1. Aggregate completed-season poor-season candidates in SQL (bounded memory, no >65k bind params)
+    const seasonStatsByPlayer = new Map<
+      bigint,
+      { appearances: number; ratingSum: number }
+    >();
+    const poorSeasonPlayerIds: bigint[] = [];
+
+    if (typeof (this.prisma as any).$queryRaw === 'function') {
+      const poorRows = await this.prisma.$queryRaw<
+        Array<{ player_id: bigint; total_apps: number | bigint; weighted_rating_sum: number }>
+      >(Prisma.sql`
+        SELECT
+          ps.player_id,
+          SUM(ps.appearances) AS total_apps,
+          SUM(ps.average_rating * ps.appearances) AS weighted_rating_sum
+        FROM player_statistics ps
+        INNER JOIN players p ON p.id = ps.player_id
+        WHERE ps.season_id = ${completedSeasonId}
+          AND ps.appearances > 0
+          AND ps.average_rating > 0
+          AND p.world_id = ${worldId}
+        GROUP BY ps.player_id
+        HAVING SUM(ps.appearances) >= ${POOR_SEASON_MIN_APPEARANCES}
+          AND (SUM(ps.average_rating * ps.appearances) / SUM(ps.appearances)) < ${POOR_SEASON_RATING_THRESHOLD}
+      `);
+      for (const row of poorRows) {
+        const pid = BigInt(row.player_id);
+        const apps = Number(row.total_apps) || 0;
+        const sum = Number(row.weighted_rating_sum) || 0;
+        if (apps >= POOR_SEASON_MIN_APPEARANCES && sum > 0) {
+          seasonStatsByPlayer.set(pid, { appearances: apps, ratingSum: sum });
+          poorSeasonPlayerIds.push(pid);
+        }
+      }
+    } else if (typeof this.prisma.player_statistics?.findMany === 'function') {
+      const statRows = await this.prisma.player_statistics.findMany({
+        where: {
+          season_id: completedSeasonId,
+          appearances: { gt: 0 },
+          players: { world_id: worldId },
+        },
+        select: {
+          player_id: true,
+          appearances: true,
+          average_rating: true,
+        },
+      });
+      for (const row of statRows) {
+        const apps = Math.max(0, Number(row.appearances) || 0);
+        const avg = Number(row.average_rating) || 0;
+        if (apps <= 0 || avg <= 0) continue;
+        const agg = seasonStatsByPlayer.get(row.player_id) || { appearances: 0, ratingSum: 0 };
+        agg.appearances += apps;
+        agg.ratingSum += avg * apps;
+        seasonStatsByPlayer.set(row.player_id, agg);
+      }
+      for (const [playerId, agg] of seasonStatsByPlayer.entries()) {
+        const weightedAvg = agg.appearances > 0 ? agg.ratingSum / agg.appearances : 0;
+        if (
+          agg.appearances >= POOR_SEASON_MIN_APPEARANCES &&
+          weightedAvg > 0 &&
+          weightedAvg < POOR_SEASON_RATING_THRESHOLD
+        ) {
+          poorSeasonPlayerIds.push(playerId);
+        }
+      }
+    }
+
+    // 2. Collect unique non-retired candidate IDs safely (aging >=30 + chunked poor-season IDs to avoid ER_PS_MANY_PARAM)
+    const candidateIdSet = new Set<bigint>();
+    const agingCandidateRows = await this.prisma.players.findMany({
+      where: {
+        world_id: worldId,
+        age: { gte: 30 },
+        player_contracts: { none: { status: 'RETIRED' } },
+      },
+      select: { id: true },
+      orderBy: { id: 'asc' },
+    });
+    for (const row of agingCandidateRows) candidateIdSet.add(row.id);
+
+    const remainingPoorIds = poorSeasonPlayerIds.filter((id) => !candidateIdSet.has(id));
+    for (const idChunk of this.chunkArray(remainingPoorIds, SQL_CHUNK_SIZE)) {
+      const activePoorRows = await this.prisma.players.findMany({
+        where: {
+          id: { in: idChunk },
+          world_id: worldId,
+          player_contracts: { none: { status: 'RETIRED' } },
+        },
+        select: { id: true },
+      });
+      for (const row of activePoorRows) candidateIdSet.add(row.id);
+    }
+
+    if (candidateIdSet.size === 0) return summary;
+    const allCandidateIds = Array.from(candidateIdSet).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    summary.playersChecked = allCandidateIds.length;
+    for (const idChunk of this.chunkArray(allCandidateIds, CLUB_BATCH_SIZE)) {
+      const players = await this.prisma.players.findMany({
+        where: { id: { in: idChunk } },
+        select: {
+          id: true,
+          age: true,
+          ovr: true,
+          player_attributes: true,
+          player_mentality: { select: { professionalism: true, determination: true } },
+          player_positions: {
+            select: {
+              is_preferred: true,
+              positions: {
+                select: {
+                  code: true,
+                  position_attributes: {
+                    select: {
+                      attribute_id: true,
+                      multiplier: true,
+                      is_key: true,
+                      attributes: { select: { code: true } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      const attrUpdates: Array<{ playerId: bigint; data: Record<string, number>; newOvr: number | null }> = [];
+
+      for (const p of players) {
+        if (!p.player_attributes) continue;
+        const preferredPos =
+          p.player_positions?.find((pos) => pos.is_preferred) || p.player_positions?.[0];
+        const weights = preferredPos?.positions?.position_attributes ?? [];
+        const posCode = preferredPos?.positions?.code || 'CM';
+        const agg = seasonStatsByPlayer.get(p.id);
+        const appearances = agg?.appearances ?? 0;
+        const averageRating = appearances > 0 ? agg!.ratingSum / appearances : 0;
+
+        const plan = planEndOfSeasonAttributeDecline(
+          {
+            age: p.age,
+            ovr: p.ovr,
+            positionCode: posCode,
+            professionalism: p.player_mentality?.professionalism,
+            determination: p.player_mentality?.determination,
+            appearances,
+            averageRating,
+            attributes: p.player_attributes as unknown as Record<string, any>,
+            positionWeights: weights,
+          },
+          random,
+        );
+
+        if (plan.drops.length === 0) continue;
+        if (plan.hadAgingDecline) summary.agingDeclinedCount++;
+        if (plan.hadPoorSeasonDecline) summary.poorSeasonDeclinedCount++;
+        summary.totalAttributeDrops += plan.drops.length;
+        attrUpdates.push({
+          playerId: p.id,
+          data: plan.updatedAttributes,
+          newOvr: plan.ovrAfter < plan.ovrBefore ? plan.ovrAfter : null,
+        });
+      }
+
+      if (attrUpdates.length > 0) {
+        await this.runWithConcurrency(attrUpdates, CREATE_CONCURRENCY, async (item) => {
+          await this.prisma.player_attributes.update({
+            where: { player_id: item.playerId },
+            data: item.data,
+          });
+          if (item.newOvr !== null && typeof this.prisma.players?.update === 'function') {
+            await this.prisma.players.update({
+              where: { id: item.playerId },
+              data: { ovr: item.newOvr },
+            });
+          }
+        });
+      }
+    }
+
+    if (summary.totalAttributeDrops > 0) {
+      this.logger.log(
+        `[applySeasonalAttributeDecline] World ${worldId} S${completedSeasonId}: checked=${summary.playersChecked}, agingDeclined=${summary.agingDeclinedCount}, poorSeasonDeclined=${summary.poorSeasonDeclinedCount}, totalDrops=${summary.totalAttributeDrops}`,
+      );
+    }
+
+    return summary;
   }
 }

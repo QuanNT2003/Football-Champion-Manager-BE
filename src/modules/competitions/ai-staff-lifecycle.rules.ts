@@ -1,9 +1,10 @@
-import { staff_contracts_role } from '@prisma/client';
+import { staff_contracts_role, staff_staff_type } from '@prisma/client';
 import { calculateStaffWageValuation } from '@/common/wage-valuation';
 import {
   getAiTierConfig,
   normalizeClubTier,
   pickStaggeredStaffRenewalSeasons,
+  staffTypeForRole,
 } from './ai-club-maintenance.rules';
 
 /** Runs independently every day at 00:20 UTC (after 00:00 advanceDay + settleDay and 00:10 rankings). */
@@ -222,6 +223,7 @@ export interface FreeAgentCoachCandidate {
   potential: number;
   reputation: number;
   nationalityId: bigint;
+  staffType?: staff_staff_type;
   coachingLicense: string | null;
   tacticalStyle: string | null;
   attributes?: {
@@ -229,9 +231,16 @@ export interface FreeAgentCoachCandidate {
     man_management?: number | null;
     motivating?: number | null;
     fitness?: number | null;
+    gk_stopping?: number | null;
     sports_science?: number | null;
     youth_dev?: number | null;
+    judge_ability?: number | null;
     judge_potential?: number | null;
+    scout_network?: number | null;
+    tac_knowledge?: number | null;
+    physiotherapy?: number | null;
+    injury_prevent?: number | null;
+    rehabilitation?: number | null;
     technical?: number | null;
     discipline?: number | null;
   } | null;
@@ -261,6 +270,15 @@ function roleAttributeFitScore(
   if (role === 'FITNESS_COACH') {
     return (num(a.fitness) * 0.6 + num(a.sports_science) * 0.4);
   }
+  if (role === 'GOALKEEPING_COACH') {
+    return (num(a.gk_stopping) * 0.65 + num(a.technical) * 0.2 + num(a.discipline) * 0.15);
+  }
+  if (role === 'PHYSIO') {
+    return (num(a.physiotherapy) * 0.4 + num(a.injury_prevent) * 0.3 + num(a.rehabilitation) * 0.3);
+  }
+  if (role === 'SCOUT') {
+    return (num(a.judge_ability) * 0.35 + num(a.judge_potential) * 0.35 + num(a.scout_network) * 0.2 + num(a.tac_knowledge) * 0.1);
+  }
   if (role === 'HEAD_COACH_YOUTH' || role === 'ASSISTANT_COACH_YOUTH') {
     return (num(a.youth_dev) * 0.55 + num(a.judge_potential) * 0.25 + num(a.technical) * 0.2);
   }
@@ -283,11 +301,14 @@ export function selectFreeAgentCoachForOffer(
   const maxOvr = cfg.coachOvrMax + 4;
   const avoidStyle = input.avoidTacticalStyle ? input.avoidTacticalStyle.toUpperCase() : null;
 
+  const expectedStaffType = staffTypeForRole(input.role);
   let best: FreeAgentCoachCandidate | null = null;
   let bestScore = -Infinity;
 
   for (const candidate of input.pool) {
     if (input.excludedStaffIds?.has(candidate.id)) continue;
+    const candidateType = candidate.staffType ?? 'COACH';
+    if (candidateType !== expectedStaffType) continue;
     if (candidate.ovr > maxOvr || candidate.ovr < minOvr) continue;
     const currentBids = input.bidCountByStaffId?.get(candidate.id) ?? 0;
     if (currentBids >= maxBids) continue;
@@ -321,12 +342,13 @@ export function buildAiStaffOfferTerms(
   dbRoleValuation?: { recommendedWage: number; minAcceptableWage: number } | null,
 ): { proposedWage: number; contractYears: number } {
   const tier = normalizeClubTier(clubTier);
+  const staffType = candidate.staffType ?? staffTypeForRole(role);
   const valuation = calculateStaffWageValuation({
     ovr: candidate.ovr,
     potential: candidate.potential,
     age: candidate.age,
     reputation: candidate.reputation,
-    staffType: 'COACH',
+    staffType,
     roleOffered: role,
     coachingLicense: candidate.coachingLicense,
     isFreeAgent: true,

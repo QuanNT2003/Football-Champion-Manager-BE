@@ -21,6 +21,7 @@ import {
   isYouthSquadType,
   youthSquadLimit,
 } from '../players/squad-limits';
+import { calculateDynamicOvr } from '../players/players.service';
 
 export const PLAYER_RETIREMENT_MIN_AGE = 34;
 export const PLAYER_FORCED_RETIREMENT_AGE = 40;
@@ -44,15 +45,40 @@ export const AI_NATURAL_CHURN_RATE = 0.1;
 export interface AiBaselineStaffRoleSpec {
   role: staff_contracts_role;
   squadType: staff_contracts_squad_type;
+  staffType: staff_staff_type;
 }
 
 export const AI_BASELINE_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
-  { role: 'HEAD_COACH', squadType: 'FIRST_TEAM' },
-  { role: 'ASSISTANT_COACH', squadType: 'FIRST_TEAM' },
-  { role: 'FITNESS_COACH', squadType: 'FIRST_TEAM' },
-  { role: 'HEAD_COACH_YOUTH', squadType: 'YOUTH_U21' },
-  { role: 'ASSISTANT_COACH_YOUTH', squadType: 'YOUTH_U21' },
+  { role: 'HEAD_COACH', squadType: 'FIRST_TEAM', staffType: 'COACH' },
+  { role: 'ASSISTANT_COACH', squadType: 'FIRST_TEAM', staffType: 'COACH' },
+  { role: 'FITNESS_COACH', squadType: 'FIRST_TEAM', staffType: 'COACH' },
+  { role: 'GOALKEEPING_COACH', squadType: 'FIRST_TEAM', staffType: 'COACH' },
+  { role: 'PHYSIO', squadType: 'FIRST_TEAM', staffType: 'PHYSIO' },
+  { role: 'HEAD_COACH_YOUTH', squadType: 'YOUTH_U21', staffType: 'COACH' },
+  { role: 'ASSISTANT_COACH_YOUTH', squadType: 'YOUTH_U21', staffType: 'COACH' },
 ];
+
+export const AI_TOP_TIER_EXTRA_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
+  { role: 'SCOUT', squadType: 'FIRST_TEAM', staffType: 'SCOUT' },
+];
+
+export const AI_ALL_MANAGED_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
+  ...AI_BASELINE_STAFF_ROLES,
+  ...AI_TOP_TIER_EXTRA_STAFF_ROLES,
+];
+
+/** Returns required AI staff roles for a club tier (Tier 1–2: 7 baseline + SCOUT; Tier 3–4: 7 baseline). */
+export function getAiRequiredStaffRoles(clubTier?: number | null): readonly AiBaselineStaffRoleSpec[] {
+  const tier = normalizeClubTier(clubTier);
+  return tier <= 2 ? AI_ALL_MANAGED_STAFF_ROLES : AI_BASELINE_STAFF_ROLES;
+}
+
+export function staffTypeForRole(role: staff_contracts_role): staff_staff_type {
+  if (role === 'PHYSIO') return 'PHYSIO';
+  if (role === 'SCOUT') return 'SCOUT';
+  if (role.endsWith('_DIRECTOR')) return 'DIRECTOR';
+  return 'COACH';
+}
 
 export const AI_COACH_TACTICAL_STYLES = [
   'BALANCED',
@@ -904,6 +930,7 @@ export interface GeneratedAiStaffSpec {
   birthSeason: number;
   birthSeasonDay: number;
   nationalityId: bigint;
+  staffType: staff_staff_type;
   reputation: number;
   ovr: number;
   potential: number;
@@ -969,14 +996,29 @@ export function generateAiStaffData(
     attributes.tactical = clamp(ovr + randomInt(2, 8, random), 30, 98);
     attributes.technical = clamp(ovr + randomInt(2, 8, random), 30, 98);
     attributes.discipline = clamp(ovr + randomInt(2, 8, random), 30, 98);
+  } else if (role === 'GOALKEEPING_COACH') {
+    attributes.gk_stopping = clamp(ovr + randomInt(6, 12, random), 30, 98);
+    attributes.technical = clamp(ovr + randomInt(2, 8, random), 30, 98);
+    attributes.discipline = clamp(ovr + randomInt(2, 6, random), 30, 98);
+  } else if (role === 'PHYSIO') {
+    attributes.physiotherapy = clamp(ovr + randomInt(6, 12, random), 30, 98);
+    attributes.injury_prevent = clamp(ovr + randomInt(4, 10, random), 30, 98);
+    attributes.rehabilitation = clamp(ovr + randomInt(4, 10, random), 30, 98);
+    attributes.sports_science = clamp(ovr + randomInt(2, 8, random), 30, 98);
+  } else if (role === 'SCOUT') {
+    attributes.judge_ability = clamp(ovr + randomInt(6, 12, random), 30, 98);
+    attributes.judge_potential = clamp(ovr + randomInt(6, 12, random), 30, 98);
+    attributes.scout_network = clamp(ovr + randomInt(4, 10, random), 30, 98);
+    attributes.tac_knowledge = clamp(ovr + randomInt(2, 8, random), 30, 98);
   }
 
+  const staffType = staffTypeForRole(role);
   const wage = calculateStaffWageValuation({
     ovr,
     potential,
     age,
     reputation,
-    staffType: 'COACH',
+    staffType,
     roleOffered: role,
     coachingLicense,
     isFreeAgent: false,
@@ -990,6 +1032,7 @@ export function generateAiStaffData(
     birthSeason: nextSeasonNumber - age,
     birthSeasonDay: randomInt(1, 36, random),
     nationalityId,
+    staffType,
     reputation,
     ovr,
     potential,
@@ -1537,5 +1580,205 @@ export function planAiFinancialDistressListings(
     projectedProceeds,
     toList,
     toDelistIds,
+  };
+}
+
+// =========================================================================
+// END-OF-SEASON ATTRIBUTE DECLINE (AGING 30+ & POOR SEASON PERFORMANCE)
+// =========================================================================
+
+export const MIN_DECLINED_ATTRIBUTE_VALUE = 20;
+export const POOR_SEASON_MIN_APPEARANCES = 8;
+export const POOR_SEASON_RATING_THRESHOLD = 6.0;
+export const VERY_POOR_SEASON_RATING_THRESHOLD = 5.5;
+
+const AGING_PHYSICAL_ATTRS_OUTFIELD = ['pac', 'acc', 'sta', 'agi', 'jum', 'str'] as const;
+const AGING_PHYSICAL_ATTRS_GK = ['agi', 'jum', 'gk_ref', 'sta'] as const;
+const AGING_TECHNICAL_ATTRS_OUTFIELD = ['dri', 'tec', 'fin', 'pas', 'tac', 'mar'] as const;
+
+const POOR_SEASON_DECLINE_POOLS: Readonly<Record<'GK' | 'DEF' | 'MID' | 'ATT', readonly string[]>> = {
+  GK: ['gk_ref', 'gk_han', 'gk_aer', 'gk_ooo', 'cmp', 'pos', 'dec'],
+  DEF: ['tac', 'mar', 'pos', 'hea', 'cmp', 'dec', 'wor'],
+  MID: ['pas', 'vis', 'dec', 'tec', 'dri', 'cmp', 'wor'],
+  ATT: ['fin', 'otb', 'dri', 'cmp', 'lsh', 'fir', 'dec'],
+};
+
+export interface SeasonalDeclineInput {
+  age: number; // Post-aging age (after +1)
+  ovr: number;
+  positionCode: string | null | undefined;
+  professionalism?: number | null;
+  determination?: number | null;
+  appearances: number;
+  averageRating: number;
+  attributes: Record<string, any> | null | undefined;
+  positionWeights: Array<{
+    attribute_id: bigint | number;
+    multiplier?: any;
+    is_key?: boolean;
+    attributes?: { code: string };
+  }>;
+}
+
+export interface SeasonalAttributeDrop {
+  attribute: string;
+  from: number;
+  to: number;
+  reason: 'AGING' | 'POOR_SEASON';
+}
+
+export interface SeasonalDeclinePlan {
+  drops: SeasonalAttributeDrop[];
+  updatedAttributes: Record<string, number>;
+  ovrBefore: number;
+  ovrAfter: number;
+  hadAgingDecline: boolean;
+  hadPoorSeasonDecline: boolean;
+}
+
+/**
+ * Computes end-of-season attribute decline for one active player:
+ * 1. Aging decline (`season-transition-system` spec):
+ *    - Outfielders `age >= 30`, GKs `age >= 33`.
+ *    - `DeclinePenalty = BaseDecline * (1.0 - (professionalism / 100) * 0.5)`.
+ *    - Model professionals (`professionalism >= 90`) get extra grace until 34 (outfield) / 36 (GK).
+ * 2. Poor season performance decline (any age):
+ *    - Requires `appearances >= 8` and `averageRating < 6.0` (very poor `< 5.5`).
+ *    - Drops 1–3 position-relevant attributes by 1–2 points (mitigated by high professionalism/determination).
+ * All attributes are floored at `MIN_DECLINED_ATTRIBUTE_VALUE` (20) and `ovrAfter` is recalculated.
+ */
+export function planEndOfSeasonAttributeDecline(
+  input: SeasonalDeclineInput,
+  random: () => number = Math.random,
+): SeasonalDeclinePlan {
+  const ovrBefore = Number(input.ovr) || 0;
+  if (!input.attributes) {
+    return {
+      drops: [],
+      updatedAttributes: {},
+      ovrBefore,
+      ovrAfter: ovrBefore,
+      hadAgingDecline: false,
+      hadPoorSeasonDecline: false,
+    };
+  }
+
+  const working: Record<string, any> = { ...input.attributes };
+  const category = classifyPositionCategory(input.positionCode);
+  const isGk = category === 'GK';
+  const rawProf = input.professionalism != null ? Number(input.professionalism) : 50;
+  const rawDet = input.determination != null ? Number(input.determination) : 50;
+  const prof = clamp(Number.isFinite(rawProf) ? rawProf : 50, 1, 100);
+  const det = clamp(Number.isFinite(rawDet) ? rawDet : 50, 1, 100);
+  const profFactor = 1.0 - (prof / 100) * 0.5; // 0.50 at prof=100, 0.75 at prof=50, ~1.0 at prof=1
+
+  const fisherYatesShuffle = <T>(items: readonly T[]): T[] => {
+    const arr = [...items];
+    for (let i = arr.length - 1; i > 0; i--) {
+      const roll = clamp(random(), 0, 0.9999999);
+      const j = Math.floor(roll * (i + 1));
+      const tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+    }
+    return arr;
+  };
+
+  const drops: SeasonalAttributeDrop[] = [];
+  const updatedAttributes: Record<string, number> = {};
+  let hadAgingDecline = false;
+  let hadPoorSeasonDecline = false;
+
+  const applyDrop = (attr: string, amount: number, reason: 'AGING' | 'POOR_SEASON') => {
+    if (amount <= 0) return;
+    const current = Math.trunc(Number(working[attr]));
+    if (!Number.isFinite(current) || current <= MIN_DECLINED_ATTRIBUTE_VALUE) return;
+    const next = Math.max(MIN_DECLINED_ATTRIBUTE_VALUE, current - amount);
+    if (next >= current) return;
+    working[attr] = next;
+    updatedAttributes[attr] = next;
+    drops.push({ attribute: attr, from: current, to: next, reason });
+  };
+
+  // --- 1. AGING DECLINE ---
+  const agingStartAge = isGk ? 33 : 30;
+  const modelProGraceAge = isGk ? 36 : 34;
+  if (input.age >= agingStartAge && !(prof >= 90 && input.age < modelProGraceAge)) {
+    const yearsOver = input.age - agingStartAge;
+    // BaseDecline scales with age past threshold: 1.5 -> 2.5 -> 3.5 -> 4.5 -> 5.5
+    const baseDecline = 1.5 + Math.min(4, yearsOver) * 1.0;
+    const effectivePenalty = baseDecline * profFactor;
+
+    const physPool = isGk ? AGING_PHYSICAL_ATTRS_GK : AGING_PHYSICAL_ATTRS_OUTFIELD;
+    const physAttrCount = Math.min(physPool.length, yearsOver >= 4 ? 4 : yearsOver >= 2 ? 3 : 2);
+    const shuffledPhys = fisherYatesShuffle(physPool);
+
+    for (let i = 0; i < physAttrCount; i++) {
+      const attr = shuffledPhys[i];
+      const dropAmt = Math.max(1, Math.round(effectivePenalty * (0.65 + random() * 0.45)));
+      const beforeLen = drops.length;
+      applyDrop(attr, dropAmt, 'AGING');
+      if (drops.length > beforeLen) hadAgingDecline = true;
+    }
+
+    // Late-career (35+ outfield) mild technical decline
+    if (!isGk && input.age >= 35) {
+      const techCount = input.age >= 37 ? 2 : 1;
+      const shuffledTech = fisherYatesShuffle(AGING_TECHNICAL_ATTRS_OUTFIELD);
+      for (let i = 0; i < techCount; i++) {
+        const dropAmt = Math.max(1, Math.round((1.5 + (input.age - 35) * 0.5) * profFactor));
+        const beforeLen = drops.length;
+        applyDrop(shuffledTech[i], dropAmt, 'AGING');
+        if (drops.length > beforeLen) hadAgingDecline = true;
+      }
+    }
+  }
+
+  // --- 2. POOR SEASON PERFORMANCE DECLINE (ANY AGE) ---
+  if (
+    input.appearances >= POOR_SEASON_MIN_APPEARANCES &&
+    Number.isFinite(input.averageRating) &&
+    input.averageRating > 0 &&
+    input.averageRating < POOR_SEASON_RATING_THRESHOLD
+  ) {
+    const isVeryPoor = input.averageRating < VERY_POOR_SEASON_RATING_THRESHOLD;
+    const mentalResilience = (prof + det) / 2;
+    let attrCount = isVeryPoor ? 3 : 2;
+    if (mentalResilience >= 80) attrCount = Math.max(1, attrCount - 1);
+    else if (mentalResilience <= 35 && isVeryPoor) attrCount = 4;
+
+    const pool = fisherYatesShuffle(POOR_SEASON_DECLINE_POOLS[category]);
+    const picked = pool.slice(0, Math.min(attrCount, pool.length));
+    for (const attr of picked) {
+      const dropAmt = isVeryPoor && mentalResilience < 70 && random() < 0.45 ? 2 : 1;
+      const beforeLen = drops.length;
+      applyDrop(attr, dropAmt, 'POOR_SEASON');
+      if (drops.length > beforeLen) hadPoorSeasonDecline = true;
+    }
+  }
+
+  if (drops.length === 0) {
+    return {
+      drops: [],
+      updatedAttributes: {},
+      ovrBefore,
+      ovrAfter: ovrBefore,
+      hadAgingDecline: false,
+      hadPoorSeasonDecline: false,
+    };
+  }
+
+  const ovrAfter =
+    input.positionWeights.length > 0
+      ? Math.min(ovrBefore, calculateDynamicOvr(working, input.positionWeights))
+      : ovrBefore;
+
+  return {
+    drops,
+    updatedAttributes,
+    ovrBefore,
+    ovrAfter,
+    hadAgingDecline,
+    hadPoorSeasonDecline,
   };
 }

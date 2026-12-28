@@ -4090,9 +4090,15 @@ export class CompetitionsService implements OnModuleInit {
         suspensionResult = await this.cleanPlayerSuspensions(completedSeason.id, worldId);
       }
 
-      // 6. Khâu 4: Lão hóa cầu thủ & nhân sự (+1 tuổi)
+      // 6. Khâu 4: Lão hóa cầu thủ & nhân sự (+1 tuổi) + Suy giảm chỉ số cuối mùa (lão hóa 30+ & mùa giải tệ)
       let playersAgedCount = 0;
       let staffAgedCount = 0;
+      let seasonalDeclineResult: any = {
+        playersChecked: 0,
+        agingDeclinedCount: 0,
+        poorSeasonDeclinedCount: 0,
+        totalAttributeDrops: 0,
+      };
       if (dto.agePlayers !== false) {
         const updateResult = await this.prisma.$executeRaw`
           UPDATE players 
@@ -4102,6 +4108,14 @@ export class CompetitionsService implements OnModuleInit {
         `;
         playersAgedCount = Number(updateResult);
         staffAgedCount = await this.getAiClubMaintenanceService().ageWorldStaff(worldId);
+        try {
+          seasonalDeclineResult = await this.getAiClubMaintenanceService().applySeasonalAttributeDecline(
+            worldId,
+            completedSeason.id,
+          );
+        } catch (err) {
+          this.logger.warn('[processSeasonTransition] Lỗi suy giảm chỉ số cuối mùa:', err);
+        }
       }
 
       // 6. Khâu 5: Lễ trao giải cá nhân Day 39 & Vinh danh (Mục 5)
@@ -4303,6 +4317,7 @@ export class CompetitionsService implements OnModuleInit {
         continentalQualifications,
         playersAgedCount,
         staffAgedCount,
+        seasonalDeclineResult,
         contractResult,
         suspensionResult,
         financeResult,

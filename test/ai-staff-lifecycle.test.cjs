@@ -190,31 +190,39 @@ test('runDailyMaintenanceForWorld sacks crisis AI clubs, promotes qualified yout
       { id: 501n, world_id: 1n, staff_type: 'COACH', age: 40, ovr: 53, potential: 62, reputation: 1900, nationality_id: 3n, coaching_license: 'C', tactical_style: 'CONTROL_POSSESSION', staff_attributes: { tactical: 54, youth_dev: 62, judge_potential: 60 } },
     ],
     staff_contracts: [
-      // Club 20: all 5 baseline roles (HEAD_COACH 301n will be sacked; HEAD_COACH_YOUTH 302n OVR 54 will be promoted!)
+      // Club 20: all 7 baseline roles (HEAD_COACH 301n will be sacked; HEAD_COACH_YOUTH 302n OVR 54 will be promoted!)
       { id: 1n, club_id: 20n, staff_id: 301n, role: 'HEAD_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE', staff: { tactical_style: 'PARK_THE_BUS' } },
       { id: 2n, club_id: 20n, staff_id: 302n, role: 'HEAD_COACH_YOUTH', squad_type: 'YOUTH_U21', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE', staff: { age: 41, ovr: 54, potential: 65, reputation: 1900, coaching_license: 'C' } },
       { id: 3n, club_id: 20n, staff_id: 303n, role: 'ASSISTANT_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 4n, club_id: 20n, staff_id: 304n, role: 'FITNESS_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 5n, club_id: 20n, staff_id: 305n, role: 'ASSISTANT_COACH_YOUTH', squad_type: 'YOUTH_U21', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
+      { id: 6n, club_id: 20n, staff_id: 306n, role: 'GOALKEEPING_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
+      { id: 7n, club_id: 20n, staff_id: 307n, role: 'PHYSIO', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
 
-      // Club 21: all 5 baseline roles (HEAD_COACH 311n will be sacked; HEAD_COACH_YOUTH 312n OVR 35 too weak to promote -> market offer for HEAD_COACH!)
+      // Club 21: all 7 baseline roles (HEAD_COACH 311n will be sacked; HEAD_COACH_YOUTH 312n OVR 35 too weak to promote -> market offer for HEAD_COACH!)
       { id: 11n, club_id: 21n, staff_id: 311n, role: 'HEAD_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE', staff: { tactical_style: 'PARK_THE_BUS' } },
       { id: 12n, club_id: 21n, staff_id: 312n, role: 'HEAD_COACH_YOUTH', squad_type: 'YOUTH_U21', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE', staff: { age: 40, ovr: 35, potential: 45, reputation: 1000, coaching_license: 'D' } },
       { id: 13n, club_id: 21n, staff_id: 313n, role: 'ASSISTANT_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 14n, club_id: 21n, staff_id: 314n, role: 'FITNESS_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 15n, club_id: 21n, staff_id: 315n, role: 'ASSISTANT_COACH_YOUTH', squad_type: 'YOUTH_U21', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
+      { id: 16n, club_id: 21n, staff_id: 316n, role: 'GOALKEEPING_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
+      { id: 17n, club_id: 21n, staff_id: 317n, role: 'PHYSIO', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
 
       // Club 22: missing FITNESS_COACH (already has PENDING offer)
       { id: 21n, club_id: 22n, staff_id: 321n, role: 'HEAD_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 22n, club_id: 22n, staff_id: 322n, role: 'ASSISTANT_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 23n, club_id: 22n, staff_id: 323n, role: 'HEAD_COACH_YOUTH', squad_type: 'YOUTH_U21', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 24n, club_id: 22n, staff_id: 324n, role: 'ASSISTANT_COACH_YOUTH', squad_type: 'YOUTH_U21', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
+      { id: 25n, club_id: 22n, staff_id: 325n, role: 'GOALKEEPING_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
+      { id: 26n, club_id: 22n, staff_id: 326n, role: 'PHYSIO', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
 
       // Club 23: missing FITNESS_COACH (already 2 REJECTED offers -> fallback generate!)
       { id: 31n, club_id: 23n, staff_id: 331n, role: 'HEAD_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 32n, club_id: 23n, staff_id: 332n, role: 'ASSISTANT_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 33n, club_id: 23n, staff_id: 333n, role: 'HEAD_COACH_YOUTH', squad_type: 'YOUTH_U21', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
       { id: 34n, club_id: 23n, staff_id: 334n, role: 'ASSISTANT_COACH_YOUTH', squad_type: 'YOUTH_U21', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
+      { id: 35n, club_id: 23n, staff_id: 335n, role: 'GOALKEEPING_COACH', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
+      { id: 36n, club_id: 23n, staff_id: 336n, role: 'PHYSIO', squad_type: 'FIRST_TEAM', start_season_id: 1n, start_season_day: 1, salary_currency_id: 1n, status: 'ACTIVE' },
     ],
     staff_offers: [
       { id: 1n, club_id: 22n, staff_id: 500n, role_offered: 'FITNESS_COACH', status: 'PENDING', season_number: 1 },

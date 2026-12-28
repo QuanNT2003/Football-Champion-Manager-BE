@@ -2,6 +2,11 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { clamp, EngineInput, EngineResult } from './match-engine';
 import { MatchRanking } from './match-ranking';
+import {
+  planPostMatchAttributeGains,
+  POST_MATCH_GROWTH_MIN_MINUTES,
+  POST_MATCH_GROWTH_MIN_RATING,
+} from './match-result.rules';
 import { consolidatePlayerStatistics } from '../players/player-statistics';
 import { accumulatedYellowCards, banAppliesToMatch, crossesYellowCardThreshold, disciplineMatchFilter, DisciplineMatch, suspensionCompetition } from '../players/discipline-scope';
 
@@ -199,6 +204,7 @@ export class MatchResultService {
       const remaining = await tx.player_suspensions.findMany({ where: { player_id: playerId, status: 'ACTIVE' } });
       await tx.player_status.update({ where: { player_id: playerId }, data: { is_suspended: remaining.some(b => b.matches_served < b.matches_banned) } });
     }
+    await this.applyPostMatchAttributeGrowth(tx, match, input, result);
     await this.saveStandings(tx, match, input.home.id, input.away.id, result);
     if (match.tie_id) {
       const tie = await tx.knockout_ties.findUnique({ where: { id: match.tie_id } });
@@ -271,6 +277,158 @@ export class MatchResultService {
     }
     for (const row of changed) {
       await tx.stage_standings.update({ where: { id: row.id }, data: { position: row.position } });
+    }
+  }
+
+  private async applyPostMatchAttributeGrowth(
+    tx: Prisma.TransactionClient,
+    match: ResultContext,
+    input: EngineInput,
+    result: EngineResult,
+  ) {
+    if (match.match_type === 'FRIENDLY') return;
+    if (
+      typeof tx.players?.findMany !== 'function' ||
+      typeof tx.player_attributes?.update !== 'function'
+    ) {
+      return;
+    }
+
+    const candidates: Array<{
+      playerId: bigint;
+      rating: number;
+      minutes: number;
+      isMotm: boolean;
+      positionCode: string | null;
+    }> = [];
+
+    for (const side of ['home', 'away'] as const) {
+      const team = result[side];
+      for (const row of team.players) {
+        const s = row.stats;
+        if (!s || s.minutes < POST_MATCH_GROWTH_MIN_MINUTES || s.rating < POST_MATCH_GROWTH_MIN_RATING) {
+          continue;
+        }
+        candidates.push({
+          playerId: BigInt(row.player.id),
+          rating: s.rating,
+          minutes: s.minutes,
+          isMotm: row.player.id === result.motmPlayerId,
+          positionCode: row.finalPosition || row.player.position || null,
+        });
+      }
+    }
+
+    if (candidates.length === 0) return;
+
+    const playerIds = candidates
+      .map((c) => c.playerId)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (typeof tx.$queryRaw === 'function') {
+      await tx.$queryRaw(Prisma.sql`
+        SELECT player_id FROM player_attributes
+        WHERE player_id IN (${Prisma.join(playerIds)})
+        ORDER BY player_id FOR UPDATE
+      `);
+    }
+    const [playerRows, attrCatalog] = await Promise.all([
+      tx.players.findMany({
+        where: { id: { in: playerIds } },
+        select: {
+          id: true,
+          age: true,
+          ovr: true,
+          potential: true,
+          player_attributes: true,
+          player_positions: {
+            select: {
+              is_preferred: true,
+              positions: {
+                select: {
+                  code: true,
+                  position_attributes: {
+                    select: {
+                      attribute_id: true,
+                      multiplier: true,
+                      is_key: true,
+                      attributes: { select: { code: true } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+      typeof tx.attributes?.findMany === 'function'
+        ? tx.attributes.findMany({ select: { id: true, code: true } })
+        : Promise.resolve([]),
+    ]);
+
+    const playerById = new Map(playerRows.map((p) => [p.id.toString(), p]));
+    const attributeIdByCode = new Map(
+      attrCatalog.map((a) => [a.code.toLowerCase(), a.id]),
+    );
+
+    const historyRows: Prisma.player_attribute_historyCreateManyInput[] = [];
+
+    for (const cand of candidates) {
+      const player = playerById.get(cand.playerId.toString());
+      if (!player || !player.player_attributes) continue;
+
+      const preferredPos =
+        player.player_positions?.find((pos) => pos.is_preferred) ||
+        player.player_positions?.[0];
+      const weights = preferredPos?.positions?.position_attributes ?? [];
+      const posCode = preferredPos?.positions?.code || cand.positionCode || 'CM';
+
+      const plan = planPostMatchAttributeGains({
+        rating: cand.rating,
+        minutes: cand.minutes,
+        isMotm: cand.isMotm,
+        age: player.age,
+        ovr: player.ovr,
+        potential: player.potential,
+        positionCode: posCode,
+        attributes: player.player_attributes as unknown as Record<string, any>,
+        positionWeights: weights,
+        seed: (result.seed ^ Number(cand.playerId % 1_000_003n)) >>> 0,
+      });
+
+      if (plan.gains.length === 0) continue;
+
+      const updateData = Object.fromEntries(
+        plan.gains.map((g) => [g.attribute, g.to]),
+      );
+      await tx.player_attributes.update({
+        where: { player_id: cand.playerId },
+        data: updateData,
+      });
+
+      if (plan.ovrAfter > plan.ovrBefore && typeof tx.players?.update === 'function') {
+        await tx.players.update({
+          where: { id: cand.playerId },
+          data: { ovr: plan.ovrAfter },
+        });
+      }
+
+      const reason = `MATCH:${match.id}:RATING:${cand.rating.toFixed(1)}`;
+      for (const gain of plan.gains) {
+        const attrId = attributeIdByCode.get(gain.attribute.toLowerCase());
+        if (attrId != null) {
+          historyRows.push({
+            player_id: cand.playerId,
+            attribute_id: attrId,
+            old_value: gain.from,
+            new_value: gain.to,
+            reason,
+          });
+        }
+      }
+    }
+
+    if (historyRows.length > 0 && typeof tx.player_attribute_history?.createMany === 'function') {
+      await tx.player_attribute_history.createMany({ data: historyRows });
     }
   }
 }

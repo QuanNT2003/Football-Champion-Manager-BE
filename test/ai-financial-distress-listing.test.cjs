@@ -410,10 +410,12 @@ test('P1-4: AiStaffLifecycleService excludes Day 36 sacked coaches from previous
           capturedTerminatedWhere = where;
           return [{ club_id: 10n, staff_id: 701n, role: 'HEAD_COACH', departure_season_number: 3, departure_season_day: 36 }];
         }
-        // Club 10n already has 4 other roles, only missing HEAD_COACH
+        // Club 10n (Tier 3) already has 6 other baseline roles, only missing HEAD_COACH
         return [
           { club_id: 10n, role: 'ASSISTANT_COACH' },
           { club_id: 10n, role: 'FITNESS_COACH' },
+          { club_id: 10n, role: 'GOALKEEPING_COACH' },
+          { club_id: 10n, role: 'PHYSIO' },
           { club_id: 10n, role: 'HEAD_COACH_YOUTH' },
           { club_id: 10n, role: 'ASSISTANT_COACH_YOUTH' },
         ];
@@ -434,4 +436,62 @@ test('P1-4: AiStaffLifecycleService excludes Day 36 sacked coaches from previous
   // Coach 701n (sacked Day 36 of Season 3) was excluded; offer went to 702n!
   assert.equal(createdOffers.length, 1);
   assert.equal(createdOffers[0].staff_id, 702n);
+});
+
+test('AI staff expansion: Tier 1-2 covers 7 baseline + SCOUT (8 roles); Tier 3-4 covers 7 baseline (incl. GK_COACH & PHYSIO) without SCOUT', async () => {
+  const { AiStaffLifecycleService } = require('../dist/modules/competitions/ai-staff-lifecycle.service');
+  const { getAiRequiredStaffRoles } = require('../dist/modules/competitions/ai-club-maintenance.rules');
+
+  assert.equal(getAiRequiredStaffRoles(1).length, 8);
+  assert.equal(getAiRequiredStaffRoles(2).length, 8);
+  assert.equal(getAiRequiredStaffRoles(3).length, 7);
+  assert.equal(getAiRequiredStaffRoles(4).length, 7);
+
+  const createdOffers = [];
+  const createdFallbacks = [];
+  const prisma = {
+    clubs: {
+      findMany: async () => [
+        { id: 10n, country_id: 3n, competitions: { tier: 2 } }, // needs GK_COACH, PHYSIO, SCOUT
+        { id: 20n, country_id: 3n, competitions: { tier: 4 } }, // needs GK_COACH, PHYSIO (NO SCOUT!)
+      ],
+    },
+    currencies: { findFirst: async () => ({ id: 1n, code: 'CASH', is_active: true }) },
+    formations: { findMany: async () => [{ id: 1n }] },
+    staff: {
+      findMany: async () => [
+        { id: 801n, age: 40, ovr: 56, potential: 60, reputation: 2200, nationality_id: 3n, staff_type: 'PHYSIO', coaching_license: 'B', tactical_style: 'BALANCED', staff_attributes: { physiotherapy: 72, injury_prevent: 70, rehabilitation: 70 } },
+        { id: 802n, age: 42, ovr: 58, potential: 62, reputation: 2500, nationality_id: 3n, staff_type: 'SCOUT', coaching_license: 'B', tactical_style: 'BALANCED', staff_attributes: { judge_ability: 74, judge_potential: 75, scout_network: 70 } },
+      ],
+      create: async ({ data }) => { createdFallbacks.push(data); return { id: 9000n, ...data }; },
+    },
+    staff_contracts: {
+      findMany: async ({ where }) => {
+        if (where.status === 'TERMINATED') return [];
+        // Both clubs already have the original 5 roles; missing GK_COACH, PHYSIO (+ SCOUT for Tier 2)
+        return [10n, 20n].flatMap((cid) => [
+          { club_id: cid, role: 'HEAD_COACH' },
+          { club_id: cid, role: 'ASSISTANT_COACH' },
+          { club_id: cid, role: 'FITNESS_COACH' },
+          { club_id: cid, role: 'HEAD_COACH_YOUTH' },
+          { club_id: cid, role: 'ASSISTANT_COACH_YOUTH' },
+        ]);
+      },
+    },
+    staff_offers: {
+      findMany: async () => [],
+      createMany: async ({ data }) => { createdOffers.push(...data); return { count: data.length }; },
+    },
+  };
+
+  const service = new AiStaffLifecycleService(prisma);
+  await service.ensureAiClubsStaffCoverage(1n, { seasonNumber: 4, seasonDay: 1, totalDays: 36 });
+
+  // Tier 2 club 10n sent offers for PHYSIO (801n) and SCOUT (802n), and generated fallback GOALKEEPING_COACH (COACH)
+  assert.ok(createdOffers.some((o) => o.club_id === 10n && o.role_offered === 'PHYSIO' && o.staff_id === 801n));
+  assert.ok(createdOffers.some((o) => o.club_id === 10n && o.role_offered === 'SCOUT' && o.staff_id === 802n));
+  // Tier 4 club 20n sent offer for PHYSIO (801n), generated fallback GOALKEEPING_COACH, and did NOT hire SCOUT!
+  assert.ok(createdOffers.some((o) => o.club_id === 20n && o.role_offered === 'PHYSIO' && o.staff_id === 801n));
+  assert.equal(createdOffers.some((o) => o.club_id === 20n && o.role_offered === 'SCOUT'), false);
+  assert.equal(createdFallbacks.filter((s) => s.staff_type === 'COACH' && s.staff_contracts.create.role === 'GOALKEEPING_COACH').length, 2);
 });
