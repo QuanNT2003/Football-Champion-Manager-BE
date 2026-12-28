@@ -5,6 +5,42 @@ import { MatchRanking } from './match-ranking';
 import { consolidatePlayerStatistics } from '../players/player-statistics';
 import { accumulatedYellowCards, banAppliesToMatch, crossesYellowCardThreshold, disciplineMatchFilter, DisciplineMatch, suspensionCompetition } from '../players/discipline-scope';
 
+export type InjurySeverity = 'MILD' | 'MODERATE' | 'SEVERE';
+
+export interface InjuryTypeRecord {
+  id: bigint;
+  name?: string | null;
+  min_days_mild?: number | null;
+  max_days_mild?: number | null;
+  min_days_moderate?: number | null;
+  max_days_moderate?: number | null;
+  min_days_severe?: number | null;
+  max_days_severe?: number | null;
+}
+
+export function classifyInjurySeverity(days: number): InjurySeverity {
+  if (days >= 21) return 'SEVERE';
+  if (days >= 8) return 'MODERATE';
+  return 'MILD';
+}
+
+export function selectInjuryType(
+  catalog: InjuryTypeRecord[],
+  severity: InjurySeverity,
+  days: number,
+  seedKey: number,
+): InjuryTypeRecord | null {
+  if (!catalog.length) return null;
+  const matching = catalog.filter(item => {
+    const min = severity === 'SEVERE' ? item.min_days_severe : severity === 'MODERATE' ? item.min_days_moderate : item.min_days_mild;
+    const max = severity === 'SEVERE' ? item.max_days_severe : severity === 'MODERATE' ? item.max_days_moderate : item.max_days_mild;
+    return min != null && max != null && days >= min && days <= max;
+  });
+  const pool = matching.length ? matching : catalog;
+  const index = Math.abs(Math.trunc(seedKey)) % pool.length;
+  return pool[index];
+}
+
 interface ResultContext extends DisciplineMatch {
   id: bigint; season_id: bigint | null; competition_season_id: bigint | null;
   stage_id: bigint | null; group_id: bigint | null; tie_id: bigint | null;
@@ -22,8 +58,16 @@ export class MatchResultService {
     ranking: MatchRanking | null = null,
   ) {
     const injuries = [...result.home.players, ...result.away.players].filter(p => p.stats.injured);
-    const injuryType = injuries.length ? await tx.injury_types.findFirst({ orderBy: { id: 'asc' } }) : null;
-    if (injuries.length && !injuryType) throw new Error('Missing injury catalogue; match was not committed');
+    let injuryCatalog: InjuryTypeRecord[] = [];
+    if (injuries.length) {
+      if (typeof tx.injury_types?.findMany === 'function') {
+        injuryCatalog = await tx.injury_types.findMany({ orderBy: { id: 'asc' } });
+      } else {
+        const first = await tx.injury_types.findFirst({ orderBy: { id: 'asc' } });
+        if (first) injuryCatalog = [first];
+      }
+      if (!injuryCatalog.length) throw new Error('Missing injury catalogue; match was not committed');
+    }
     const bansToRefresh = new Set<bigint>();
     const yellowBefore = new Map<bigint, number>();
     if (match.season_id && match.competition_season_id && match.match_type !== 'FRIENDLY') {
@@ -63,6 +107,11 @@ export class MatchResultService {
           aggregateHome: result.aggregateHome, aggregateAway: result.aggregateAway },
       }) } });
 
+      // Leader dressing-room effect (player-traits-system 4.2): a leader (>= 80) on the pitch cushions morale after a defeat.
+      const hasOnPitchLeader = team.players.some(
+        row => row.stats.minutes >= 30 && Number(row.player.mentality?.leadership ?? 0) >= 80,
+      );
+
       for (const row of team.players) {
         const playerId = BigInt(row.player.id), s = row.stats;
         await tx.match_players.updateMany({ where: { lineup_id: lineupId, player_id: playerId }, data: {
@@ -75,27 +124,36 @@ export class MatchResultService {
         if (!s.minutes) continue;
         const won = result.winnerClubId === team.id;
         const lost = result.winnerClubId != null && !won;
+        const leaderCushion = lost && hasOnPitchLeader ? 4 : 0;
         await tx.player_status.update({ where: { player_id: playerId }, data: {
           fitness: Math.round(s.fitnessEnd), fatigue: Math.round(s.fatigueEnd),
-          morale: Math.round(clamp(row.player.status.morale + (won ? 4 : lost ? -3 : 0) + (s.rating - 6) * 1.5, 0, 100)),
+          morale: Math.round(clamp(row.player.status.morale + (won ? 4 : lost ? -3 : 0) + leaderCushion + (s.rating - 6) * 1.5, 0, 100)),
           form: Math.round(clamp(row.player.status.form * .8 + s.rating * 10 * .2, 0, 100)),
           match_sharpness: Math.round(clamp(row.player.status.sharpness + s.minutes / 15, 0, 100)),
           ...(s.injured ? { is_injured: true } : {}), updated_at: new Date(),
         } });
         if (s.injured) {
+          const severity = classifyInjurySeverity(s.injuryDays);
+          const injuryType = selectInjuryType(
+            injuryCatalog,
+            severity,
+            s.injuryDays,
+            result.seed ^ Number(playerId % 1_000_003n),
+          )!;
           const returnDate = new Date(match.match_date);
           returnDate.setUTCDate(returnDate.getUTCDate() + s.injuryDays);
           await tx.injuries.create({ data: {
-            player_id: playerId, injury_type_id: injuryType.id, severity: 'MILD',
+            player_id: playerId, injury_type_id: injuryType.id, severity,
             start_season_id: match.season_id, start_season_day: match.season_day,
             days_injured: s.injuryDays,
             days_remaining: s.injuryDays, expected_return_season_day: match.season_day + s.injuryDays,
             start_date: match.match_date, expected_return_date: returnDate, status: 'ACTIVE',
           } });
+          const injuryLabel = injuryType.name ? ` (${injuryType.name})` : '';
           await tx.club_news.create({ data: {
             club_id: BigInt(team.id), season_id: match.season_id, news_type: 'INJURY',
             title: `Chấn thương: ${row.player.name}`,
-            content: `${row.player.name} chấn thương trong trận ${input.home.name} ${result.homeScore}-${result.awayScore} ${input.away.name}, dự kiến nghỉ ${s.injuryDays} ngày.`,
+            content: `${row.player.name} chấn thương${injuryLabel} trong trận ${input.home.name} ${result.homeScore}-${result.awayScore} ${input.away.name}, dự kiến nghỉ ${s.injuryDays} ngày.`,
             published_at: new Date(),
           } });
         }
@@ -197,6 +255,22 @@ export class MatchResultService {
       where: { stage_id: match.stage_id, group_id: match.group_id },
       orderBy: [{ points: 'desc' }, { goal_difference: 'desc' }, { goals_for: 'desc' }, { club_id: 'asc' }],
     });
-    for (const [i, row] of standings.entries()) await tx.stage_standings.update({ where: { id: row.id }, data: { position: i + 1 } });
+    const changed = standings
+      .map((row, i) => ({ id: row.id, position: i + 1, prevPosition: row.position }))
+      .filter(row => row.prevPosition !== row.position);
+    if (!changed.length) return;
+    if (changed.length > 1 && typeof tx.$executeRaw === 'function') {
+      const cases = changed.map(row => Prisma.sql`WHEN ${row.id} THEN ${row.position}`);
+      const ids = changed.map(row => row.id);
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE stage_standings
+        SET position = CASE id ${Prisma.join(cases, ' ')} ELSE position END
+        WHERE stage_id = ${match.stage_id} AND id IN (${Prisma.join(ids)})
+      `);
+      return;
+    }
+    for (const row of changed) {
+      await tx.stage_standings.update({ where: { id: row.id }, data: { position: row.position } });
+    }
   }
 }

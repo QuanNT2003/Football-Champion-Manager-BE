@@ -113,8 +113,8 @@ test('a finished match persists full reports, player totals, standings and repro
   assert.equal(state.stats.reduce((n, s) => n + s.motm, 0), 1);
   const home = state.lineups.find(l => l.club_id === 10n).tactics_snapshot.engine;
   const away = state.lineups.find(l => l.club_id === 20n).tactics_snapshot.engine;
-  assert.equal(home.version, '2.5.0');
-  assert.equal(home.config.executionModel, 'contextual_actions_v1');
+  assert.equal(home.version, '2.6.0');
+  assert.equal(home.config.executionModel, 'contextual_actions_v2');
   assert.equal(home.config.playerFitModel, 'position_role_v1');
   assert.equal(home.config.tacticalModel, 'contextual_v2');
   assert.equal(home.config.rulesetHash, require('../dist/modules/matches/tactical-rulebook-v2').TACTICAL_RULEBOOK_V2.hash);

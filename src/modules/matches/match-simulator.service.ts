@@ -12,7 +12,7 @@ import { publicEngineLineup } from './match-report';
 import { updateMatchRankingPoints } from './match-ranking';
 import { engineTraits } from '@/common/player-play-styles';
 import { PLAYER_FIT_MODEL, positionAbilityAt } from './player-suitability';
-import { MATCH_EXECUTION_MODEL } from './match-action-policy';
+import { MATCH_EXECUTION_MODEL_V2 } from './match-engine-v2-6-policy';
 
 const MATCH_TRANSACTION_TIMEOUT_MS = 30_000;
 
@@ -77,6 +77,7 @@ export class MatchSimulatorService {
           coordinates: row.slot ? { x: Number(row.slot.x), y: Number(row.slot.y) } : undefined,
           started: row.lineup_role === 'STARTING', shirtNumber: p.squad_number,
           ovr: p.ovr, positionAbility: ability, positionAbilities, isCaptain: ready.captainPlayerIds.includes(p.id),
+          preferredFoot: p.preferred_foot ?? null,
           attributes: Object.fromEntries(ATTRIBUTE_KEYS.map(k => [k, Number(p.player_attributes?.[k] ?? p.ovr)])),
           mentality: p.player_mentality ? Object.fromEntries(Object.entries(p.player_mentality).filter(([key]) => key !== 'player_id').map(([key, v]) => [key, Number(v)])) : {},
           traits: engineTraits(p.player_tactics, natural?.positions.code || position),
@@ -101,7 +102,7 @@ export class MatchSimulatorService {
     }
     const input: EngineInput = { seed: randomInt(0, 0x100000000), home: normalizeTeam(teams[0]), away: normalizeTeam(teams[1]), rules,
       config: { tacticalModel: 'contextual_v2', rulesetVersion: TACTICAL_RULEBOOK.version, rulesetHash: TACTICAL_RULEBOOK.hash,
-        cardRate: MATCH_CARD_RATE, playerFitModel: PLAYER_FIT_MODEL, executionModel: MATCH_EXECUTION_MODEL } };
+        cardRate: MATCH_CARD_RATE, playerFitModel: PLAYER_FIT_MODEL, executionModel: MATCH_EXECUTION_MODEL_V2 } };
     const result = simulateMatchEngine(input);
     const ranking = ranked ? await updateMatchRankingPoints(tx, homeClub.world_id, input.home.id, input.away.id, result) : null;
     await this.results.persist(tx, match, input, result, prepared, ranking);

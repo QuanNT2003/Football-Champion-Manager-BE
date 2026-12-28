@@ -14,7 +14,7 @@
     "test:news": "npm run build && node --test test/club-news.test.cjs",
     "test:availability": "npm run build && node --test test/player-availability.test.cjs test/discipline-scope.test.cjs test/match-results.test.cjs test/match-lineup.test.cjs",
     "test:rankings": "npm run build && node --test test/match-ranking.test.cjs test/club-rankings.test.cjs",
-    "test:engine": "npm run build && node --test test/match-engine.test.cjs test/match-engine-contextual.test.cjs test/match-engine-contextual-v2.test.cjs test/match-engine-fit.test.cjs test/match-engine-actions.test.cjs test/match-action-policy.test.cjs test/player-suitability.test.cjs test/tactical-dominance.test.cjs test/tactical-matchups.test.cjs test/tactics-instructions.test.cjs test/match-results.test.cjs test/discipline-scope.test.cjs test/match-lineup.test.cjs test/match-ranking.test.cjs test/club-rankings.test.cjs",
+    "test:engine": "npm run build && node --test test/match-engine.test.cjs test/match-engine-contextual.test.cjs test/match-engine-contextual-v2.test.cjs test/match-engine-fit.test.cjs test/match-engine-actions.test.cjs test/match-engine-actions-v2.test.cjs test/match-engine-v2-6.test.cjs test/match-action-policy.test.cjs test/player-suitability.test.cjs test/tactical-dominance.test.cjs test/tactical-matchups.test.cjs test/tactics-instructions.test.cjs test/match-results.test.cjs test/discipline-scope.test.cjs test/match-lineup.test.cjs test/match-ranking.test.cjs test/club-rankings.test.cjs test/match-auto-scheduler.test.cjs",
     "test:lineups": "npm run build && node --test test/match-lineup.test.cjs",
     "test:facilities": "npm run build && node --test test/facilities.test.cjs",
     "test:training": "npm run build && node --test test/training.test.cjs",

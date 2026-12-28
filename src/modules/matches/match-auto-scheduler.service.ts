@@ -14,6 +14,47 @@ export function formatUtcClock(now: Date): string {
   return `${pad(now.getUTCHours())}:${pad(now.getUTCMinutes())}:${pad(now.getUTCSeconds())}`;
 }
 
+export interface DueMatchCandidate {
+  id: bigint;
+  stageId: bigint | null;
+}
+
+/**
+ * Groups matches into concurrent execution chunks of size <= maxConcurrent such that
+ * no two matches in the same chunk share the same non-null stage_id, preventing
+ * `competition_stages FOR UPDATE` row-lock contention during simultaneous kickoffs.
+ */
+export function partitionConflictFreeChunks(
+  matches: DueMatchCandidate[],
+  maxConcurrent: number = MAX_CONCURRENT_MATCHES,
+): bigint[][] {
+  const limit = Math.max(1, Math.trunc(maxConcurrent));
+  const pending = [...matches];
+  const chunks: bigint[][] = [];
+
+  while (pending.length) {
+    const chunk: bigint[] = [];
+    const usedStages = new Set<string>();
+    const deferred: DueMatchCandidate[] = [];
+
+    for (const item of pending) {
+      const stageKey = item.stageId != null ? item.stageId.toString() : null;
+      if (chunk.length < limit && (stageKey === null || !usedStages.has(stageKey))) {
+        chunk.push(item.id);
+        if (stageKey !== null) usedStages.add(stageKey);
+      } else {
+        deferred.push(item);
+      }
+    }
+
+    if (chunk.length) chunks.push(chunk);
+    pending.length = 0;
+    pending.push(...deferred);
+  }
+
+  return chunks;
+}
+
 @Injectable()
 export class MatchAutoSchedulerService implements OnApplicationBootstrap {
   private readonly logger = new Logger(MatchAutoSchedulerService.name);
@@ -58,21 +99,29 @@ export class MatchAutoSchedulerService implements OnApplicationBootstrap {
           whereParts.push(Prisma.sql`id NOT IN (${Prisma.join(skipIds)})`);
         }
 
-        const dueMatches = await this.prisma.$queryRaw<Array<{ id: bigint | number | string }>>(Prisma.sql`
-          SELECT id
+        const dueMatches = await this.prisma.$queryRaw<Array<{ id: bigint | number | string; stage_id?: bigint | number | string | null }>>(Prisma.sql`
+          SELECT id, stage_id
           FROM matches
           WHERE ${Prisma.join(whereParts, ' AND ')}
           ORDER BY season_day ASC, kickoff_time ASC, id ASC
           LIMIT ${BATCH_SIZE}
         `);
-        const batchIds = dueMatches.map(match => BigInt(match.id)).filter(id => !seenIds.has(id));
-        if (!batchIds.length) break;
+        const batchCandidates: DueMatchCandidate[] = [];
+        for (const match of dueMatches) {
+          const id = BigInt(match.id);
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
+          batchCandidates.push({
+            id,
+            stageId: match.stage_id != null ? BigInt(match.stage_id) : null,
+          });
+        }
+        if (!batchCandidates.length) break;
 
-        batchIds.forEach(id => seenIds.add(id));
-        totalDue += batchIds.length;
+        totalDue += batchCandidates.length;
 
-        for (let offset = 0; offset < batchIds.length; offset += MAX_CONCURRENT_MATCHES) {
-          const chunk = batchIds.slice(offset, offset + MAX_CONCURRENT_MATCHES);
+        const chunks = partitionConflictFreeChunks(batchCandidates, MAX_CONCURRENT_MATCHES);
+        for (const chunk of chunks) {
           const outcomes = await Promise.allSettled(chunk.map(matchId => this.simulator.simulateMatch(matchId)));
           outcomes.forEach((outcome, index) => {
             if (outcome.status === 'rejected') {

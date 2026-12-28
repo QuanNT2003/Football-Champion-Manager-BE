@@ -41,8 +41,12 @@ function fixture() {
     nextId: 1000n, formations: [formation(1n), formation(2n)],
     players: [10n, 20n].flatMap((clubId, team) => Array.from({ length: 22 }, (_, i) => player(BigInt(team * 100 + i + 1), clubId, i))),
     tactics: [], positions: [], lineups: [], matchPlayers: [], events: [], transactions: [], balance: 0,
-    locks: [], queries: [], rankBatches: [], rankHistory: [], failEvents: false,
+    locks: [], queries: [], rankBatches: [], standingBatches: [], rankHistory: [], failEvents: false,
     stats: [], bans: [], injuries: [], standings: [], news: [], failNews: false,
+    injuryTypes: [
+      { id: 1n, name: 'Căng cơ nhẹ', min_days_mild: 2, max_days_mild: 7, min_days_moderate: 10, max_days_moderate: 20, min_days_severe: 30, max_days_severe: 60 },
+      { id: 2n, name: 'Rách cơ đùi', min_days_mild: 4, max_days_mild: 7, min_days_moderate: 8, max_days_moderate: 20, min_days_severe: 21, max_days_severe: 90 },
+    ],
     clubs: [
       { id: 10n, world_id: 1n, ranking_points: 1000, world_rank: 2, previous_world_rank: 0 },
       { id: 20n, world_id: 1n, ranking_points: 1000, world_rank: 3, previous_world_rank: 0 },
@@ -66,6 +70,20 @@ function fixture() {
   const tx = {
     $queryRaw: async (strings, value) => { state.locks.push([strings.join('?'), value]); return []; },
     $executeRaw: async query => {
+      if (query.sql.includes('UPDATE stage_standings')) {
+        const values = query.values, size = (values.length - 1) / 3;
+        if (!Number.isInteger(size)) throw new Error('Unexpected standings SQL');
+        const stageId = values[size * 2];
+        const ids = new Set(values.slice(size * 2 + 1));
+        const positions = new Map(Array.from({ length: size }, (_, i) => [values[i * 2], values[i * 2 + 1]]));
+        state.standingBatches.push({ sql: query.sql, values: structuredClone(values) });
+        let changed = 0;
+        for (const row of state.standings) if (row.stage_id === stageId && ids.has(row.id)) {
+          row.position = positions.get(row.id);
+          changed++;
+        }
+        return changed;
+      }
       // Emulate the parameterized CASE update against this fixture's in-memory clubs.
       const values = query.values, size = (values.length - 1) / 3;
       if (!Number.isInteger(size) || !query.sql.includes('previous_world_rank = world_rank')) throw new Error('Unexpected ranking SQL');
@@ -152,7 +170,10 @@ function fixture() {
       updateMany: async ({ where, data }) => { for (const p of state.matchPlayers.filter(p => p.lineup_id === where.lineup_id && p.player_id === where.player_id)) Object.assign(p, data); },
     },
     match_events: { createMany: async ({ data }) => { if (state.failEvents) throw new Error('event persistence failed'); state.events.push(...data.map(e => ({ id: id(), ...e }))); } },
-    injury_types: { findFirst: async () => ({ id: 1n }) },
+    injury_types: {
+      findFirst: async () => state.injuryTypes[0] || null,
+      findMany: async () => state.injuryTypes,
+    },
     injuries: { create: async ({ data }) => { const row = { id: id(), ...data }; state.injuries.push(row); state.players.find(p => p.id === data.player_id).injuries.push(row); return row; } },
     player_status: { update: async ({ where, data }) => Object.assign(state.players.find(p => p.id === where.player_id).player_status, data) },
     player_statistics: {

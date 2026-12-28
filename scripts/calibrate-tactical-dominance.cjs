@@ -9,7 +9,7 @@ const scenario = option('scenario', 'normal');
 const playerFitModel = option('player-fit', '');
 const executionModel = option('execution', '');
 assert.ok(['', 'position_role_v1'].includes(playerFitModel));
-assert.ok(['', 'contextual_actions_v1'].includes(executionModel));
+assert.ok(['', 'contextual_actions_v1', 'contextual_actions_v2'].includes(executionModel));
 assert.ok(!executionModel || playerFitModel === 'position_role_v1');
 assert.ok(['normal', 'counterplay', 'stronger_opponent', 'tired_favored', 'weak_staff'].includes(scenario));
 assert.ok(samples >= 2 && samples <= 1000 && Number.isInteger(samples));
@@ -53,7 +53,7 @@ for (const strength of strengths.length ? strengths : [undefined]) {
   const { run, book } = sourceModel(strength);
   const pairs = suite === 'all' ? book.formationPairs.filter(p => p.basePenalty).map(p => ({ opponent: p.disadvantaged, favored: p.winner,
     tactic: guide.find(g => g.favored === p.winner)?.tactic || baseline.home.tactic })) : guide;
-  const report = { engine: executionModel ? '2.5.0' : playerFitModel ? '2.4.0' : '2.3.0', ...(playerFitModel ? { playerFitModel } : {}),
+  const report = { engine: executionModel === 'contextual_actions_v2' ? '2.6.0' : executionModel ? '2.5.0' : playerFitModel ? '2.4.0' : '2.3.0', ...(playerFitModel ? { playerFitModel } : {}),
     ...(executionModel ? { executionModel } : {}), ruleset: book.version, hash: book.hash, strength: book.dominance.strength,
     sourceHash: strength == null ? require('./tactical-source-fingerprint.cjs')(executionModel) : null,
     guideHash: require('./tactical-source-fingerprint.cjs').guideHash(),

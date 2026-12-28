@@ -1,5 +1,5 @@
-import { simulateMatchEngine as simulatePrevious } from './match-engine.v2-4';
-import { effectiveTactic, normalizeInstructions, normalizeTeam, playerRole } from './tactic-normalizer';
+import { simulateMatchEngine as simulatePreviousV25 } from './match-engine.v2-5';
+import { effectiveTactic, normalizeInstructions, normalizeTeam } from './tactic-normalizer';
 import { matchupEffects, structuralFactor, TacticalState, transitionSpace } from './tactical-matchups';
 import { decidePossession, defensivePolicy, keeperPolicy } from './player-decision-policy';
 import { TACTICAL_RULEBOOK } from './tactical-rulebook';
@@ -7,10 +7,36 @@ import { TACTICAL_RULEBOOK_V2 } from './tactical-rulebook-v2';
 import { tacticalLeverage } from './tactical-dominance';
 import { tacticalAdvice } from './coaching-adaptation';
 import { PLAYER_FIT_MODEL, positionAbilityAt, roleExecutionFactor } from './player-suitability';
-import { MATCH_EXECUTION_MODEL, chooseCaptain, chooseContextualShot, contextualPlayerAdjustment, dribbleProbability,
-  offsideProbability, positionDepth, receptionWeight, speedAdvantage, ActionRoute } from './match-action-policy';
+import {
+  MATCH_EXECUTION_MODEL,
+  chooseCaptain,
+  chooseContextualShot,
+  contextualPlayerAdjustment,
+  offsideProbability,
+  positionDepth,
+  receptionWeight,
+  speedAdvantage,
+  ActionRoute,
+} from './match-action-policy';
+import {
+  MATCH_EXECUTION_MODEL_V2,
+  calculatePlayerRatingV2,
+  captainRallyFactor,
+  dribbleProbabilityV2,
+  leadManagementProfile,
+  playerRoleV2,
+  preferredFootModifier,
+  resolveCornerOutcome,
+  resolveFreeKickPlan,
+  roleFactorV2,
+  scoreSubstitutionUrgency,
+  tacticalSubDuty,
+  teamFoulWeight,
+  tickFoulProbability,
+} from './match-engine-v2-6-policy';
+
 /** Pure, seeded match simulation. Coefficients are game balance defaults, not real-world forecasts. */
-export const MATCH_ENGINE_VERSION = '2.5.0';
+export const MATCH_ENGINE_VERSION = '2.6.0';
 export const MATCH_CARD_RATE = 2 / 3;
 export const USER_CLUB_ATTRIBUTE_BONUS = 14;
 // Strictly below 24 points, including extra time and integer persistence.
@@ -24,6 +50,7 @@ export interface EnginePlayer {
   id: string; name: string; position: string; formationPositionId: string | null;
   role: string; duty: string; started: boolean; shirtNumber: number | null;
   ovr: number; positionAbility: number; isCaptain: boolean;
+  preferredFoot?: string | null;
   positionAbilities?: Record<string, number>;
   attributes: Partial<Record<AttributeKey, number>>;
   mentality: Record<string, number>;
@@ -53,7 +80,7 @@ export interface EngineInput {
   config?: { userAttributeBonus?: number; injuryRate?: number; homeAdvantage?: number;
     cardRate?: number; // Omitted in old snapshots: preserve their original card probability.
     playerFitModel?: typeof PLAYER_FIT_MODEL;
-    executionModel?: typeof MATCH_EXECUTION_MODEL;
+    executionModel?: typeof MATCH_EXECUTION_MODEL | typeof MATCH_EXECUTION_MODEL_V2;
     tacticalModel?: 'legacy' | 'contextual_v1' | 'contextual_v2'; rulesetVersion?: string; rulesetHash?: string };
 }
 export type MatchPhase = 'FIRST_HALF' | 'SECOND_HALF' | 'EXTRA_FIRST' | 'EXTRA_SECOND' | 'SHOOTOUT';
@@ -185,8 +212,10 @@ const isDefender = (p: RuntimePlayer) => ['CB', 'SW', 'LB', 'RB', 'LWB', 'RWB'].
 const isForward = (p: RuntimePlayer) => ['ST', 'SS', 'LW', 'RW', 'LAM', 'RAM', 'AM'].includes(p.finalPosition);
 
 export function simulateMatchEngine(input: EngineInput): EngineResult {
-  if (input.config?.executionModel === undefined) return simulatePrevious(input);
-  if (input.config.executionModel !== MATCH_EXECUTION_MODEL || input.config.playerFitModel !== PLAYER_FIT_MODEL || input.config.tacticalModel !== 'contextual_v2') {
+  if (input.config?.executionModel === undefined || input.config.executionModel === MATCH_EXECUTION_MODEL) {
+    return simulatePreviousV25(input as Parameters<typeof simulatePreviousV25>[0]);
+  }
+  if (input.config.executionModel !== MATCH_EXECUTION_MODEL_V2 || input.config.playerFitModel !== PLAYER_FIT_MODEL || input.config.tacticalModel !== 'contextual_v2') {
     throw new Error('Unsupported execution model; replay requires the recorded model');
   }
   const dominance = input.config.tacticalModel === 'contextual_v2';
@@ -204,6 +233,8 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
   const rng = seededRandom(input.seed);
   const home = runtimeTeam(input.home), away = runtimeTeam(input.away);
   const teams = [home, away];
+  const opponentOf = (team: RuntimeTeam) => team === home ? away : home;
+  const leadProfile = (team: RuntimeTeam) => leadManagementProfile(team.score - opponentOf(team).score);
   const events: EngineEvent[] = [];
   const bonus = clamp(input.config?.userAttributeBonus ?? USER_CLUB_ATTRIBUTE_BONUS, 0, 30);
   let minute = 0, addedTime = 0, elapsed = 0;
@@ -244,17 +275,8 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const effects = matchupEffects(state, opposing, rulebook); matchupCache.set(state, { opponent: opposing, effects }); return effects;
   };
   const coachFactor = (n: number) => .92 + n / 100 * .20;
-  const roleFactor = (p: RuntimePlayer, mode: 'attack' | 'defense' | 'control') => {
-    // Assigned responsibilities own the bonus in v2.4; an unrelated natural style cannot add another one.
-    const role = (playerFit ? (p.player.role === 'STANDARD' ? String(p.player.traits.primary_style || '') : p.player.role)
-      : `${p.player.role} ${p.player.traits.primary_style || ''} ${p.player.traits.secondary_style || ''}`).toUpperCase();
-    const attack = /POACHER|ADVANCED_FORWARD|TARGET_MAN|INSIDE_FORWARD|WINGER|SHADOW_STRIKER/.test(role);
-    const control = /PLAYMAKER|REGISTA|FALSE_NINE|FALSE_9|BOX_TO_BOX|MEZZALA/.test(role);
-    const defense = /ANCHOR|BALL_WINNING|STOPPER|COVER|DEFENSIVE|SWEEPER/.test(role);
-    return 1 + (mode === 'attack' && attack || mode === 'control' && control || mode === 'defense' && defense ? .07 : 0) +
-      (mode === 'defense' && has(p, 'tight_marking') ? .04 : 0) +
-      (p.player.duty === 'ATTACK' && mode === 'attack' || p.player.duty === 'DEFEND' && mode === 'defense' ? .05 : 0);
-  };
+  const roleFactor = (p: RuntimePlayer, mode: 'attack' | 'defense' | 'control') =>
+    roleFactorV2(p.player, mode, has(p, 'tight_marking'));
   const power = (team: RuntimeTeam, mode: 'attack' | 'defense' | 'control') => {
     const players = outfield(team);
     const keys: AttributeKey[] = mode === 'attack' ? ['fin', 'otb', 'acc', 'tec', 'cmp']
@@ -265,26 +287,28 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
       return [skill(p, keys, team) * roleFactor(p, mode), weight];
     });
     let result = weighted.reduce((n, [v, w]) => n + v * w, 0) / Math.max(1, weighted.reduce((n, [, w]) => n + w, 0));
-    // Contextual mode owns structure here; legacy retains the former line-count multiplier.
     result *= structuralFactor(tacticalState(team), mode);
+    const lead = leadProfile(team);
+    const effectiveTempo = clamp(team.tactic.tempo - lead.tempoReduction, 15, 100);
+    const effectivePressing = clamp(team.tactic.pressing - lead.pressingReduction, 15, 100);
     const mentality = team.tactic.mentality.toUpperCase();
     const aggression = ['VERY_ATTACKING', 'ALL_OUT_ATTACK'].includes(mentality) ? 1 : mentality === 'ATTACKING' ? .65
       : ['VERY_DEFENSIVE', 'DEFENSIVE'].includes(mentality) ? -.75 : mentality === 'CAUTIOUS' ? -.4 : 0;
-    if (mode === 'attack') result *= 1 + aggression * .16 + (team.tactic.tempo - 50) / 500;
-    if (mode === 'defense') result *= 1 - aggression * .10 + (team.tactic.pressing - 50) / 600;
-    if (mode === 'control') result *= 1 + (team.tactic.passingStyle === 'SHORT' ? .10 : ['DIRECT', 'LONG'].includes(team.tactic.passingStyle) ? -.06 : 0);
+    if (mode === 'attack') result *= (1 + aggression * .16 + (effectiveTempo - 50) / 500) * lead.attackScale;
+    if (mode === 'defense') result *= 1 - aggression * .10 + (effectivePressing - 50) / 600;
+    if (mode === 'control') result *= (1 + (team.tactic.passingStyle === 'SHORT' ? .10 : ['DIRECT', 'LONG'].includes(team.tactic.passingStyle) ? -.06 : 0)) * lead.controlScale;
     result *= coachFactor(team.coaching[mode === 'attack' ? 'attack' : mode === 'defense' ? 'defense' : 'control']);
     result *= Math.pow(players.length / 10, .8);
     if (team === home) result *= input.config?.homeAdvantage ?? 1.05;
-    const behind = team.score < (team === home ? away.score : home.score);
+    const behind = team.score < opponentOf(team).score;
     if (behind) {
       const determination = average(players.map(p => value(p.player.mentality, 'determination') * .8 + value(p.player.mentality, 'ambition') * .2));
       result *= 1 + (determination + team.coaching.motivation - 100) / 1400;
-    } else if (team.score > (team === home ? away.score : home.score)) {
+    } else if (team.score > opponentOf(team).score) {
       result *= 1 - average(players.map(p => value(p.player.mentality, 'complacency'))) / 2500;
     }
     const leader = active(team).find(p => p.player.isCaptain);
-    if (leader) result *= 1 + (value(leader.player.mentality, 'leadership') - 50) / 2000;
+    result *= captainRallyFactor(leader ? value(leader.player.mentality, 'leadership') : null, behind);
     return Math.max(1, result);
   };
   const choose = (players: RuntimePlayer[], weight: (p: RuntimePlayer) => number) => {
@@ -306,62 +330,70 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const extra = phase.startsWith('EXTRA');
     if (team.statistics.substitutions >= (extra ? 6 : 5) ||
         team.subWindows >= (extra ? 4 : 3) && team.lastSubMinute !== minute && minute !== 45) return false;
-    let bench = team.players.filter(p => !p.used && !p.stats.injured &&
+    const bench = team.players.filter(p => !p.used && !p.stats.injured &&
       (outgoing.finalPosition === 'GK' ? p.player.position === 'GK' : p.player.position !== 'GK'));
     if (!bench.length) return false;
-    if (playerFit) {
-      const suitability = (p: RuntimePlayer) => {
-        const assigned = { ...p.player, role: outgoing.player.role, duty: outgoing.player.duty };
-        const fit = .72 + positionAbilityAt(p.player, outgoing.finalPosition) / 100 * .28;
-        return p.player.ovr * fit * roleExecutionFactor(assigned) * (.65 + p.stats.fitnessEnd / 100 * .35);
-      };
-      bench.sort((a, b) => suitability(b) - suitability(a) || a.player.id.localeCompare(b.player.id));
-    } else {
-      bench = bench.sort((a, b) => (b.player.position === outgoing.finalPosition ? 100 : 0) + b.player.ovr + b.stats.fitnessEnd / 10 -
-        (a.player.position === outgoing.finalPosition ? 100 : 0) - a.player.ovr - a.stats.fitnessEnd / 10);
-    }
+    const adaptedDuty = forced
+      ? outgoing.player.duty
+      : tacticalSubDuty(outgoing.player.duty, outgoing.finalPosition, team.score - opponentOf(team).score, minute, team.coaching.decisions);
+    const suitability = (p: RuntimePlayer) => {
+      const assigned = { ...p.player, role: outgoing.player.role, duty: adaptedDuty };
+      const fit = .72 + positionAbilityAt(p.player, outgoing.finalPosition) / 100 * .28;
+      return p.player.ovr * fit * roleExecutionFactor(assigned) * (.65 + p.stats.fitnessEnd / 100 * .35);
+    };
+    bench.sort((a, b) => suitability(b) - suitability(a) || a.player.id.localeCompare(b.player.id));
     const incoming = bench[0];
     remove(team, outgoing, false);
     incoming.active = true; incoming.used = true; incoming.enteredElapsed = elapsed;
     incoming.stats.enteredMinute = minute;
     incoming.finalPosition = outgoing.finalPosition; incoming.formationPositionId = outgoing.formationPositionId;
-    incoming.player = { ...incoming.player, role: outgoing.player.role, duty: outgoing.player.duty,
+    incoming.player = { ...incoming.player, role: outgoing.player.role, duty: adaptedDuty,
       coordinates: outgoing.player.coordinates, instructions: [...outgoing.player.instructions],
-      positionAbility: playerFit ? positionAbilityAt(incoming.player, outgoing.finalPosition)
-        : incoming.player.position === outgoing.finalPosition ? incoming.player.positionAbility : 55,
-      ...(playerFit ? { position: outgoing.finalPosition } : {}) };
+      positionAbility: positionAbilityAt(incoming.player, outgoing.finalPosition),
+      position: outgoing.finalPosition };
     ensureCaptain(team);
     team.statistics.substitutions++;
     if (team.lastSubMinute !== minute && minute !== 45) team.subWindows++;
     team.lastSubMinute = minute;
+    stateCache.delete(team);
     emit('SUBSTITUTION', team, incoming, outgoing, { forced, decisionSkill: round(team.coaching.decisions) });
     return true;
   };
   const adapt = (team: RuntimeTeam, opponent: RuntimeTeam) => {
     if (![45, 60, 75, 105].includes(minute) || addedTime || team.changes >= 3) return;
-    if (team.coaching.decisions < 45) return;
+    const lead = leadProfile(team);
+    if (team.coaching.decisions < 45 && !lead.shouldEaseMentality) return;
     const previous = JSON.stringify(team.tactic);
     let adjusted: RuntimePlayer | undefined;
     let instructionChanged = false;
-    if (team.score < opponent.score && minute >= 60) {
+    if (lead.shouldEaseMentality) {
+      // Leading by 3+ goals: dial down attacking frenzy and tempo to see the match out realistically.
+      if (!['CAUTIOUS', 'DEFENSIVE', 'VERY_DEFENSIVE'].includes(team.tactic.mentality.toUpperCase())) {
+        team.tactic.mentality = 'CAUTIOUS';
+      }
+      team.tactic.tempo = clamp(team.tactic.tempo - 10, 20, 90);
+      team.tactic.pressing = clamp(team.tactic.pressing - 10, 20, 90);
+    } else if (team.score < opponent.score && minute >= 60) {
       team.tactic.mentality = 'ATTACKING'; team.tactic.tempo = clamp(team.tactic.tempo + 8, 20, 90);
     } else if (team.score > opponent.score && minute >= 75) {
       team.tactic.mentality = 'CAUTIOUS'; team.tactic.pressing = clamp(team.tactic.pressing - 10, 20, 90);
     }
-    // Assistants identify an existing structural problem; weaker staff react later and may miss it.
-    const problem = currentMatchup(team, opponent);
-    const readQuality = team.coaching.decisions / 100;
-    if (minute >= (readQuality >= .75 ? 45 : 60) && (dominance ? problem.pressure.total > .25 : problem.total > .025) && rng() < readQuality) {
-      Object.assign(team.tactic, tacticalAdvice(team.tactic, problem,
-        team.statistics.passesCompleted / Math.max(1, team.statistics.passes)));
-      const adjustment = contextualPlayerAdjustment(tacticalState(team).players, problem);
-      if (adjustment) {
-        adjusted = active(team).find(p => p.player.id === adjustment.id);
-        if (adjusted) adjusted.player = { ...adjusted.player, role: adjustment.role, duty: adjustment.duty };
-      }
-      if (problem.mitigationIds.includes('M07') && !team.input.instructions.includes('WING_PLAY') &&
-          outfield(team).some(p => ['LW', 'RW', 'LM', 'RM', 'LWB', 'RWB'].includes(p.finalPosition))) {
-        team.input.instructions = normalizeInstructions([...team.input.instructions, 'WING_PLAY']); instructionChanged = true;
+    if (team.coaching.decisions >= 45 && !lead.shouldEaseMentality) {
+      // Assistants identify an existing structural problem; weaker staff react later and may miss it.
+      const problem = currentMatchup(team, opponent);
+      const readQuality = team.coaching.decisions / 100;
+      if (minute >= (readQuality >= .75 ? 45 : 60) && (dominance ? problem.pressure.total > .25 : problem.total > .025) && rng() < readQuality) {
+        Object.assign(team.tactic, tacticalAdvice(team.tactic, problem,
+          team.statistics.passesCompleted / Math.max(1, team.statistics.passes)));
+        const adjustment = contextualPlayerAdjustment(tacticalState(team).players, problem);
+        if (adjustment) {
+          adjusted = active(team).find(p => p.player.id === adjustment.id);
+          if (adjusted) adjusted.player = { ...adjusted.player, role: adjustment.role, duty: adjustment.duty };
+        }
+        if (problem.mitigationIds.includes('M07') && !team.input.instructions.includes('WING_PLAY') &&
+            outfield(team).some(p => ['LW', 'RW', 'LM', 'RM', 'LWB', 'RWB'].includes(p.finalPosition))) {
+          team.input.instructions = normalizeInstructions([...team.input.instructions, 'WING_PLAY']); instructionChanged = true;
+        }
       }
     }
     if (previous !== JSON.stringify(team.tactic) || adjusted || instructionChanged) {
@@ -369,34 +401,95 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
       stateCache.delete(team);
       emit('TACTICAL_CHANGE', team, adjusted, undefined, { mentality: team.tactic.mentality, tempo: team.tactic.tempo,
         pressing: team.tactic.pressing, passingStyle: team.tactic.passingStyle, defensiveLine: team.tactic.defensiveLine,
-        ...(adjusted ? { role: adjusted.player.role, duty: adjusted.player.duty } : {}), ...(instructionChanged ? { instruction: 'WING_PLAY' } : {}) });
+        ...(lead.shouldEaseMentality ? { reason: 'PROTECT_BIG_LEAD' } : {}),
+        ...(adjusted ? { role: adjusted.player.role, duty: adjusted.player.duty } : {}),
+        ...(instructionChanged ? { instruction: 'WING_PLAY' } : {}) });
     }
   };
-  const shot = (team: RuntimeTeam, opponent: RuntimeTeam, passer?: RuntimePlayer, setPiece = false, route: ActionRoute = 'CENTRE',
-    receiver?: RuntimePlayer, dribbled = false) => {
+
+  const executeCorner = (team: RuntimeTeam, opponent: RuntimeTeam) => {
+    const attackers = outfield(team);
+    if (attackers.length < 2) return;
+    const taker = choose(attackers, p => skill(p, ['cro', 'tec', 'pas'], team) * (isDefender(p) ? .7 : 1.2));
+    team.statistics.corners++;
+    emit('CORNER', team, taker);
+    const targets = attackers.filter(p => p !== taker);
+    const target = choose(targets, p => skill(p, ['hea', 'jum', 'str', 'otb'], team) * playerRoleV2(p.player).aerial * (isDefender(p) || isForward(p) ? 1.4 : .8));
+    const defender = choose(outfield(opponent), p => skill(p, ['hea', 'jum', 'pos', 'mar'], opponent) * (isDefender(p) ? 1.8 : .6));
+    const keeper = active(opponent).find(p => p.finalPosition === 'GK');
+    const takerCross = skill(taker, ['cro', 'tec', 'pas'], team) * preferredFootModifier(taker.player, { action: 'CROSS', route: 'WIDE' });
+    const keeperAerial = keeper ? skill(keeper, ['gk_aer', 'gk_han', 'jum'], opponent) * coachFactor(opponent.coaching.goalkeeping) : 15;
+    const resolution = resolveCornerOutcome(
+      takerCross,
+      skill(target, ['hea', 'jum', 'str'], team),
+      skill(defender, ['hea', 'jum', 'mar', 'pos'], opponent),
+      keeperAerial,
+      rng,
+    );
+    if (resolution.keeperClaimed) {
+      if (keeper) keeper.stats.interceptions++;
+      return;
+    }
+    if (resolution.createsShot) {
+      shot(team, opponent, taker, true, 'WIDE', target, false, true, 'HEADER');
+    }
+  };
+
+  const shot = (
+    team: RuntimeTeam,
+    opponent: RuntimeTeam,
+    passer?: RuntimePlayer,
+    setPiece = false,
+    route: ActionRoute = 'CENTRE',
+    receiver?: RuntimePlayer,
+    dribbled = false,
+    fromSetPiece = false,
+    forcedShotType?: 'HEADER' | 'FREE_KICK',
+  ) => {
     const attackers = outfield(team);
     const shooter = receiver || choose(attackers, p => skill(p, ['fin', 'otb', 'acc'], team) * (isForward(p) ? 2.6 : isDefender(p) ? .3 : 1) *
-      (has(p, 'cuts_inside') || has(p, 'SHOOT_ON_SIGHT') ? 1.25 : 1) * roleFactor(p, 'attack') * playerRole(p.player).shoot *
-      (route === 'WIDE' ? playerRole(p.player).aerial : playerRole(p.player).run));
+      (has(p, 'cuts_inside') || has(p, 'SHOOT_ON_SIGHT') ? 1.25 : 1) * roleFactor(p, 'attack') * playerRoleV2(p.player).shoot *
+      (route === 'WIDE' ? playerRoleV2(p.player).aerial : playerRoleV2(p.player).run));
     const keeper = active(opponent).find(p => p.finalPosition === 'GK');
     const defender = choose(outfield(opponent), p => skill(p, ['pos', 'mar', 'tac'], opponent) * (isDefender(p) ? 2 : .6));
-    const plan = chooseContextualShot({ ...shooter.player, instructions: directives(team, shooter) }, {
-      route, setPiece, dribbled, delivered: !!receiver && !!passer && passer !== shooter,
-      tempo: team.tactic.tempo, passingStyle: team.tactic.passingStyle,
-      earlyCross: !!passer && has(passer, 'HIT_EARLY_CROSSES') &&
-        (route === 'WIDE' || Math.abs((passer.player.coordinates?.x ?? 50) - 50) >= 25),
-    }, rng);
+    const plan = forcedShotType === 'FREE_KICK'
+      ? { header: false, long: true, firstTime: false, placed: has(shooter, 'places_shots'), shotType: 'FREE_KICK' }
+      : forcedShotType === 'HEADER'
+        ? { header: true, long: false, firstTime: false, placed: false, shotType: 'HEADER' }
+        : chooseContextualShot({ ...shooter.player, instructions: directives(team, shooter) }, {
+            route, setPiece, dribbled, delivered: !!receiver && !!passer && passer !== shooter,
+            tempo: team.tactic.tempo, passingStyle: team.tactic.passingStyle,
+            earlyCross: !!passer && has(passer, 'HIT_EARLY_CROSSES') &&
+              (route === 'WIDE' || Math.abs((passer.player.coordinates?.x ?? 50) - 50) >= 25),
+          }, rng);
     const long = plan.long, cross = plan.header;
-    const shootKeys: AttributeKey[] = cross ? ['hea', 'jum', 'str'] : long ? ['lsh', 'tec', 'bal']
-      : plan.firstTime ? ['fin', 'cmp', 'tec', 'fir'] : ['fin', 'cmp', 'tec'];
-    const finishing = skill(shooter, shootKeys, team) * roleFactor(shooter, 'attack');
+    const shootKeys: AttributeKey[] = forcedShotType === 'FREE_KICK'
+      ? ['lsh', 'tec', 'fin', 'cmp']
+      : cross
+        ? ['hea', 'jum', 'str']
+        : long
+          ? ['lsh', 'tec', 'bal']
+          : plan.firstTime
+            ? ['fin', 'cmp', 'tec', 'fir']
+            : ['fin', 'cmp', 'tec'];
+    const footFactor = cross ? 1 : preferredFootModifier(shooter.player, { action: 'SHOOT', route });
+    const finishing = skill(shooter, shootKeys, team) * roleFactor(shooter, 'attack') * footFactor;
     const keeperBehaviour = keeper ? keeperPolicy(keeper.player, cross, route).stopping : 1;
     const goalkeeping = keeper ? skill(keeper, cross ? ['gk_aer', 'gk_han', 'jum'] : ['gk_ref', 'gk_ooo', 'agi'], opponent) * coachFactor(opponent.coaching.goalkeeping) * keeperBehaviour : 12;
     const defense = skill(defender, ['mar', 'pos', 'str'], opponent);
     const openSpace = (opponent.tactic.defensiveLine - 50) / 1000;
     const patient = directives(team, passer).includes('WORK_BALL_INTO_BOX');
-    const xG = clamp((long ? .055 : cross ? .105 : .14) + (finishing - defense) / 650 + openSpace +
-      (plan.firstTime ? .01 : 0) + (patient ? .012 : 0), .02, .48);
+    const baseXg = forcedShotType === 'FREE_KICK'
+      ? .075
+      : fromSetPiece && cross
+        ? .085
+        : long
+          ? .055
+          : cross
+            ? .105
+            : .14;
+    const xG = clamp(baseXg + (finishing - defense) / 650 + (fromSetPiece ? 0 : openSpace) +
+      (plan.firstTime ? .01 : 0) + (patient && !fromSetPiece ? .012 : 0), .02, .48);
     shooter.stats.shots++; shooter.stats.xG += xG;
     team.statistics.shots++; team.statistics.xG += xG;
     if (passer && passer !== shooter) passer.stats.keyPasses++;
@@ -405,7 +498,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
       team.statistics.shotsBlocked++; defender.stats.tackles++; defender.stats.tacklesWon++;
       opponent.statistics.tackles++; opponent.statistics.tacklesWon++;
       emit('SHOT_BLOCKED', team, shooter, defender, metadata);
-      if (rng() < .45) { team.statistics.corners++; emit('CORNER', team, shooter); }
+      if (!fromSetPiece && rng() < .42) executeCorner(team, opponent);
       return;
     }
     const onTarget = clamp(.48 + (finishing - 50) / 300 + (plan.placed ? .05 : 0), .25, .78);
@@ -422,7 +515,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
       if (keeper) keeper.stats.saves++;
       opponent.statistics.saves++;
       emit('SHOT_SAVED', team, shooter, keeper, metadata);
-      if (rng() < .25) { team.statistics.corners++; emit('CORNER', team, shooter); }
+      if (!fromSetPiece && rng() < .24) executeCorner(team, opponent);
     }
   };
   const possession = () => {
@@ -430,10 +523,10 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const controlHome = power(home, 'control') * tacticalLeverage(homeMatchup, awayMatchup, rulebook).control;
     const controlAway = power(away, 'control') * tacticalLeverage(awayMatchup, homeMatchup, rulebook).control;
     const team = rng() < controlHome / (controlHome + controlAway) ? home : away;
-    const opponent = team === home ? away : home;
+    const opponent = opponentOf(team);
     team.statistics.possessionActions++;
-    const passer = choose(outfield(team), p => skill(p, ['pas', 'vis'], team) * (has(p, 'dictates_tempo') || has(p, 'comes_deep') ? 1.6 : 1) * roleFactor(p, 'control') * playerRole(p.player).pass);
-    const defender = choose(outfield(opponent), p => skill(p, ['tac', 'wor', 'pos'], opponent) * (isDefender(p) ? 1.5 : 1) * playerRole(p.player).press * playerRole(p.player).shield);
+    const passer = choose(outfield(team), p => skill(p, ['pas', 'vis'], team) * (has(p, 'dictates_tempo') || has(p, 'comes_deep') ? 1.6 : 1) * roleFactor(p, 'control') * playerRoleV2(p.player).pass);
+    const defender = choose(outfield(opponent), p => skill(p, ['tac', 'wor', 'pos'], opponent) * (isDefender(p) ? 1.5 : 1) * playerRoleV2(p.player).press * playerRoleV2(p.player).shield);
     // Goalkeeper distribution contributes to building every possession.
     const keeper = active(team).find(p => p.finalPosition === 'GK');
     const keeperInstructions = directives(team, keeper);
@@ -442,9 +535,15 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const passSkill = skill(passer, ['pas', 'vis', 'tec', 'dec', 'fir'], team) * .9 + distribution * .1;
     const defensiveInstructions = directives(opponent, defender);
     const marking = defensivePolicy(defensiveInstructions).marking;
-    const pressing = skill(defender, ['tac', 'wor', 'acc'], opponent) * (0.8 + opponent.tactic.pressing / 250) * marking;
+    const oppLead = leadProfile(opponent);
+    const oppPressing = clamp(opponent.tactic.pressing - oppLead.pressingReduction, 15, 100);
+    const pressing = skill(defender, ['tac', 'wor', 'acc'], opponent) * (0.8 + oppPressing / 250) * marking;
     const direct = ['LONG', 'DIRECT'].includes(team.tactic.passingStyle);
-    const decision = decidePossession({ ...passer.player, instructions: directives(team, passer) }, outfield(team).map(p => p.player), team.tactic,
+    const ownLead = leadProfile(team);
+    const effectiveTeamTactic = ownLead.tempoReduction > 0
+      ? { ...team.tactic, tempo: clamp(team.tactic.tempo - ownLead.tempoReduction, 15, 100) }
+      : team.tactic;
+    const decision = decidePossession({ ...passer.player, instructions: directives(team, passer) }, outfield(team).map(p => p.player), effectiveTeamTactic,
       team.input.instructions || [], pressing, skill(passer, ['dec', 'vis', 'cmp'], team), rng);
     const risky = decision.risky;
     const ownMatchup = currentMatchup(team, opponent);
@@ -452,10 +551,10 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const leverage = tacticalLeverage(ownMatchup, oppMatchup, rulebook, decision.route);
     const receiver = choose(outfield(team).filter(p => p !== passer), p =>
       skill(p, ['fin', 'otb', 'acc'], team) * (isForward(p) ? 2.6 : isDefender(p) ? .3 : 1) *
-      (has(p, 'cuts_inside') || has(p, 'SHOOT_ON_SIGHT') ? 1.25 : 1) * roleFactor(p, 'attack') * playerRole(p.player).shoot *
-      (decision.route === 'WIDE' ? playerRole(p.player).aerial : playerRole(p.player).run) * receptionWeight(p.player, decision.route));
+      (has(p, 'cuts_inside') || has(p, 'SHOOT_ON_SIGHT') ? 1.25 : 1) * roleFactor(p, 'attack') * playerRoleV2(p.player).shoot *
+      (decision.route === 'WIDE' ? playerRoleV2(p.player).aerial : playerRoleV2(p.player).run) * receptionWeight(p.player, decision.route));
     const completion = clamp(.83 + (passSkill - pressing) / 350 + (team.tactic.passingStyle === 'SHORT' ? .035 : direct ? -.06 : 0) -
-      (risky ? .045 : 0) - (team.tactic.tempo - 50) / 1400 + (value(passer.player.mentality, 'adaptability') - 50) / 4000 +
+      (risky ? .045 : 0) - (effectiveTeamTactic.tempo - 50) / 1400 + (value(passer.player.mentality, 'adaptability') - 50) / 4000 +
       decision.completion + (dominance ? leverage.completion : -ownMatchup.buildup * .3), .50, .97);
     const passes = 1 + Math.floor(rng() * (direct ? 2 : 4));
     passer.stats.passes += passes; team.statistics.passes += passes;
@@ -475,7 +574,9 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     }
     emit('PASS_COMPLETED', team, passer, receiver, { passes, route: decision.route });
     let dribbled = false;
-    if (rng() < dribbleProbability(receiver.player, directives(team, receiver).includes('WORK_BALL_INTO_BOX'))) {
+    const receiverDirectives = directives(team, receiver);
+    const retainBall = receiverDirectives.includes('WORK_BALL_INTO_BOX') || receiverDirectives.includes('TIKI_TAKA_CONTROL');
+    if (rng() < dribbleProbabilityV2(receiver.player, retainBall)) {
       const dribbler = receiver;
       dribbler.stats.dribbles++; defender.stats.tackles++; opponent.statistics.tackles++;
       if (rng() < clamp(.5 + (skill(dribbler, ['dri', 'agi', 'bal'], team) - skill(defender, ['tac', 'str', 'agi'], opponent)) / 160 +
@@ -493,21 +594,40 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const progressionPenalty = ownMatchup.progression * (decision.route === 'CENTRE' ? 1 : .4);
     const creationPenalty = ownMatchup.byAxis.BOX + ownMatchup.byAxis.WIDE * (decision.route === 'WIDE' ? 1 : .4) +
       ownMatchup.byAxis.BETWEEN_LINES * (decision.route !== 'WIDE' ? 1 : .4);
-    const chance = clamp(.105 * Math.pow(power(team, 'attack') / power(opponent, 'defense'), 1.25) *
+    const chance = clamp(.102 * Math.pow(power(team, 'attack') / power(opponent, 'defense'), 1.25) *
       (dominance ? leverage.opportunity : 1 - progressionPenalty - creationPenalty) / (1 - defensiveExposure) * (risky ? 1.18 : 1) *
-      decision.shootFactor * (1 - routePenalty) * (decision.route === 'SPACE' && !dribbled ?
-        1 + speedAdvantage(skill(receiver, ['pac', 'acc'], team), skill(defender, ['pac', 'acc'], opponent), 'SPACE') : 1), .025, .30);
+      decision.shootFactor * (1 - routePenalty) * ownLead.chanceScale * (decision.route === 'SPACE' && !dribbled ?
+        1 + speedAdvantage(skill(receiver, ['pac', 'acc'], team), skill(defender, ['pac', 'acc'], opponent), 'SPACE') : 1), .02, .30);
     if (rng() < chance) {
       // Crossing quality changes the chance to create a shot for wide attacks.
       if (decision.route === 'WIDE' || has(passer, 'hugs_touchline') || has(passer, 'switches_play') || has(passer, 'OVERLAP_WINGS')) {
-        if (rng() > clamp(.65 + (skill(passer, ['cro', 'tec'], team) - power(opponent, 'defense')) / 200, .3, .9)) return;
+        const crossQuality = skill(passer, ['cro', 'tec'], team) * preferredFootModifier(passer.player, { action: 'CROSS', route: 'WIDE' });
+        if (rng() > clamp(.65 + (crossQuality - power(opponent, 'defense')) / 200, .3, .9)) return;
       }
       shot(team, opponent, passer, false, decision.route, receiver, dribbled);
     }
   };
   const foul = () => {
-    if (rng() >= .19) return;
-    const team = rng() < .5 ? home : away, opponent = team === home ? away : home;
+    const totalPoss = home.statistics.possessionActions + away.statistics.possessionActions;
+    const homePossShare = totalPoss > 0 ? home.statistics.possessionActions / totalPoss : 0.5;
+    const homeLead = leadProfile(home), awayLead = leadProfile(away);
+    const homeWeight = teamFoulWeight({
+      possessionShare: homePossShare,
+      pressing: clamp(home.tactic.pressing - homeLead.pressingReduction, 15, 100),
+      instructions: home.input.instructions || [],
+      coachDiscipline: home.coaching.discipline,
+      averageFitness: average(active(home).map(p => p.stats.fitnessEnd)),
+    });
+    const awayWeight = teamFoulWeight({
+      possessionShare: 1 - homePossShare,
+      pressing: clamp(away.tactic.pressing - awayLead.pressingReduction, 15, 100),
+      instructions: away.input.instructions || [],
+      coachDiscipline: away.coaching.discipline,
+      averageFitness: average(active(away).map(p => p.stats.fitnessEnd)),
+    });
+    if (rng() >= tickFoulProbability(homeWeight, awayWeight)) return;
+    const team = rng() < homeWeight / (homeWeight + awayWeight) ? home : away;
+    const opponent = opponentOf(team);
     const player = choose(outfield(team), p => 1 + (100 - value(p.player.mentality, 'temperament')) / 100 + (has(p, 'dives_into_tackles') ? .7 : 0));
     const victim = choose(outfield(opponent), p => isForward(p) ? 2 : 1);
     player.stats.fouls++; team.statistics.fouls++; emit('FOUL', team, player, victim);
@@ -542,13 +662,32 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
           team.statistics.saves++; emit('SHOT_SAVED', opponent, shooter, keeper, { shotType: 'PENALTY', xG: .76 });
         }
       } else emit('SHOT_OFF_TARGET', opponent, shooter, undefined, { shotType: 'PENALTY', xG: .76 });
-    } else if (rng() < .13) shot(opponent, team, victim, true);
+    } else if (rng() < .13) {
+      const oppOutfield = outfield(opponent);
+      const taker = choose(oppOutfield, p => skill(p, ['lsh', 'tec', 'pas', 'cro'], opponent));
+      emit('FREE_KICK', opponent, taker, victim);
+      const fkPlan = resolveFreeKickPlan(
+        skill(taker, ['lsh', 'tec', 'fin'], opponent),
+        skill(taker, ['cro', 'pas', 'tec'], opponent),
+        rng,
+      );
+      if (fkPlan.directShot || oppOutfield.length < 2) {
+        shot(opponent, team, undefined, true, 'CENTRE', taker, false, true, 'FREE_KICK');
+      } else {
+        const targets = oppOutfield.filter(p => p !== taker);
+        const target = choose(targets, p => skill(p, ['hea', 'jum', 'str', 'otb'], opponent) * playerRoleV2(p.player).aerial * (isDefender(p) || isForward(p) ? 1.4 : .8));
+        shot(opponent, team, taker, true, 'WIDE', target, false, true, 'HEADER');
+      }
+    }
   };
   const fatigueAndInjuries = () => {
     for (const team of teams) {
+      const lead = leadProfile(team);
+      const effectiveTempo = clamp(team.tactic.tempo - lead.tempoReduction, 15, 100);
+      const effectivePressing = clamp(team.tactic.pressing - lead.pressingReduction, 15, 100);
       for (const player of active(team)) {
         const sta = value(player.player.attributes, 'sta', player.player.ovr);
-        const intensity = .75 + team.tactic.tempo / 200 + team.tactic.pressing / 160 + (player.player.duty === 'ATTACK' ? .08 : 0);
+        const intensity = .75 + effectiveTempo / 200 + effectivePressing / 160 + (player.player.duty === 'ATTACK' ? .08 : 0);
         const loss = (player.finalPosition === 'GK' ? .05 : .16) * intensity * (1.35 - sta / 180) * (1.08 - team.coaching.fitness / 600);
         const minimumFitness = Math.max(0, player.stats.fitnessStart - MAX_MATCH_FITNESS_LOSS);
         const nextFitness = clamp(player.stats.fitnessEnd - loss, minimumFitness, 100);
@@ -558,7 +697,8 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
       }
       const candidate = choose(active(team), p => 1 + value(p.player.mentality, 'injury_proneness') / 100);
       const susceptibility = 1 + (value(candidate.player.mentality, 'injury_proneness') - 50) / 50 * .6;
-      const risk = (input.config?.injuryRate ?? .0014) * susceptibility * (1 + (100 - candidate.stats.fitnessEnd) / 60) *
+      const tackleRisk = has(candidate, 'dives_into_tackles') ? 1.3 : 1;
+      const risk = (input.config?.injuryRate ?? .0014) * susceptibility * tackleRisk * (1 + (100 - candidate.stats.fitnessEnd) / 60) *
         (1.15 - team.coaching.injuryPrevention / 250) * (candidate.finalPosition === 'GK' ? .4 : 1);
       if (rng() < risk) {
         candidate.stats.injured = true;
@@ -576,10 +716,36 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
           }
         }
       }
-      if ([55, 65, 75, 105].includes(minute) && !addedTime) {
-        const threshold = 76 + team.coaching.decisions / 12;
-        const tired = outfield(team).filter(p => p.stats.fitnessEnd < threshold).sort((a, b) => a.stats.fitnessEnd - b.stats.fitnessEnd);
-        for (const player of tired.slice(0, minute === 75 ? 2 : 1)) substitute(team, player);
+      if ([55, 65, 75, 82, 105].includes(minute) && !addedTime) {
+        const scoreDiff = team.score - opponentOf(team).score;
+        const hasGetStuckIn = (team.input.instructions || []).includes('GET_STUCK_IN');
+        const subContext = { minute, scoreDiff, coachDecisions: team.coaching.decisions, hasGetStuckIn };
+        const scored = outfield(team)
+          .map(p => ({
+            player: p,
+            urgency: scoreSubstitutionUrgency({
+              id: p.player.id,
+              position: p.finalPosition,
+              fitnessEnd: p.stats.fitnessEnd,
+              yellowCards: p.stats.yellowCards,
+              temperament: value(p.player.mentality, 'temperament'),
+              divesIntoTackles: has(p, 'dives_into_tackles'),
+              minutes: p.stats.minutes,
+              goals: p.stats.goals,
+              assists: p.stats.assists,
+              fouls: p.stats.fouls,
+              passes: p.stats.passes,
+              passesCompleted: p.stats.passesCompleted,
+              dribbles: p.stats.dribbles,
+              dribblesWon: p.stats.dribblesWon,
+              tackles: p.stats.tackles,
+              tacklesWon: p.stats.tacklesWon,
+              shots: p.stats.shots,
+            }, subContext),
+          }))
+          .filter(item => item.urgency > 0)
+          .sort((a, b) => b.urgency - a.urgency || a.player.player.id.localeCompare(b.player.player.id));
+        for (const item of scored.slice(0, minute === 75 ? 2 : 1)) substitute(team, item.player);
       }
     }
   };
@@ -611,6 +777,17 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     addedTime = extra;
     emit(abandoned ? 'MATCH_ABANDONED' : nextPhase === 'FIRST_HALF' ? 'HALF_TIME' : 'PERIOD_END');
   };
+  const applyWalkoverScore = () => {
+    const homeBelowMinimum = active(home).length < 7;
+    const awayBelowMinimum = active(away).length < 7;
+    const homeWins = homeBelowMinimum !== awayBelowMinimum
+      ? awayBelowMinimum
+      : active(home).length !== active(away).length
+        ? active(home).length > active(away).length
+        : home.score >= away.score;
+    home.score = homeWins ? 3 : 0;
+    away.score = homeWins ? 0 : 3;
+  };
   half(1, 45, 'FIRST_HALF');
   // Half-time coaching talk changes match state only; fixed mentality traits are never rewritten.
   if (!abandoned) {
@@ -623,17 +800,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     }
     half(46, 90, 'SECOND_HALF');
   }
-  if (abandoned) {
-    const homeBelowMinimum = active(home).length < 7;
-    const awayBelowMinimum = active(away).length < 7;
-    const homeWins = homeBelowMinimum !== awayBelowMinimum
-      ? awayBelowMinimum
-      : active(home).length !== active(away).length
-        ? active(home).length > active(away).length
-        : home.score >= away.score;
-    home.score = homeWins ? 3 : 0;
-    away.score = homeWins ? 0 : 3;
-  }
+  if (abandoned) applyWalkoverScore();
   const regularHome = home.score, regularAway = away.score;
   const aggregate = () => [home.score + input.rules.aggregateHome, away.score + input.rules.aggregateAway];
   const tied = () => {
@@ -647,10 +814,16 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
   let penaltyHome: number | null = null, penaltyAway: number | null = null;
   if (!abandoned && input.rules.knockout && input.rules.decidingLeg && tied()) {
     if (input.rules.extraTime) {
-      half(91, 105, 'EXTRA_FIRST'); half(106, 120, 'EXTRA_SECOND');
-      extraHome = home.score - regularHome; extraAway = away.score - regularAway; resultType = 'EXTRA_TIME';
+      half(91, 105, 'EXTRA_FIRST');
+      if (!abandoned) half(106, 120, 'EXTRA_SECOND');
+      if (abandoned) {
+        applyWalkoverScore();
+        resultType = 'WALKOVER';
+      } else {
+        extraHome = home.score - regularHome; extraAway = away.score - regularAway; resultType = 'EXTRA_TIME';
+      }
     }
-    if (tied()) {
+    if (!abandoned && tied()) {
       if (!input.rules.penalties) throw new Error('Knockout remains tied without an enabled tie-breaker');
       phase = 'SHOOTOUT'; minute = input.rules.extraTime ? 120 : 90; addedTime = 0;
       resultType = 'PENALTIES'; penaltyHome = 0; penaltyAway = 0;
@@ -707,16 +880,17 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     team.statistics.possession = round(team.statistics.possessionActions / Math.max(1, actions) * 100);
     team.statistics.passAccuracy = round(team.statistics.passesCompleted / Math.max(1, team.statistics.passes) * 100);
     team.statistics.xG = round(team.statistics.xG);
-    const opponent = team === home ? away : home;
+    const opponent = opponentOf(team);
     return { id: team.input.id, statistics: team.statistics, coaching: team.coaching,
       players: team.players.map(p => {
         const s = p.stats;
         s.fitnessEnd = round(s.fitnessEnd); s.fatigueEnd = round(s.fatigueEnd); s.xG = round(s.xG);
         s.cleanSheet = s.minutes >= 60 && s.goalsConceded === 0;
-        s.rating = s.minutes ? round(clamp(6 + s.goals * .85 + s.assists * .5 + s.keyPasses * .035 + s.tacklesWon * .08 +
-          s.saves * .12 + (s.passesCompleted - (s.passes - s.passesCompleted) * 2) * .006 + s.dribblesWon * .04 -
-          s.yellowCards * .18 - s.redCards * 1.2 - (p.finalPosition === 'GK' ? s.goalsConceded * .25 : s.goalsConceded * .08) +
-          (team.score > opponent.score ? .25 : 0) + (s.cleanSheet && (p.finalPosition === 'GK' || isDefender(p)) ? .3 : 0), 1, 10)) : 0;
+        s.rating = calculatePlayerRatingV2(s, {
+          isGoalkeeper: p.finalPosition === 'GK',
+          isDefender: isDefender(p),
+          teamWon: team.score > opponent.score,
+        });
         return { player: p.player, stats: s, finalPosition: p.finalPosition, formationPositionId: p.formationPositionId };
       }) };
   };

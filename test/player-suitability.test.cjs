@@ -159,7 +159,7 @@ test('new match service stores all position abilities privately and enables the 
   await f.simulator.simulateMatch(50n);
   const engines = f.state().lineups.map(l => l.tactics_snapshot.engine);
   assert.equal(engines.length, 2);
-  assert.ok(engines.every(e => e.version === '2.5.0' && e.config.playerFitModel === PLAYER_FIT_MODEL && e.config.executionModel === 'contextual_actions_v1'));
+  assert.ok(engines.every(e => e.version === '2.6.0' && e.config.playerFitModel === PLAYER_FIT_MODEL && e.config.executionModel === 'contextual_actions_v2'));
   const saved = engines.find(e => e.input.id === '10').input.players.find(p => p.id === String(player.id));
   assert.equal(saved.positionAbilities.CM, 72);
   assert.ok(Object.keys(saved.positionAbilities).length >= 2);
