@@ -591,6 +591,7 @@ export interface AiClubSquadActionPlan {
 export function planAiClubSquadActions(
   academyLevel: number | null | undefined,
   players: AiRosterPlayerSummary[],
+  options?: { skipEarlyYouthPromotion?: boolean },
 ): AiClubSquadActionPlan {
   const youthLimit = youthSquadLimit(clampAcademyLevel(academyLevel));
 
@@ -626,7 +627,11 @@ export function planAiClubSquadActions(
   let youthGk = remainingYouth.filter((p) => p.isGoalkeeper).length;
 
   // 2. Promote surplus 19-21 youth if First Team needs players or GKs
-  if (firstCount < AI_MIN_FIRST_TEAM_SIZE || firstGk < AI_MIN_FIRST_TEAM_GK) {
+  //    (skipped at season transition when deferred until after the transfer window closes)
+  if (
+    !options?.skipEarlyYouthPromotion &&
+    (firstCount < AI_MIN_FIRST_TEAM_SIZE || firstGk < AI_MIN_FIRST_TEAM_GK)
+  ) {
     const promotable = remainingYouth
       .filter((p) => p.age >= 19)
       .sort((a, b) => b.ovr - a.ovr || b.potential - a.potential);
@@ -1394,4 +1399,143 @@ export function staffTypeLabelVi(staffType: staff_staff_type): string {
     default:
       return 'Nhân sự';
   }
+}
+
+export interface AiDistressPlayerCandidate {
+  id: bigint;
+  ovr: number;
+  marketValue: number;
+  squadType: string | null;
+  isGoalkeeper: boolean;
+  isTransferListed?: boolean;
+}
+
+export interface AiDistressListingDecision {
+  playerId: bigint;
+  askingPrice: number;
+}
+
+export interface AiFinancialDistressPlan {
+  inDistress: boolean;
+  minReserve: number;
+  shortfall: number;
+  projectedProceeds: number;
+  toList: AiDistressListingDecision[];
+  toDelistIds: bigint[];
+}
+
+export function estimateDistressReferenceValue(marketValue: number, ovr: number): number {
+  const mv = Number(marketValue);
+  if (Number.isFinite(mv) && mv > 0) return mv;
+  const safeOvr = clamp(Number(ovr) || 50, 1, 100);
+  return Math.max(250_000, Math.round(250_000 * Math.pow(safeOvr / 50, 4)));
+}
+
+export function computeDistressAskingPrice(
+  marketValue: number,
+  ovr: number,
+  isNegativeCash: boolean,
+): number {
+  const ref = estimateDistressReferenceValue(marketValue, ovr);
+  const multiplier = isNegativeCash ? 0.85 : 0.95;
+  return Math.max(50_000, Math.round((ref * multiplier) / 10_000) * 10_000);
+}
+
+/**
+ * Evaluates whether an unowned AI club is in financial distress (`projectedBalance < tierConfig.minCashReserve`).
+ * - When in distress: lists the club's highest-value sellable players (`is_transfer_listed = true`,
+ *   with a market-friendly `asking_price`) until cumulative expected proceeds cover the shortfall,
+ *   while strictly respecting minimum playable squad & GK floors so every listed player is purchasable.
+ * - When financially healthy: delists previously transfer-listed players.
+ */
+export function planAiFinancialDistressListings(
+  clubTier: number | null | undefined,
+  projectedBalance: number,
+  players: AiDistressPlayerCandidate[],
+): AiFinancialDistressPlan {
+  const minReserve = getAiTierConfig(clubTier).minCashReserve;
+  const safeBalance = Number.isFinite(projectedBalance) ? projectedBalance : 0;
+
+  if (safeBalance >= minReserve) {
+    return {
+      inDistress: false,
+      minReserve,
+      shortfall: 0,
+      projectedProceeds: 0,
+      toList: [],
+      toDelistIds: players.filter((p) => p.isTransferListed).map((p) => p.id),
+    };
+  }
+
+  const shortfall = Math.max(0, Math.round(minReserve - safeBalance));
+  const isNegativeCash = safeBalance < 0;
+
+  let remainingFirst = 0;
+  let remainingFirstGk = 0;
+  let remainingYouth = 0;
+  let remainingYouthGk = 0;
+
+  for (const p of players) {
+    if (isYouthSquadType(p.squadType)) {
+      remainingYouth++;
+      if (p.isGoalkeeper) remainingYouthGk++;
+    } else if (p.squadType !== 'RESERVES') {
+      remainingFirst++;
+      if (p.isGoalkeeper) remainingFirstGk++;
+    }
+  }
+
+  const ranked = players
+    .filter((p) => p.squadType !== 'RESERVES')
+    .map((p) => ({
+      player: p,
+      askingPrice: computeDistressAskingPrice(p.marketValue, p.ovr, isNegativeCash),
+      refValue: estimateDistressReferenceValue(p.marketValue, p.ovr),
+    }))
+    .sort(
+      (a, b) =>
+        b.askingPrice - a.askingPrice ||
+        b.refValue - a.refValue ||
+        b.player.ovr - a.player.ovr ||
+        (a.player.id < b.player.id ? -1 : a.player.id > b.player.id ? 1 : 0),
+    );
+
+  const toList: AiDistressListingDecision[] = [];
+  const listedIds = new Set<bigint>();
+  let projectedProceeds = 0;
+
+  for (const entry of ranked) {
+    if (projectedProceeds >= shortfall) break;
+    const p = entry.player;
+    const isYouth = isYouthSquadType(p.squadType);
+
+    if (isYouth) {
+      if (remainingYouth <= AI_MIN_YOUTH_SIZE) continue;
+      if (p.isGoalkeeper && remainingYouthGk <= AI_MIN_YOUTH_GK) continue;
+      remainingYouth--;
+      if (p.isGoalkeeper) remainingYouthGk--;
+    } else {
+      if (remainingFirst <= AI_MIN_FIRST_TEAM_SIZE) continue;
+      if (p.isGoalkeeper && remainingFirstGk <= AI_MIN_FIRST_TEAM_GK) continue;
+      remainingFirst--;
+      if (p.isGoalkeeper) remainingFirstGk--;
+    }
+
+    toList.push({ playerId: p.id, askingPrice: entry.askingPrice });
+    listedIds.add(p.id);
+    projectedProceeds += entry.askingPrice;
+  }
+
+  const toDelistIds = players
+    .filter((p) => p.isTransferListed && !listedIds.has(p.id))
+    .map((p) => p.id);
+
+  return {
+    inDistress: true,
+    minReserve,
+    shortfall,
+    projectedProceeds,
+    toList,
+    toDelistIds,
+  };
 }

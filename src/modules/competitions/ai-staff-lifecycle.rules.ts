@@ -318,6 +318,7 @@ export function buildAiStaffOfferTerms(
   clubTier: number | null | undefined,
   role: staff_contracts_role,
   random: () => number = Math.random,
+  dbRoleValuation?: { recommendedWage: number; minAcceptableWage: number } | null,
 ): { proposedWage: number; contractYears: number } {
   const tier = normalizeClubTier(clubTier);
   const valuation = calculateStaffWageValuation({
@@ -333,11 +334,18 @@ export function buildAiStaffOfferTerms(
     previousTier: tier,
   });
 
+  const baseRecommended = dbRoleValuation
+    ? Math.max(valuation.recommendedWage, dbRoleValuation.recommendedWage)
+    : valuation.recommendedWage;
+  const floorWage = dbRoleValuation
+    ? Math.max(valuation.minAcceptableWage, dbRoleValuation.minAcceptableWage)
+    : valuation.minAcceptableWage;
+
   // Realistic competitive bid between 95% and 112% of recommended wage (always >= minAcceptableWage)
   const multiplier = 0.95 + Math.min(0.999999, Math.max(0, random())) * 0.17;
   const proposedWage = Math.max(
-    valuation.minAcceptableWage,
-    Math.round((valuation.recommendedWage * multiplier) / 50) * 50,
+    floorWage,
+    Math.round((baseRecommended * multiplier) / 50) * 50,
   );
   const contractYears = pickStaggeredStaffRenewalSeasons(candidate.age, random);
   return { proposedWage, contractYears };

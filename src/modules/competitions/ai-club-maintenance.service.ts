@@ -18,6 +18,8 @@ import {
 } from '../finances/sponsorship.rules';
 import {
   AI_BASELINE_STAFF_ROLES,
+  AiDistressListingDecision,
+  AiDistressPlayerCandidate,
   AiExpiringPlayerCandidate,
   AiRosterPlayerSummary,
   AiSquadRetainedSnapshot,
@@ -36,6 +38,7 @@ import {
   pickStaggeredStaffRenewalSeasons,
   planAiClubExpiringPlayerDecisions,
   planAiClubSquadActions,
+  planAiFinancialDistressListings,
   PLAYER_RETIREMENT_MIN_AGE,
   PositionLookup,
   shouldPlayerRetire,
@@ -74,6 +77,9 @@ export interface AiSeasonMaintenanceSummary {
   aiGeneratedStaffCount: number;
   aiSponsorshipsCreatedCount: number;
   aiCashReserveTopUpsCount: number;
+  aiDistressClubsCount: number;
+  aiDistressListedPlayersCount: number;
+  aiDistressDelistedPlayersCount: number;
 }
 
 interface FreeAgentPlayerBucketItem {
@@ -488,6 +494,18 @@ export class AiClubMaintenanceService {
             data: { status: 'CANCELLED' },
           });
         }
+        if (typeof this.prisma.player_status?.updateMany === 'function') {
+          await this.prisma.player_status.updateMany({
+            where: { player_id: { in: chunk } },
+            data: { is_transfer_listed: false, is_loan_listed: false, asking_price: null },
+          });
+        }
+        if (typeof this.prisma.club_tactic_positions?.updateMany === 'function') {
+          await this.prisma.club_tactic_positions.updateMany({
+            where: { player_id: { in: chunk } },
+            data: { player_id: null },
+          });
+        }
       }
       summary.retiredPlayersCount = retiringPlayerIds.length;
 
@@ -777,6 +795,18 @@ export class AiClubMaintenanceService {
           where: { id: { in: chunk } },
           data: { current_club_id: null, squad_number: null },
         });
+        if (typeof this.prisma.player_status?.updateMany === 'function') {
+          await this.prisma.player_status.updateMany({
+            where: { player_id: { in: chunk } },
+            data: { is_transfer_listed: false, is_loan_listed: false, asking_price: null },
+          });
+        }
+        if (typeof this.prisma.club_tactic_positions?.updateMany === 'function') {
+          await this.prisma.club_tactic_positions.updateMany({
+            where: { player_id: { in: chunk } },
+            data: { player_id: null },
+          });
+        }
       }
       summary.ownedExpiredPlayerContracts = ownedExpiringContractIds.length;
       summary.expiredContractsCount += ownedExpiringContractIds.length;
@@ -895,6 +925,12 @@ export class AiClubMaintenanceService {
             await this.prisma.player_status.updateMany({
               where: { player_id: { in: chunk } },
               data: { is_transfer_listed: false, is_loan_listed: false, asking_price: null },
+            });
+          }
+          if (typeof this.prisma.club_tactic_positions?.updateMany === 'function') {
+            await this.prisma.club_tactic_positions.updateMany({
+              where: { player_id: { in: chunk } },
+              data: { player_id: null },
             });
           }
         }
@@ -1073,9 +1109,10 @@ export class AiClubMaintenanceService {
     },
     countryId?: string,
     random: () => number = Math.random,
-    options?: { skipStaffCoverage?: boolean },
+    options?: { skipStaffCoverage?: boolean; skipFirstTeamRecruitment?: boolean },
   ): Promise<AiSeasonMaintenanceSummary> {
     const skipStaffCoverage = Boolean(options?.skipStaffCoverage);
+    const skipFirstTeamRecruitment = Boolean(options?.skipFirstTeamRecruitment);
     const summary: AiSeasonMaintenanceSummary = {
       clubsProcessed: 0,
       aiPromotedYouthCount: 0,
@@ -1088,11 +1125,14 @@ export class AiClubMaintenanceService {
       aiGeneratedStaffCount: 0,
       aiSponsorshipsCreatedCount: 0,
       aiCashReserveTopUpsCount: 0,
+      aiDistressClubsCount: 0,
+      aiDistressListedPlayersCount: 0,
+      aiDistressDelistedPlayersCount: 0,
     };
 
     if (typeof this.prisma?.clubs?.findMany !== 'function') return summary;
 
-    const countryFilterId = countryId ? BigInt(countryId) : null;
+    const countryFilterId = parseOptionalPositiveBigInt(countryId, 'ID quốc gia') ?? null;
     const unownedClubs = await this.prisma.clubs.findMany({
       where: {
         world_id: worldId,
@@ -1172,53 +1212,55 @@ export class AiClubMaintenanceService {
       }
     }
 
-    // Preload eligible Free Agent players pool (non-retired, age <= 35, never poaching players with active human bids)
-    const rawFreeAgents = await this.prisma.players.findMany({
-      where: {
-        world_id: worldId,
-        current_club_id: null,
-        age: { lte: 35 },
-        player_contracts: { none: { status: 'RETIRED' } },
-        transfer_offers: {
-          none: {
-            status: 'PENDING',
-            clubs_transfer_offers_from_club_idToclubs: { owner_user_id: { not: null } },
-          },
-        },
-      },
-      select: {
-        id: true,
-        age: true,
-        ovr: true,
-        potential: true,
-        reputation: true,
-        nationality_id: true,
-        player_mentality: { select: { greed: true } },
-        player_positions: { select: { is_preferred: true, positions: { select: { code: true } } } },
-      },
-      orderBy: [{ ovr: 'desc' }, { id: 'asc' }],
-      take: 25000,
-    });
+    // Preload eligible Free Agent players pool unless delegated to daily AiPlayerRecruitmentService
     const freeAgentGkPool: FreeAgentPlayerBucketItem[] = [];
     const freeAgentOutfieldPool: FreeAgentPlayerBucketItem[] = [];
-    for (const fa of rawFreeAgents) {
-      const posCode =
-        fa.player_positions?.find((pos) => pos.is_preferred)?.positions?.code ||
-        fa.player_positions?.[0]?.positions?.code ||
-        'CM';
-      const item: FreeAgentPlayerBucketItem = {
-        id: fa.id,
-        age: fa.age,
-        ovr: fa.ovr,
-        potential: fa.potential || fa.ovr,
-        reputation: fa.reputation || 1000,
-        nationalityId: fa.nationality_id,
-        isGoalkeeper: classifyPositionCategory(posCode) === 'GK',
-        greed: fa.player_mentality?.greed ?? 50,
-        claimed: false,
-      };
-      if (item.isGoalkeeper) freeAgentGkPool.push(item);
-      else freeAgentOutfieldPool.push(item);
+    if (!skipFirstTeamRecruitment) {
+      const rawFreeAgents = await this.prisma.players.findMany({
+        where: {
+          world_id: worldId,
+          current_club_id: null,
+          age: { lte: 35 },
+          player_contracts: { none: { status: 'RETIRED' } },
+          transfer_offers: {
+            none: {
+              status: 'PENDING',
+              clubs_transfer_offers_from_club_idToclubs: { owner_user_id: { not: null } },
+            },
+          },
+        },
+        select: {
+          id: true,
+          age: true,
+          ovr: true,
+          potential: true,
+          reputation: true,
+          nationality_id: true,
+          player_mentality: { select: { greed: true } },
+          player_positions: { select: { is_preferred: true, positions: { select: { code: true } } } },
+        },
+        orderBy: [{ ovr: 'desc' }, { id: 'asc' }],
+        take: 25000,
+      });
+      for (const fa of rawFreeAgents) {
+        const posCode =
+          fa.player_positions?.find((pos) => pos.is_preferred)?.positions?.code ||
+          fa.player_positions?.[0]?.positions?.code ||
+          'CM';
+        const item: FreeAgentPlayerBucketItem = {
+          id: fa.id,
+          age: fa.age,
+          ovr: fa.ovr,
+          potential: fa.potential || fa.ovr,
+          reputation: fa.reputation || 1000,
+          nationalityId: fa.nationality_id,
+          isGoalkeeper: classifyPositionCategory(posCode) === 'GK',
+          greed: fa.player_mentality?.greed ?? 50,
+          claimed: false,
+        };
+        if (item.isGoalkeeper) freeAgentGkPool.push(item);
+        else freeAgentOutfieldPool.push(item);
+      }
     }
 
     // Preload eligible Free Agent COACH staff pool (non-retired, age < 65) unless delegated to AiStaffLifecycleService
@@ -1318,8 +1360,10 @@ export class AiClubMaintenanceService {
             age: true,
             ovr: true,
             potential: true,
+            market_value: true,
             squad_type: true,
             squad_number: true,
+            player_status: { select: { is_transfer_listed: true } },
             player_positions: { select: { is_preferred: true, positions: { select: { code: true } } } },
           },
         }),
@@ -1350,13 +1394,14 @@ export class AiClubMaintenanceService {
       ]);
 
       const playersByClub = new Map<bigint, AiRosterPlayerSummary[]>();
+      const distressMetaByPlayer = new Map<bigint, { marketValue: number; isTransferListed: boolean }>();
       const usedFirstNumbersByClub = new Map<bigint, Set<number>>();
       const usedYouthNumbersByClub = new Map<bigint, Set<number>>();
 
-      for (const p of batchPlayers) {
+      for (const p of batchPlayers as any[]) {
         if (!p.current_club_id) continue;
         const posCode =
-          p.player_positions?.find((pos) => pos.is_preferred)?.positions?.code ||
+          p.player_positions?.find((pos: any) => pos.is_preferred)?.positions?.code ||
           p.player_positions?.[0]?.positions?.code ||
           'CM';
         const cat = classifyPositionCategory(posCode);
@@ -1372,6 +1417,10 @@ export class AiClubMaintenanceService {
           positionCategory: cat,
         });
         playersByClub.set(p.current_club_id, list);
+        distressMetaByPlayer.set(p.id, {
+          marketValue: Number(p.market_value || 0),
+          isTransferListed: Boolean(p.player_status?.is_transfer_listed),
+        });
 
         if (p.squad_number && p.squad_number > 0) {
           const targetMap = isYouthSquadType(p.squad_type)
@@ -1437,7 +1486,8 @@ export class AiClubMaintenanceService {
         spec: ReturnType<typeof generateAiStaffData>;
       }> = [];
       const sponsorshipsToCreate: Prisma.club_sponsorshipsCreateManyInput[] = [];
-      const minimumCashReserveByAccount = new Map<bigint, number>();
+      const distressListingsToPersist: AiDistressListingDecision[] = [];
+      const distressDelistPlayerIds: bigint[] = [];
 
       for (const club of clubBatch) {
         const tier = normalizeClubTier(club.competitions?.tier);
@@ -1452,7 +1502,9 @@ export class AiClubMaintenanceService {
         usedYouthNumbersByClub.set(club.id, youthNums);
 
         // --- A. Squad actions: U21 graduation + First Team refill + Youth Regen ---
-        const plan = planAiClubSquadActions(academyLevel, roster);
+        const plan = planAiClubSquadActions(academyLevel, roster, {
+          skipEarlyYouthPromotion: skipFirstTeamRecruitment,
+        });
 
         for (const playerId of plan.promoteToFirstTeamIds) {
           promoteUpdates.push({
@@ -1464,59 +1516,61 @@ export class AiClubMaintenanceService {
           overflowReleaseIds.push(playerId);
         }
 
-        // First Team signings (Free Agent first, fallback generated senior player)
-        let firstGkRemaining = plan.firstTeamGkSignNeeded;
-        const firstTeamCatCounts: Record<'DEF' | 'MID' | 'ATT', number> = { DEF: 0, MID: 0, ATT: 0 };
-        for (const p of roster) {
-          if (!isYouthSquadType(p.squadType) && p.positionCategory !== 'GK') {
-            firstTeamCatCounts[p.positionCategory]++;
+        // First Team signings (skipped when delegated to competitive Free Agent offers via AiPlayerRecruitmentService)
+        if (!skipFirstTeamRecruitment) {
+          let firstGkRemaining = plan.firstTeamGkSignNeeded;
+          const firstTeamCatCounts: Record<'DEF' | 'MID' | 'ATT', number> = { DEF: 0, MID: 0, ATT: 0 };
+          for (const p of roster) {
+            if (!isYouthSquadType(p.squadType) && p.positionCategory !== 'GK') {
+              firstTeamCatCounts[p.positionCategory]++;
+            }
           }
-        }
-        for (let i = 0; i < plan.firstTeamSignNeeded; i++) {
-          const needGk = firstGkRemaining > 0;
-          const freeAgent = claimFreeAgentPlayer(tier, club.country_id, needGk);
-          if (freeAgent) {
-            const years = pickStaggeredPlayerRenewalSeasons(freeAgent.age, random);
-            const wage = calculatePlayerWageValuation({
-              ovr: freeAgent.ovr,
-              potential: freeAgent.potential,
-              age: freeAgent.age,
-              reputation: freeAgent.reputation,
-              isFreeAgent: true,
-              isYouthSquad: false,
-              isGoalkeeper: freeAgent.isGoalkeeper,
-              previousTier: tier,
-              greed: freeAgent.greed,
-            });
-            freeAgentPlayerSignings.push({
-              playerId: freeAgent.id,
-              clubId: club.id,
-              squadNumber: allocateNextSquadNumber(firstNums),
-              salary: wage.recommendedWage,
-              durationSeasons: years,
-            });
-            if (needGk) firstGkRemaining--;
-          } else {
-            const pos = pickBalancedPosition(positionList, needGk, firstTeamCatCounts, random);
-            const cat = classifyPositionCategory(pos.code);
-            if (cat !== 'GK') firstTeamCatCounts[cat]++;
-            else if (firstGkRemaining > 0) firstGkRemaining--;
-            const spec = generateAiSeniorPlayerData(
-              tier,
-              club.country_id,
-              nextSeason.season_number,
-              pos,
-              playStyles as PlayStyle[],
-              random,
-            );
-            generatedPlayerTasks.push({
-              clubId: club.id,
-              squadType: 'FIRST_TEAM',
-              squadRole: 'ROTATION',
-              squadNumber: allocateNextSquadNumber(firstNums),
-              durationSeasons: pickStaggeredPlayerRenewalSeasons(spec.age, random),
-              spec,
-            });
+          for (let i = 0; i < plan.firstTeamSignNeeded; i++) {
+            const needGk = firstGkRemaining > 0;
+            const freeAgent = claimFreeAgentPlayer(tier, club.country_id, needGk);
+            if (freeAgent) {
+              const years = pickStaggeredPlayerRenewalSeasons(freeAgent.age, random);
+              const wage = calculatePlayerWageValuation({
+                ovr: freeAgent.ovr,
+                potential: freeAgent.potential,
+                age: freeAgent.age,
+                reputation: freeAgent.reputation,
+                isFreeAgent: true,
+                isYouthSquad: false,
+                isGoalkeeper: freeAgent.isGoalkeeper,
+                previousTier: tier,
+                greed: freeAgent.greed,
+              });
+              freeAgentPlayerSignings.push({
+                playerId: freeAgent.id,
+                clubId: club.id,
+                squadNumber: allocateNextSquadNumber(firstNums),
+                salary: wage.recommendedWage,
+                durationSeasons: years,
+              });
+              if (needGk) firstGkRemaining--;
+            } else {
+              const pos = pickBalancedPosition(positionList, needGk, firstTeamCatCounts, random);
+              const cat = classifyPositionCategory(pos.code);
+              if (cat !== 'GK') firstTeamCatCounts[cat]++;
+              else if (firstGkRemaining > 0) firstGkRemaining--;
+              const spec = generateAiSeniorPlayerData(
+                tier,
+                club.country_id,
+                nextSeason.season_number,
+                pos,
+                playStyles as PlayStyle[],
+                random,
+              );
+              generatedPlayerTasks.push({
+                clubId: club.id,
+                squadType: 'FIRST_TEAM',
+                squadRole: 'ROTATION',
+                squadNumber: allocateNextSquadNumber(firstNums),
+                durationSeasons: pickStaggeredPlayerRenewalSeasons(spec.age, random),
+                spec,
+              });
+            }
           }
         }
 
@@ -1619,15 +1673,16 @@ export class AiClubMaintenanceService {
           }
         }
 
-        // --- C. Baseline Sponsorships & Financial Solvency Floor ---
+        // --- C. Baseline Sponsorships & Financial Distress Transfer Listing ---
         const acc = accountByClub.get(club.id);
-        if (acc) minimumCashReserveByAccount.set(acc.id, tierConfig.minCashReserve);
+        let plannedSponsorIncome = 0;
 
-        if ((activeSponsorCountByClub.get(club.id) || 0) === 0 && sponsorsCatalog.length > 0) {
+        if (acc && (activeSponsorCountByClub.get(club.id) || 0) === 0 && sponsorsCatalog.length > 0) {
           const profile = sponsorshipProfile(club.reputation, financeLevel);
           const pickedSponsors = selectSponsors(sponsorsCatalog, tierConfig.sponsorCount, profile.appeal, random);
           for (const sponsor of pickedSponsors) {
             const amount = Math.min(tierConfig.sponsorCap, rollSponsorshipAmount(profile.appeal, random));
+            plannedSponsorIncome += amount;
             sponsorshipsToCreate.push({
               club_id: club.id,
               sponsor_id: sponsor.id,
@@ -1638,6 +1693,33 @@ export class AiClubMaintenanceService {
               currency_id: currencyId,
               status: 'ACTIVE',
             });
+          }
+        }
+
+        if (acc) {
+          const promotedSet = new Set<bigint>(plan.promoteToFirstTeamIds);
+          const releasedSet = new Set<bigint>(plan.releaseOverflowYouthIds);
+          const distressCandidates: AiDistressPlayerCandidate[] = [];
+          for (const p of roster) {
+            if (releasedSet.has(p.id)) continue;
+            const meta = distressMetaByPlayer.get(p.id);
+            distressCandidates.push({
+              id: p.id,
+              ovr: p.ovr,
+              marketValue: meta?.marketValue ?? 0,
+              squadType: promotedSet.has(p.id) ? 'FIRST_TEAM' : p.squadType,
+              isGoalkeeper: p.isGoalkeeper,
+              isTransferListed: meta?.isTransferListed ?? false,
+            });
+          }
+          const projectedBalance = acc.balanceCash + plannedSponsorIncome;
+          const distressPlan = planAiFinancialDistressListings(tier, projectedBalance, distressCandidates);
+          if (distressPlan.inDistress && distressPlan.toList.length > 0) {
+            summary.aiDistressClubsCount++;
+            distressListingsToPersist.push(...distressPlan.toList);
+          }
+          if (distressPlan.toDelistIds.length > 0) {
+            distressDelistPlayerIds.push(...distressPlan.toDelistIds);
           }
         }
       }
@@ -1657,6 +1739,12 @@ export class AiClubMaintenanceService {
             await this.prisma.player_status.updateMany({
               where: { player_id: { in: chunk } },
               data: { is_transfer_listed: false, is_loan_listed: false, asking_price: null },
+            });
+          }
+          if (typeof this.prisma.club_tactic_positions?.updateMany === 'function') {
+            await this.prisma.club_tactic_positions.updateMany({
+              where: { player_id: { in: chunk } },
+              data: { player_id: null },
             });
           }
         }
@@ -1879,17 +1967,66 @@ export class AiClubMaintenanceService {
         });
       }
 
+      if (distressListingsToPersist.length > 0) {
+        if (typeof this.prisma.player_status?.upsert === 'function') {
+          await this.runWithConcurrency(distressListingsToPersist, CREATE_CONCURRENCY, async (item) => {
+            await this.prisma.player_status.upsert({
+              where: { player_id: item.playerId },
+              create: {
+                player_id: item.playerId,
+                is_transfer_listed: true,
+                is_loan_listed: false,
+                asking_price: item.askingPrice,
+              },
+              update: {
+                is_transfer_listed: true,
+                is_loan_listed: false,
+                asking_price: item.askingPrice,
+              },
+            });
+          });
+          summary.aiDistressListedPlayersCount += distressListingsToPersist.length;
+        } else if (typeof this.prisma.player_status?.updateMany === 'function') {
+          await this.runWithConcurrency(distressListingsToPersist, CREATE_CONCURRENCY, async (item) => {
+            await this.prisma.player_status.updateMany({
+              where: { player_id: item.playerId },
+              data: {
+                is_transfer_listed: true,
+                is_loan_listed: false,
+                asking_price: item.askingPrice,
+              },
+            });
+          });
+          summary.aiDistressListedPlayersCount += distressListingsToPersist.length;
+        }
+      }
+
+      if (distressDelistPlayerIds.length > 0 && typeof this.prisma.player_status?.updateMany === 'function') {
+        for (const chunk of this.chunkArray(distressDelistPlayerIds, SQL_CHUNK_SIZE)) {
+          await this.prisma.player_status.updateMany({
+            where: { player_id: { in: chunk } },
+            data: { is_transfer_listed: false, asking_price: null },
+          });
+        }
+        summary.aiDistressDelistedPlayersCount += distressDelistPlayerIds.length;
+      }
+
       if (
-        (sponsorshipsToCreate.length > 0 || minimumCashReserveByAccount.size > 0) &&
+        sponsorshipsToCreate.length > 0 &&
         typeof this.prisma.$transaction === 'function' &&
         typeof this.prisma.club_sponsorships?.findMany === 'function' &&
         typeof this.prisma.club_sponsorships?.createMany === 'function'
       ) {
-        const sponsorClubIds = Array.from(new Set<bigint>([
-          ...sponsorshipsToCreate.map((row) => BigInt(row.club_id)),
-          ...Array.from(accountByClub.keys()),
-        ])).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-        const accountIds = Array.from(new Set(Array.from(accountByClub.values()).map((account) => account.id)));
+        const sponsorClubIds = Array.from(new Set<bigint>(
+          sponsorshipsToCreate.map((row) => BigInt(row.club_id)),
+        )).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        const accountIds = Array.from(
+          new Set(
+            sponsorClubIds
+              .map((clubId) => accountByClub.get(clubId)?.id)
+              .filter((id): id is bigint => id !== undefined),
+          ),
+        );
         const sponsorResult = await this.prisma.$transaction(async (tx) => {
           if (typeof tx.$queryRaw === 'function' && sponsorClubIds.length > 0) {
             const clubSql = Prisma.join(sponsorClubIds.map((id) => Prisma.sql`${id}`));
@@ -1958,24 +2095,7 @@ export class AiClubMaintenanceService {
             });
           }
 
-          const freshAccounts = accountIds.length > 0
-            ? await tx.financial_accounts.findMany({ where: { id: { in: accountIds } }, select: { id: true, balance_cash: true } })
-            : [];
-          const balanceByAccount = new Map(freshAccounts.map((account) => [account.id, Number(account.balance_cash || 0)]));
-          const cashDeltaByAccount = new Map<bigint, number>(sponsorshipCashByAccount);
-          let topUps = 0;
-          for (const [accountId, minimumReserve] of minimumCashReserveByAccount.entries()) {
-            const balance = balanceByAccount.get(accountId);
-            if (balance === undefined) continue;
-            const sponsorIncome = sponsorshipCashByAccount.get(accountId) || 0;
-            const topUp = Math.max(0, Math.round(minimumReserve - balance - sponsorIncome));
-            if (topUp > 0) {
-              cashDeltaByAccount.set(accountId, (cashDeltaByAccount.get(accountId) || 0) + topUp);
-              topUps++;
-            }
-          }
-
-          const cashEntries = Array.from(cashDeltaByAccount.entries()).filter(([, delta]) => delta > 0);
+          const cashEntries = Array.from(sponsorshipCashByAccount.entries()).filter(([, delta]) => delta > 0);
           if (cashEntries.length > 0 && typeof tx.$executeRaw === 'function') {
             for (const chunk of this.chunkArray(cashEntries, SQL_CHUNK_SIZE)) {
               const deltaCases = Prisma.join(
@@ -1998,17 +2118,144 @@ export class AiClubMaintenanceService {
           for (const chunk of this.chunkArray(financialRows, SQL_CHUNK_SIZE)) {
             await tx.financial_transactions.createMany({ data: chunk, skipDuplicates: true });
           }
-          return { insertedCount, topUps };
+          return { insertedCount };
         }, { timeout: 120000, isolationLevel: 'ReadCommitted' });
         summary.aiSponsorshipsCreatedCount += sponsorResult.insertedCount;
-        summary.aiCashReserveTopUpsCount += sponsorResult.topUps;
       }
     }
 
     this.logger.log(
-      `[maintainUnownedClubsForNewSeason] World ${worldId} S${nextSeason.season_number}: clubs=${summary.clubsProcessed}, promotedYouth=${summary.aiPromotedYouthCount}, overflowReleased=${summary.aiReleasedOverflowYouthCount}, signedFA=${summary.aiSignedFreeAgentPlayersCount}, genSenior=${summary.aiGeneratedSeniorPlayersCount}, genYouthRegens=${summary.aiGeneratedYouthRegensCount}, staffOffersSent=${summary.aiStaffOffersSentCount}, hiredFAStaff=${summary.aiHiredFreeAgentStaffCount}, genStaff=${summary.aiGeneratedStaffCount}, sponsors=${summary.aiSponsorshipsCreatedCount}, topUps=${summary.aiCashReserveTopUpsCount}`,
+      `[maintainUnownedClubsForNewSeason] World ${worldId} S${nextSeason.season_number}: clubs=${summary.clubsProcessed}, promotedYouth=${summary.aiPromotedYouthCount}, overflowReleased=${summary.aiReleasedOverflowYouthCount}, signedFA=${summary.aiSignedFreeAgentPlayersCount}, genSenior=${summary.aiGeneratedSeniorPlayersCount}, genYouthRegens=${summary.aiGeneratedYouthRegensCount}, staffOffersSent=${summary.aiStaffOffersSentCount}, hiredFAStaff=${summary.aiHiredFreeAgentStaffCount}, genStaff=${summary.aiGeneratedStaffCount}, sponsors=${summary.aiSponsorshipsCreatedCount}, distressClubs=${summary.aiDistressClubsCount}, distressListed=${summary.aiDistressListedPlayersCount}, distressDelisted=${summary.aiDistressDelistedPlayersCount}`,
     );
 
     return summary;
+  }
+
+  /**
+   * Mid-season financial distress refresh (triggered when entering Day 18 transfer window):
+   * Lists top-value sellable players for AI clubs that fell below `minCashReserve` during Days 1–17,
+   * and delists players for AI clubs whose balance recovered.
+   */
+  async refreshAiFinancialDistressListings(
+    worldId: bigint,
+    countryId?: string,
+  ): Promise<{ clubsChecked: number; distressClubsCount: number; listedCount: number; delistedCount: number }> {
+    const result = { clubsChecked: 0, distressClubsCount: 0, listedCount: 0, delistedCount: 0 };
+    if (
+      typeof this.prisma.clubs?.findMany !== 'function' ||
+      typeof this.prisma.players?.findMany !== 'function'
+    ) {
+      return result;
+    }
+
+    const countryFilterId = parseOptionalPositiveBigInt(countryId, 'ID quốc gia') ?? null;
+    const unownedClubs = await this.prisma.clubs.findMany({
+      where: {
+        world_id: worldId,
+        owner_user_id: null,
+        ...(countryFilterId ? { country_id: countryFilterId } : {}),
+      },
+      select: {
+        id: true,
+        competitions: { select: { tier: true } },
+        financial_accounts: { select: { balance_cash: true }, orderBy: { id: 'asc' }, take: 1 },
+      },
+      orderBy: { id: 'asc' },
+    });
+    if (unownedClubs.length === 0) return result;
+    result.clubsChecked = unownedClubs.length;
+
+    for (const clubBatch of this.chunkArray(unownedClubs, CLUB_BATCH_SIZE)) {
+      const batchClubIds = clubBatch.map((c) => c.id);
+      const batchPlayers = await this.prisma.players.findMany({
+        where: { current_club_id: { in: batchClubIds } },
+        select: {
+          id: true,
+          current_club_id: true,
+          ovr: true,
+          market_value: true,
+          squad_type: true,
+          player_status: { select: { is_transfer_listed: true } },
+          player_positions: { select: { is_preferred: true, positions: { select: { code: true } } } },
+        },
+      });
+
+      const candidatesByClub = new Map<bigint, AiDistressPlayerCandidate[]>();
+      for (const p of batchPlayers as any[]) {
+        if (!p.current_club_id) continue;
+        const posCode =
+          p.player_positions?.find((pos: any) => pos.is_preferred)?.positions?.code ||
+          p.player_positions?.[0]?.positions?.code ||
+          'CM';
+        const list = candidatesByClub.get(p.current_club_id) || [];
+        list.push({
+          id: p.id,
+          ovr: p.ovr,
+          marketValue: Number(p.market_value || 0),
+          squadType: p.squad_type,
+          isGoalkeeper: classifyPositionCategory(posCode) === 'GK',
+          isTransferListed: Boolean(p.player_status?.is_transfer_listed),
+        });
+        candidatesByClub.set(p.current_club_id, list);
+      }
+
+      const toList: AiDistressListingDecision[] = [];
+      const toDelist: bigint[] = [];
+
+      for (const club of clubBatch) {
+        const balance = club.financial_accounts?.[0]?.balance_cash;
+        if (balance == null) continue;
+        const tier = normalizeClubTier(club.competitions?.tier);
+        const plan = planAiFinancialDistressListings(
+          tier,
+          Number(balance),
+          candidatesByClub.get(club.id) || [],
+        );
+        if (plan.inDistress && plan.toList.length > 0) {
+          result.distressClubsCount++;
+          toList.push(...plan.toList);
+        }
+        if (plan.toDelistIds.length > 0) {
+          toDelist.push(...plan.toDelistIds);
+        }
+      }
+
+      if (toList.length > 0 && typeof this.prisma.player_status?.upsert === 'function') {
+        await this.runWithConcurrency(toList, CREATE_CONCURRENCY, async (item) => {
+          await this.prisma.player_status.upsert({
+            where: { player_id: item.playerId },
+            create: {
+              player_id: item.playerId,
+              is_transfer_listed: true,
+              is_loan_listed: false,
+              asking_price: item.askingPrice,
+            },
+            update: {
+              is_transfer_listed: true,
+              is_loan_listed: false,
+              asking_price: item.askingPrice,
+            },
+          });
+        });
+        result.listedCount += toList.length;
+      }
+
+      if (toDelist.length > 0 && typeof this.prisma.player_status?.updateMany === 'function') {
+        for (const chunk of this.chunkArray(toDelist, SQL_CHUNK_SIZE)) {
+          await this.prisma.player_status.updateMany({
+            where: { player_id: { in: chunk } },
+            data: { is_transfer_listed: false, asking_price: null },
+          });
+        }
+        result.delistedCount += toDelist.length;
+      }
+    }
+
+    if (result.listedCount > 0 || result.delistedCount > 0) {
+      this.logger.log(
+        `[refreshAiFinancialDistressListings] World ${worldId}: distressClubs=${result.distressClubsCount}, listed=${result.listedCount}, delisted=${result.delistedCount}`,
+      );
+    }
+    return result;
   }
 }

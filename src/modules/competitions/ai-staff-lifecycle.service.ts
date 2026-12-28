@@ -3,7 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { Prisma, staff_contracts_role, staff_contracts_squad_type } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { GAME_TIME_ZONE } from '@/common/match-schedule';
-import { calculateStaffWageValuation } from '@/common/wage-valuation';
+import { calculateStaffWageValuation, evaluateStaffWageFromDb } from '@/common/wage-valuation';
 import { parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 import {
   AI_BASELINE_STAFF_ROLES,
@@ -1208,9 +1208,25 @@ export class AiStaffLifecycleService {
           where: {
             club_id: { in: chunk },
             status: 'TERMINATED',
-            departure_season_number: context.seasonNumber,
+            OR: [
+              { departure_season_number: context.seasonNumber },
+              ...(context.seasonNumber > 1
+                ? [
+                    {
+                      departure_season_number: context.seasonNumber - 1,
+                      departure_season_day: { gte: Math.max(1, context.totalDays - 5) },
+                    },
+                  ]
+                : []),
+            ],
           },
-          select: { club_id: true, staff_id: true, role: true, departure_season_day: true },
+          select: {
+            club_id: true,
+            staff_id: true,
+            role: true,
+            departure_season_number: true,
+            departure_season_day: true,
+          },
         }),
         typeof this.prisma.staff_offers?.findMany === 'function'
           ? this.prisma.staff_offers.findMany({
@@ -1247,11 +1263,16 @@ export class AiStaffLifecycleService {
         set.add(sc.role);
         activeRolesByClub.set(sc.club_id, set);
       }
-      for (const term of terminatedThisSeason) {
+      for (const term of terminatedThisSeason as any[]) {
         const set = excludedByClub.get(term.club_id) || new Set<bigint>();
         set.add(term.staff_id);
         excludedByClub.set(term.club_id, set);
-        if (term.role && typeof term.departure_season_day === 'number') {
+        if (
+          term.role &&
+          typeof term.departure_season_day === 'number' &&
+          (term.departure_season_number == null ||
+            term.departure_season_number === context.seasonNumber)
+        ) {
           const depKey = `${term.club_id.toString()}:${term.role}`;
           const prev = lastDepartureDayByClubRole.get(depKey) ?? 0;
           if (term.departure_season_day > prev) {
@@ -1309,6 +1330,7 @@ export class AiStaffLifecycleService {
     }
 
     const canSendOffers = typeof this.prisma.staff_offers?.createMany === 'function';
+    const staffDbWageCache = new Map<bigint, Awaited<ReturnType<typeof evaluateStaffWageFromDb>>>();
     const offersToCreate: Prisma.staff_offersCreateManyInput[] = [];
     const fallbackGenerateTasks: Array<{
       clubId: bigint;
@@ -1350,7 +1372,26 @@ export class AiStaffLifecycleService {
             : null;
 
         if (candidate) {
-          const { proposedWage, contractYears } = buildAiStaffOfferTerms(candidate, tier, roleSpec.role, random);
+          let staffWageEval = staffDbWageCache.get(candidate.id);
+          if (staffWageEval === undefined) {
+            staffWageEval = await evaluateStaffWageFromDb(this.prisma, candidate.id, {
+              isFreeAgent: true,
+            });
+            staffDbWageCache.set(candidate.id, staffWageEval);
+          }
+          const dbRoleValuation = staffWageEval
+            ? calculateStaffWageValuation({
+                ...staffWageEval.baseInput,
+                roleOffered: roleSpec.role,
+              })
+            : null;
+          const { proposedWage, contractYears } = buildAiStaffOfferTerms(
+            candidate,
+            tier,
+            roleSpec.role,
+            random,
+            dbRoleValuation,
+          );
           offersToCreate.push({
             staff_id: candidate.id,
             club_id: club.id,

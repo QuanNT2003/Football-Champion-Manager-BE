@@ -10,6 +10,7 @@ import {
 import { isStrictFinalRoundOrStage, SeasonTrophiesService } from './season-trophies.service';
 import { AiClubMaintenanceService } from './ai-club-maintenance.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
+import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
 import {
   buildCompetitionHistorySummary,
   buildStandingsQualificationRules,
@@ -37,6 +38,7 @@ export class CompetitionsService implements OnModuleInit {
     private readonly academyService: AcademyService,
     @Optional() private readonly aiClubMaintenanceService?: AiClubMaintenanceService,
     @Optional() private readonly aiStaffLifecycleService?: AiStaffLifecycleService,
+    @Optional() private readonly aiPlayerRecruitmentService?: AiPlayerRecruitmentService,
   ) {}
 
   private getAiClubMaintenanceService(): AiClubMaintenanceService {
@@ -45,6 +47,10 @@ export class CompetitionsService implements OnModuleInit {
 
   private getAiStaffLifecycleService(): AiStaffLifecycleService {
     return this.aiStaffLifecycleService ?? new AiStaffLifecycleService(this.prisma);
+  }
+
+  private getAiPlayerRecruitmentService(): AiPlayerRecruitmentService {
+    return this.aiPlayerRecruitmentService ?? new AiPlayerRecruitmentService(this.prisma);
   }
 
   async onModuleInit() {
@@ -4198,34 +4204,83 @@ export class CompetitionsService implements OnModuleInit {
         const nextSeasonNumberVal = Number(newSeasonResult.season.seasonNumber || nextSeasonNumber);
         const nextSeasonStartDate = newSeasonResult.season.startDate ? new Date(newSeasonResult.season.startDate) : new Date();
         const nextSeasonTotalDays = Number(newSeasonResult.season.totalDays || 36);
-        const baseMaintenance = await this.getAiClubMaintenanceService().maintainUnownedClubsForNewSeason(
-          worldId,
-          {
-            id: BigInt(newSeasonResult.season.id),
-            season_number: nextSeasonNumberVal,
-            start_date: nextSeasonStartDate,
-            total_days: nextSeasonTotalDays,
-          },
-          dto.countryId,
-          Math.random,
-          { skipStaffCoverage: true },
-        );
-        const staffCoverage = await this.getAiStaffLifecycleService().ensureAiClubsStaffCoverage(
-          worldId,
-          {
-            seasonNumber: nextSeasonNumberVal,
-            seasonDay: 1,
-            totalDays: nextSeasonTotalDays,
-            referenceDate: nextSeasonStartDate,
-          },
-          {
-            countryId: dto.countryId,
-            excludedStaffByClub: endSeasonExcludedStaffByClub,
-            avoidStyleByClub: endSeasonAvoidStyleByClub,
-          },
-        );
+        let baseMaintenance: any = {
+          clubsProcessed: 0,
+          aiPromotedYouthCount: 0,
+          aiReleasedOverflowYouthCount: 0,
+          aiSignedFreeAgentPlayersCount: 0,
+          aiGeneratedSeniorPlayersCount: 0,
+          aiGeneratedYouthRegensCount: 0,
+          aiStaffOffersSentCount: 0,
+          aiHiredFreeAgentStaffCount: 0,
+          aiGeneratedStaffCount: 0,
+          aiSponsorshipsCreatedCount: 0,
+          aiCashReserveTopUpsCount: 0,
+          aiDistressClubsCount: 0,
+          aiDistressListedPlayersCount: 0,
+          aiDistressDelistedPlayersCount: 0,
+        };
+        try {
+          baseMaintenance = await this.getAiClubMaintenanceService().maintainUnownedClubsForNewSeason(
+            worldId,
+            {
+              id: BigInt(newSeasonResult.season.id),
+              season_number: nextSeasonNumberVal,
+              start_date: nextSeasonStartDate,
+              total_days: nextSeasonTotalDays,
+            },
+            dto.countryId,
+            Math.random,
+            { skipStaffCoverage: true, skipFirstTeamRecruitment: true },
+          );
+        } catch (err) {
+          this.logger.error('[processSeasonTransition] Lỗi maintainUnownedClubsForNewSeason:', err);
+        }
+
+        let playerRecruitment: any = { offersCreatedCount: 0, fallbackGeneratedSeniorPlayersCount: 0 };
+        try {
+          playerRecruitment = await this.getAiPlayerRecruitmentService().ensureAiClubsFreeAgentOffers(
+            worldId,
+            {
+              seasonId: BigInt(newSeasonResult.season.id),
+              seasonNumber: nextSeasonNumberVal,
+              seasonDay: 1,
+              totalDays: nextSeasonTotalDays,
+              referenceDate: nextSeasonStartDate,
+            },
+            { countryId: dto.countryId },
+          );
+        } catch (err) {
+          this.logger.error('[processSeasonTransition] Lỗi ensureAiClubsFreeAgentOffers:', err);
+        }
+
+        let staffCoverage: any = { offersCreatedCount: 0, fallbackGeneratedStaffCount: 0 };
+        try {
+          staffCoverage = await this.getAiStaffLifecycleService().ensureAiClubsStaffCoverage(
+            worldId,
+            {
+              seasonNumber: nextSeasonNumberVal,
+              seasonDay: 1,
+              totalDays: nextSeasonTotalDays,
+              referenceDate: nextSeasonStartDate,
+            },
+            {
+              countryId: dto.countryId,
+              excludedStaffByClub: endSeasonExcludedStaffByClub,
+              avoidStyleByClub: endSeasonAvoidStyleByClub,
+            },
+          );
+        } catch (err) {
+          this.logger.error('[processSeasonTransition] Lỗi ensureAiClubsStaffCoverage:', err);
+        }
+
         aiMaintenanceResult = {
           ...baseMaintenance,
+          aiPlayerOffersSentCount: playerRecruitment.offersCreatedCount,
+          aiGeneratedSeniorPlayersCount:
+            baseMaintenance.aiGeneratedSeniorPlayersCount +
+            playerRecruitment.fallbackGeneratedSeniorPlayersCount,
+          aiPlayerRecruitment: playerRecruitment,
           aiStaffOffersSentCount: staffCoverage.offersCreatedCount,
           aiGeneratedStaffCount: staffCoverage.fallbackGeneratedStaffCount,
           aiStaffCoverage: staffCoverage,

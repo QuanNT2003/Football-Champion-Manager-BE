@@ -111,11 +111,23 @@ export class FreeAgentTransfersService {
         }
         // Lock the buyer as well to check squad capacity and allocate a unique shirt number.
         await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${offer.from_club_id} FOR UPDATE`;
+        const bidderClub =
+          typeof tx.clubs?.findUnique === 'function'
+            ? await tx.clubs.findUnique({ where: { id: offer.from_club_id }, select: { id: true, owner_user_id: true } })
+            : null;
+        const isUnownedAiClub = bidderClub != null && bidderClub.owner_user_id === null;
         const capacity = await getClubSquadCapacity(tx, offer.from_club_id, id);
+        // Unowned AI clubs recruit Free Agents specifically to fill First Team shortages;
+        // route to FIRST_TEAM when open so U21 free agents are not diverted into YOUTH_U21.
         const targetSquad = capacity
-          ? resolveIncomingSquad(capacity, player.age, false)
+          ? (isUnownedAiClub && capacity.firstTeamCount < capacity.firstTeamLimit
+              ? 'FIRST_TEAM'
+              : resolveIncomingSquad(capacity, player.age, false))
           : 'FIRST_TEAM';
-        if (!targetSquad) continue;
+        if (!targetSquad) {
+          rejectedLowWageOfferIds.push(offer.id);
+          continue;
+        }
         const accepted = await tx.transfer_offers.updateMany({
           where: { id: offer.id, status: 'PENDING' }, data: { status: 'ACCEPTED' },
         });
@@ -143,6 +155,7 @@ export class FreeAgentTransfersService {
           data: {
             player_id: id, club_id: offer.from_club_id, salary: offer.proposed_wage,
             salary_currency_id: currency.id, status: 'ACTIVE', is_loan_contract: false,
+            squad_role: targetSquad === 'YOUTH_U21' ? 'ACADEMY' : 'ROTATION',
             start_season_id: BigInt(timeline.season_number), start_season_day: timeline.season_day,
             end_season_id: BigInt(timeline.season_number + years), end_season_day: seasonDays,
             start_date: startDate, end_date: endDate(years),
@@ -163,14 +176,16 @@ export class FreeAgentTransfersService {
         await tx.transfer_offers.updateMany({
           where: { player_id: id, status: 'PENDING', id: { not: offer.id } }, data: { status: 'REJECTED' },
         });
-        const name = `${player.first_name} ${player.last_name}`.trim();
-        await tx.club_news.create({
-          data: {
-            club_id: offer.from_club_id, season_id: timeline.season_id, news_type: 'TRANSFER',
-            title: `Tân binh tự do: ${name}`, thumbnail_url: player.photo_url,
-            content: `CLB đã ký hợp đồng ${years} mùa giải với cầu thủ tự do ${name}.`, published_at: startDate,
-          },
-        });
+        if (!isUnownedAiClub) {
+          const name = `${player.first_name} ${player.last_name}`.trim();
+          await tx.club_news.create({
+            data: {
+              club_id: offer.from_club_id, season_id: timeline.season_id, news_type: 'TRANSFER',
+              title: `Tân binh tự do: ${name}`, thumbnail_url: player.photo_url,
+              content: `CLB đã ký hợp đồng ${years} mùa giải với cầu thủ tự do ${name}.`, published_at: startDate,
+            },
+          });
+        }
         break;
       }
       if (!signedOfferId && rejectedLowWageOfferIds.length > 0) {

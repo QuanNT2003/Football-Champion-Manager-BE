@@ -1,7 +1,9 @@
-import { ConflictException, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
+import { ConflictException, Injectable, Logger, OnApplicationBootstrap, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '@/prisma/prisma.service';
 import { CompetitionsService } from '../competitions/competitions.service';
+import { AiClubMaintenanceService } from '../competitions/ai-club-maintenance.service';
+import { AiPlayerRecruitmentService } from '../competitions/ai-player-recruitment.service';
 import { GAME_TIME_ZONE } from '@/common/match-schedule';
 import { settleDailyFinances } from '../finances/operating-costs';
 import { FreeAgentTransfersService } from '../transfers/free-agent-transfers.service';
@@ -18,6 +20,8 @@ export class GameWorldService implements OnApplicationBootstrap {
     private readonly competitionsService: CompetitionsService,
     private readonly freeAgentTransfers: FreeAgentTransfersService,
     private readonly staffLicenses: StaffLicenseService,
+    @Optional() private readonly aiPlayerRecruitment?: AiPlayerRecruitmentService,
+    @Optional() private readonly aiClubMaintenance?: AiClubMaintenanceService,
   ) {}
 
   /**
@@ -204,6 +208,10 @@ export class GameWorldService implements OnApplicationBootstrap {
         this.logger.log(`🎉 [CHUYỂN GIAO MÙA THÀNH CÔNG] ${transitionResult.summary}`);
       } else {
         // Xác định thị trường chuyển nhượng: Mở vào Day 1 - 2 (đầu mùa) và Day 18 - 19 (giữa mùa)
+        const wasTransferWindowOpen =
+          season.is_transfer_window_open !== undefined
+            ? Boolean(season.is_transfer_window_open)
+            : (season.current_day <= 2) || (season.current_day >= 18 && season.current_day <= 19);
         const isTransferWindowOpen = (nextDay <= 2) || (nextDay >= 18 && nextDay <= 19);
 
         // Tiếp tục ngày tiếp theo trong mùa hiện tại
@@ -230,6 +238,15 @@ export class GameWorldService implements OnApplicationBootstrap {
           await settleDailyFinances(tx, worldId, season.id, nextDay);
         }, { timeout: 120000, isolationLevel: 'ReadCommitted' });
 
+        // Mở kỳ chuyển nhượng giữa mùa (Day 18): quét lại các CLB AI báo động tài chính để rao bán cứu quỹ
+        if (nextDay === 18 && this.aiClubMaintenance) {
+          try {
+            await this.aiClubMaintenance.refreshAiFinancialDistressListings(worldId);
+          } catch (err) {
+            this.logger.warn('Lỗi khi cập nhật danh sách rao bán cứu quỹ CLB AI giữa mùa (Day 18):', err);
+          }
+        }
+
         // Ở các ngày ngoài kỳ chuyển nhượng: Chỉ tự động hủy đề nghị CẦU THỦ chưa có kết quả (staff không phụ thuộc kỳ chuyển nhượng)
         if (!isTransferWindowOpen) {
           try {
@@ -239,6 +256,21 @@ export class GameWorldService implements OnApplicationBootstrap {
             });
           } catch (err) {
             this.logger.warn('Lỗi khi tự động hủy các offer pending khi đóng cửa thị trường:', err);
+          }
+
+          // Ngay khi TTCN vừa khép lại (Day 2 -> Day 3, Day 19 -> Day 20), sau khi đã chốt Free Agent & bán cầu thủ:
+          // Kiểm tra lại đội hình CLB AI còn thiếu vị trí nào thì tự đôn cầu thủ trẻ lên Đội 1 (fallback sinh senior nếu vẫn dưới sàn cứng)
+          if (wasTransferWindowOpen && this.aiPlayerRecruitment) {
+            try {
+              await this.aiPlayerRecruitment.reconcilePostTransferWindowSquads(worldId, {
+                seasonId: season.id,
+                seasonNumber: season.season_number,
+                seasonDay: nextDay,
+                totalDays: season.total_days || 36,
+              });
+            } catch (err) {
+              this.logger.warn('Lỗi khi đôn cầu thủ trẻ CLB AI sau khi đóng TTCN:', err);
+            }
           }
         }
 

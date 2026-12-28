@@ -16,7 +16,7 @@ import {
 } from '@/common/wage-valuation';
 import { parseOptionalPositiveBigInt, parsePositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 
-import { MAX_MARKET_PLAYER_AGE, MAX_MARKET_STAFF_AGE } from '../competitions/ai-club-maintenance.rules';
+import { getAiTierConfig, MAX_MARKET_PLAYER_AGE, MAX_MARKET_STAFF_AGE } from '../competitions/ai-club-maintenance.rules';
 import { GetMarketFilterDto } from './dto';
 
 const MAX_WAGE_AMOUNT = 100_000_000;
@@ -865,9 +865,23 @@ export class TransfersService {
         throw new BadRequestException('Cầu thủ không còn thuộc CLB chủ quản để hoàn tất thương vụ');
       }
 
+      // P0 guard: never allow a borrowing club to sell or sub-loan a player with an ACTIVE loan contract
+      if (typeof tx.player_contracts?.findFirst === 'function') {
+        const activeLoan = await tx.player_contracts.findFirst({
+          where: { player_id: offer.player_id, status: 'ACTIVE', is_loan_contract: true },
+          select: { id: true },
+        });
+        if (activeLoan) {
+          throw new BadRequestException('Cầu thủ đang thi đấu theo diện cho mượn nên không thể chuyển nhượng từ CLB mượn');
+        }
+      }
+
       const buyerCapacity = await getClubSquadCapacity(tx, offer.from_club_id, offer.player_id);
+      const isUnownedAiBuyer = buyerClub != null && (buyerClub as any).owner_user_id === null;
       const targetSquad = buyerCapacity
-        ? resolveIncomingSquad(buyerCapacity, freshPlayer?.age ?? offer.players?.age, false)
+        ? (!isLoan && isUnownedAiBuyer && buyerCapacity.firstTeamCount < buyerCapacity.firstTeamLimit
+            ? 'FIRST_TEAM'
+            : resolveIncomingSquad(buyerCapacity, freshPlayer?.age ?? offer.players?.age, false))
         : 'FIRST_TEAM';
       if (!targetSquad) {
         throw new BadRequestException(
@@ -995,6 +1009,33 @@ export class TransfersService {
           is_loan_listed: false,
         },
       });
+
+      // BƯỚC 4.5: Nếu CLB bán là CLB AI đang rao bán cứu quỹ và quỹ đã bù đủ mức an toàn -> tự gỡ rao bán các cầu thủ còn lại
+      if (
+        !isLoan &&
+        amount > 0 &&
+        offer.to_club_id &&
+        typeof tx.clubs?.findUnique === 'function' &&
+        typeof tx.player_status?.updateMany === 'function'
+      ) {
+        const sellerClubMeta = await tx.clubs.findUnique({
+          where: { id: offer.to_club_id },
+          select: { owner_user_id: true, competitions: { select: { tier: true } } },
+        });
+        if (sellerClubMeta && sellerClubMeta.owner_user_id === null) {
+          const sellerUpdatedBalance = Number(sellerFin?.balance_cash ?? 0) + amount;
+          const minReserve = getAiTierConfig(sellerClubMeta.competitions?.tier).minCashReserve;
+          if (sellerUpdatedBalance >= minReserve) {
+            await tx.player_status.updateMany({
+              where: {
+                is_transfer_listed: true,
+                players: { current_club_id: offer.to_club_id },
+              },
+              data: { is_transfer_listed: false, asking_price: null },
+            });
+          }
+        }
+      }
 
       // BƯỚC 5: Gỡ cầu thủ khỏi đội hình chiến thuật của CLB cũ (nếu có)
       const oldClubTactics = await tx.club_tactics.findMany({

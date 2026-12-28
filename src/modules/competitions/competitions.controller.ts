@@ -2,6 +2,8 @@ import { Body, Controller, Get, Optional, Param, Post, Query, UseGuards } from '
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { CompetitionsService } from './competitions.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
+import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
+import { AiMarketShoppingService } from './ai-market-shopping.service';
 import { GenerateFixturesDto } from './dto/generate-fixtures.dto';
 import { InitializeSeasonDto } from './dto/initialize-season.dto';
 import { ProcessSeasonTransitionDto } from './dto/process-season-transition.dto';
@@ -18,6 +20,8 @@ export class CompetitionsController {
   constructor(
     private readonly competitionsService: CompetitionsService,
     @Optional() private readonly aiStaffLifecycleService?: AiStaffLifecycleService,
+    @Optional() private readonly aiPlayerRecruitmentService?: AiPlayerRecruitmentService,
+    @Optional() private readonly aiMarketShoppingService?: AiMarketShoppingService,
   ) {}
 
   @Get()
@@ -254,6 +258,44 @@ export class CompetitionsController {
       return { skipped: true };
     }
     return this.aiStaffLifecycleService.runDailyMaintenanceForWorld(
+      parseOptionalPositiveBigInt(worldId, 'ID thế giới') ?? 1n,
+      { countryId: parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString() },
+    );
+  }
+
+  @Post('ai-player-recruitment')
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Chạy thủ công chu kỳ quét thiếu vị trí & gửi offer cầu thủ tự do cho CLB AI' })
+  @ApiQuery({ name: 'worldId', required: false, example: '1' })
+  @ApiQuery({ name: 'countryId', required: false })
+  async runAiPlayerRecruitment(
+    @Query('worldId') worldId?: string,
+    @Query('countryId') countryId?: string,
+  ) {
+    if (!this.aiPlayerRecruitmentService) {
+      return { skipped: true };
+    }
+    return this.aiPlayerRecruitmentService.runDailyRecruitmentForWorld(
+      parseOptionalPositiveBigInt(worldId, 'ID thế giới') ?? 1n,
+      { countryId: parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString() },
+    );
+  }
+
+  @Post('ai-market-shopping')
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Chạy thủ công chu kỳ 30p chọn 10 CLB AI tài chính ổn để tìm mua cầu thủ phù hợp sơ đồ HLV' })
+  @ApiQuery({ name: 'worldId', required: false, example: '1' })
+  @ApiQuery({ name: 'countryId', required: false })
+  async runAiMarketShopping(
+    @Query('worldId') worldId?: string,
+    @Query('countryId') countryId?: string,
+  ) {
+    if (!this.aiMarketShoppingService) {
+      return { skipped: true };
+    }
+    return this.aiMarketShoppingService.runShoppingTickForWorld(
       parseOptionalPositiveBigInt(worldId, 'ID thế giới') ?? 1n,
       { countryId: parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString() },
     );

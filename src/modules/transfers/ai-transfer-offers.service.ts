@@ -344,6 +344,45 @@ export class AiTransferOffersService {
               }
             }
           }
+          // Refresh player_status for remaining offers to the same AI seller club in case
+          // post-sale distress recovery (respondOffer BƯỚC 4.5) delisted its other players.
+          if (
+            !offer.is_loan &&
+            typeof this.prisma.player_status?.findMany === 'function'
+          ) {
+            const remainingSellerOffers = sameWorldOffers.filter(
+              (other) =>
+                other.id !== offer.id &&
+                other.to_club_id === offer.to_club_id &&
+                !settledPlayerIds.has(other.player_id.toString()) &&
+                other.players?.player_status?.is_transfer_listed,
+            );
+            if (remainingSellerOffers.length > 0) {
+              const remainingPlayerIds = [
+                ...new Set(remainingSellerOffers.map((other) => other.player_id)),
+              ];
+              const freshStatuses = await this.prisma.player_status.findMany({
+                where: { player_id: { in: remainingPlayerIds } },
+                select: {
+                  player_id: true,
+                  is_transfer_listed: true,
+                  is_loan_listed: true,
+                  asking_price: true,
+                },
+              });
+              const freshByPlayer = new Map(
+                freshStatuses.map((s) => [s.player_id.toString(), s]),
+              );
+              for (const other of remainingSellerOffers) {
+                const fresh = freshByPlayer.get(other.player_id.toString());
+                if (fresh && other.players?.player_status) {
+                  other.players.player_status.is_transfer_listed = fresh.is_transfer_listed;
+                  other.players.player_status.is_loan_listed = fresh.is_loan_listed;
+                  other.players.player_status.asking_price = fresh.asking_price;
+                }
+              }
+            }
+          }
           this.logger.log(
             `[AI TRANSFER] Chấp nhận offer ${offer.id} cho cầu thủ ${offer.player_id} (${assessment.reason}, OVR ${overall}, độ quan trọng ${importance.toFixed(2)}, tâm lý ${assessment.mentalityAdjustment >= 0 ? '+' : ''}${assessment.mentalityAdjustment.toFixed(2)}).`,
           );
