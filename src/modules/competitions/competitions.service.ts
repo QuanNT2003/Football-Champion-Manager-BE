@@ -5360,20 +5360,7 @@ export class CompetitionsService implements OnModuleInit {
 
     const roundMap = new Map<string, { roundName: string; roundOrder: number; seasonDay: number; matches: any[] }>();
 
-    // 1. Khởi tạo trước TẤT CẢ các rounds từ Stage để giao diện render sẵn toàn bộ các vòng sau
-    if (knockoutStage && knockoutStage.stage_rounds && knockoutStage.stage_rounds.length > 0) {
-      for (const r of knockoutStage.stage_rounds) {
-        const roundKey = `${r.id}_${r.name}`;
-        roundMap.set(roundKey, {
-          roundName: r.name,
-          roundOrder: r.round_no,
-          seasonDay: r.round_season_day,
-          matches: [],
-        });
-      }
-    }
-
-    // 2. Đưa các trận đấu thực tế đã sinh vào từng vòng
+    // Chỉ hiển thị các vòng đã có trận đấu thực tế (không khởi tạo trước vòng trống hay sinh cặp đấu TBD ảo)
     for (const m of matches) {
       const stageName = m.competition_stages?.name || '';
       const roundName = m.stage_rounds?.name || stageName || `Ngày ${m.season_day}`;
@@ -5431,74 +5418,6 @@ export class CompetitionsService implements OnModuleInit {
         resultType: m.result_type,
         winnerClubId,
       });
-    }
-
-    // 3. Với các vòng sau chưa đến ngày thi đấu (chưa có trận thật), tạo các cặp đấu placeholder TBD để người dùng thấy rõ toàn bộ nhánh đấu
-    const expectedMatchesPerRound: Record<string, number> = {
-      // Domestic Cup (240 CLB) - English standard
-      'Round 1 (Tier 4)': 64,
-      'Round 2 (+ Tier 3)': 64,
-      'Round 3 (+ Tier 2)': 48,
-      'Round 4 (+ Tier 1 - Round of 64)': 32,
-      'Round 4 (Tier 1 Xuất Trận - Vòng 64)': 32,
-      'Round of 32': 16,
-      'Round of 16': 8,
-      'Quarter-finals': 4,
-      'Semi-finals': 2,
-      'Final': 1,
-      // Continental Cup (16 CLB vào Knockout) - English standard
-      'Round of 16 - 1st Leg': 8,
-      'Round of 16 - 2nd Leg': 8,
-      'Quarter-finals - 1st Leg': 4,
-      'Quarter-finals - 2nd Leg': 4,
-      'Semi-finals - 1st Leg': 2,
-      'Semi-finals - 2nd Leg': 2,
-      'Continental Cup Final': 1,
-      // Super Cup - English standard
-      'Super Cup Final': 1,
-
-      // --- Legacy Vietnamese compatibility ---
-      'Vòng 1 (Tier 4)': 64,
-      'Vòng 2 (+ Tier 3)': 64,
-      'Vòng 3 (+ Tier 2)': 48,
-      'Vòng 5 (Vòng 32 Đội)': 16,
-      'Vòng 6 (Vòng 1/8)': 8,
-      'Vòng 7 (Tứ Kết)': 4,
-      'Vòng 8 (Bán Kết)': 2,
-      'Vòng 9 (Chung Kết Cúp QG)': 1,
-      'Vòng 1/8 - Lượt Đi': 8,
-      'Vòng 1/8 - Lượt Về': 8,
-      'Tứ Kết - Lượt Đi': 4,
-      'Tứ Kết - Lượt Về': 4,
-      'Bán Kết - Lượt Đi': 2,
-      'Bán Kết - Lượt Về': 2,
-      'Chung Kết Cúp Châu Lục': 1,
-      'Chung kết': 1,
-      'Chung kết Siêu Cúp': 1,
-    };
-
-    for (const [roundKey, roundData] of roundMap.entries()) {
-      if (roundData.matches.length === 0) {
-        const expectedCount = expectedMatchesPerRound[roundData.roundName] || 4;
-        for (let i = 0; i < expectedCount; i++) {
-          roundData.matches.push({
-            id: `tbd_${roundData.seasonDay}_${i + 1}`,
-            seasonDay: roundData.seasonDay,
-            matchDate: null,
-            kickoffTime: '10:00',
-            status: 'SCHEDULED',
-            groupName: null,
-            homeClub: { id: '0', name: 'Chờ xác định', short_name: 'TBD', logo_url: null },
-            awayClub: { id: '0', name: 'Chờ xác định', short_name: 'TBD', logo_url: null },
-            homeScore: null,
-            awayScore: null,
-            homePenaltyScore: null,
-            awayPenaltyScore: null,
-            resultType: 'REGULAR',
-            winnerClubId: null,
-          });
-        }
-      }
     }
 
     const rounds = Array.from(roundMap.values()).sort((a, b) => a.seasonDay - b.seasonDay || a.roundOrder - b.roundOrder);
