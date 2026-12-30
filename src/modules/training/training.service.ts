@@ -139,7 +139,30 @@ export class TrainingService {
     return sessions.map(publicSession);
   }
 
+  async getSuggestedDrillIdsForClub(clubId: bigint, squadType: TrainingSquad = 'FIRST_TEAM'): Promise<string[]> {
+    const [environment, types] = await Promise.all([
+      this.environment(this.prisma, clubId, squadType),
+      this.types(this.prisma),
+    ]);
+    const ids = recommendation(environment.style, types).filter((id): id is string => Boolean(id));
+    if (ids.length === TRAINING_SLOTS) return ids;
+    // Fallback: pad from available catalog if a suggested code is missing
+    const fallbackIds = types.map(t => t.id.toString());
+    while (ids.length < TRAINING_SLOTS && fallbackIds.length > 0) {
+      ids.push(fallbackIds[ids.length % fallbackIds.length]);
+    }
+    return ids.slice(0, TRAINING_SLOTS);
+  }
+
   async scheduleSession(userId: bigint, clubId: bigint, dto: ScheduleTrainingDto) {
+    return this.executeTrainingSession(clubId, dto, { mode: 'USER', ownerUserId: userId });
+  }
+
+  async executeTrainingSession(
+    clubId: bigint,
+    dto: ScheduleTrainingDto,
+    actor: { mode: 'USER'; ownerUserId: bigint } | { mode: 'AI_ELITE' },
+  ) {
     const squadFilter = this.squadFilter(dto.squadType);
     // Validate here too: direct service callers must obey the same six-slot contract.
     if (!Array.isArray(dto.trainingTypeIds) || dto.trainingTypeIds.length !== TRAINING_SLOTS
@@ -148,19 +171,45 @@ export class TrainingService {
       || [...dto.trainingTypeIds, ...dto.playerIds].some(id => typeof id !== 'string' || !/^[1-9]\d{0,18}$/.test(id))) {
       throw new BadRequestException('Chọn đúng 6 bài tập và ít nhất 1 cầu thủ, không lặp cầu thủ');
     }
+    const resolveClub = async (tx: any) => {
+      if (actor.mode === 'USER') {
+        return this.ownedClub(tx, actor.ownerUserId, clubId);
+      }
+      const found = await tx.clubs.findUnique({
+        where: { id: clubId },
+        select: { id: true, world_id: true, owner_user_id: true, ai_profile: true },
+      });
+      if (!found) throw new NotFoundException('Không tìm thấy câu lạc bộ');
+      if (found.owner_user_id !== null || found.ai_profile !== 'ELITE') {
+        throw new ConflictException('CLB không còn thuộc nhóm Elite AI');
+      }
+      return found;
+    };
     return this.prisma.$transaction(async tx => {
-      // Pre-read ownership to resolve worldId before locking in canonical order: seasons -> server_timeline -> clubs -> players
-      const preClub = await this.ownedClub(tx, userId, clubId);
+      // Pre-read club to resolve worldId before locking in canonical order: seasons -> server_timeline -> clubs -> players
+      const preClub = await resolveClub(tx);
       const initial = await tx.server_timeline.findUnique({ where: { world_id: preClub.world_id } });
       if (!initial) throw new BadRequestException('Thế giới chưa có mùa giải đang hoạt động');
       await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${initial.season_id} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM server_timeline WHERE world_id = ${preClub.world_id} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${clubId} FOR UPDATE`;
-      const club = await this.ownedClub(tx, userId, clubId);
+      const club = await resolveClub(tx);
       const timeline = await tx.server_timeline.findUnique({ where: { world_id: club.world_id }, include: { seasons: true } });
       if (timeline.season_id !== initial.season_id) throw new ConflictException('Mùa giải vừa thay đổi. Vui lòng tải lại.');
       if (timeline.seasons.status !== 'ACTIVE' || timeline.seasons.world_id !== club.world_id) {
         throw new BadRequestException('Mùa giải hiện tại đã kết thúc');
+      }
+      if (actor.mode === 'AI_ELITE') {
+        const existingToday = await tx.training_sessions.findMany({
+          where: { club_id: clubId, season_id: timeline.season_id, season_day: timeline.season_day },
+          select: { id: true, plan: true },
+        });
+        const alreadyTrained = existingToday.some(
+          s => ((s.plan as any)?.squadType === 'YOUTH' ? 'YOUTH' : 'FIRST_TEAM') === dto.squadType,
+        );
+        if (alreadyTrained) {
+          return { skippedAlreadyTrained: true } as any;
+        }
       }
       // Serialize fitness and attribute changes, including overlapping selections.
       await tx.$queryRaw`SELECT id FROM players WHERE current_club_id = ${clubId} ORDER BY id FOR UPDATE`;

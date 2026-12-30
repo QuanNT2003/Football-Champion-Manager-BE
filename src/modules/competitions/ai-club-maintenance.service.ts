@@ -19,6 +19,7 @@ import {
 } from '../finances/sponsorship.rules';
 import {
   AI_BASELINE_STAFF_ROLES,
+  AiClubProfile,
   AiDistressListingDecision,
   AiDistressPlayerCandidate,
   AiExpiringPlayerCandidate,
@@ -27,11 +28,16 @@ import {
   allocateNextSquadNumber,
   classifyPositionCategory,
   computeContractEndDate,
+  computeEliteSeasonalBudgetGrant,
+  ELITE_AI_MAX_YOUTH_AGE,
+  ELITE_AI_MIN_YOUTH_POTENTIAL,
+  EliteSellOffCandidate,
   generateAiSeniorPlayerData,
   generateAiStaffData,
   generateAiYouthPlayerData,
   getAiRequiredStaffRoles,
   getAiTierConfig,
+  normalizeAiClubProfile,
   normalizeClubTier,
   pickBalancedPosition,
   pickStaggeredPlayerRenewalSeasons,
@@ -39,6 +45,7 @@ import {
   planAiClubExpiringPlayerDecisions,
   planAiClubSquadActions,
   planAiFinancialDistressListings,
+  planEliteEndOfSeasonSellOff,
   planEndOfSeasonAttributeDecline,
   POOR_SEASON_MIN_APPEARANCES,
   POOR_SEASON_RATING_THRESHOLD,
@@ -79,6 +86,8 @@ export interface AiSeasonMaintenanceSummary {
   aiDistressClubsCount: number;
   aiDistressListedPlayersCount: number;
   aiDistressDelistedPlayersCount: number;
+  aiEliteBudgetGrantsCount: number;
+  aiEliteSellOffListedCount: number;
 }
 
 interface FreeAgentPlayerBucketItem {
@@ -294,17 +303,19 @@ export class AiClubMaintenanceService {
         id: true,
         name: true,
         owner_user_id: true,
+        ai_profile: true,
         competitions: { select: { tier: true } },
       },
     });
     const clubMetaMap = new Map<
       bigint,
-      { name: string; isOwned: boolean; tier: 1 | 2 | 3 | 4; academyLevel: number }
+      { name: string; isOwned: boolean; aiProfile: AiClubProfile; tier: 1 | 2 | 3 | 4; academyLevel: number }
     >();
     for (const c of clubs) {
       clubMetaMap.set(c.id, {
         name: c.name,
         isOwned: c.owner_user_id !== null && c.owner_user_id !== undefined,
+        aiProfile: normalizeAiClubProfile((c as any).ai_profile),
         tier: normalizeClubTier(c.competitions?.tier),
         academyLevel: 1,
       });
@@ -615,6 +626,7 @@ export class AiClubMaintenanceService {
           retained,
           candidates,
           random,
+          { aiProfile: clubMeta?.aiProfile },
         );
 
         for (const decision of toRenew) {
@@ -867,6 +879,8 @@ export class AiClubMaintenanceService {
       aiDistressClubsCount: 0,
       aiDistressListedPlayersCount: 0,
       aiDistressDelistedPlayersCount: 0,
+      aiEliteBudgetGrantsCount: 0,
+      aiEliteSellOffListedCount: 0,
     };
 
     if (typeof this.prisma?.clubs?.findMany !== 'function') return summary;
@@ -882,6 +896,7 @@ export class AiClubMaintenanceService {
         id: true,
         country_id: true,
         reputation: true,
+        ai_profile: true,
         competitions: { select: { tier: true } },
       },
       orderBy: { id: 'asc' },
@@ -889,6 +904,14 @@ export class AiClubMaintenanceService {
 
     if (unownedClubs.length === 0) return summary;
     summary.clubsProcessed = unownedClubs.length;
+
+    const completedSeason =
+      nextSeason.season_number > 1 && typeof this.prisma.seasons?.findFirst === 'function'
+        ? await this.prisma.seasons.findFirst({
+            where: { world_id: worldId, season_number: nextSeason.season_number - 1 },
+            select: { id: true },
+          })
+        : null;
 
     const seasonDays = nextSeason.total_days || 36;
     const startDate = nextSeason.start_date ? new Date(nextSeason.start_date) : new Date();
@@ -1233,6 +1256,44 @@ export class AiClubMaintenanceService {
       const sponsorshipsToCreate: Prisma.club_sponsorshipsCreateManyInput[] = [];
       const distressListingsToPersist: AiDistressListingDecision[] = [];
       const distressDelistPlayerIds: bigint[] = [];
+      const eliteBudgetGrantsToPersist: Array<{ clubId: bigint; accountId: bigint; amount: number }> = [];
+
+      // Preload completed-season stats & active loan flags for ELITE AI clubs in this batch (for end-of-season sell-off)
+      const eliteBatchClubIds = clubBatch
+        .filter((c) => normalizeAiClubProfile((c as any).ai_profile) === 'ELITE')
+        .map((c) => c.id);
+      const elitePlayerStatsMap = new Map<bigint, { appearances: number; averageRating: number }>();
+      const eliteActiveLoanPlayerIds = new Set<bigint>();
+      if (eliteBatchClubIds.length > 0) {
+        if (completedSeason && typeof this.prisma.player_statistics?.findMany === 'function') {
+          const statRows = await this.prisma.player_statistics.findMany({
+            where: { club_id: { in: eliteBatchClubIds }, season_id: completedSeason.id },
+            select: { player_id: true, appearances: true, average_rating: true },
+          });
+          const agg = new Map<bigint, { apps: number; weightedRating: number }>();
+          for (const row of statRows) {
+            const apps = Number(row.appearances || 0);
+            const rating = Number(row.average_rating || 0);
+            const cur = agg.get(row.player_id) || { apps: 0, weightedRating: 0 };
+            cur.apps += apps;
+            if (apps > 0 && rating > 0) cur.weightedRating += rating * apps;
+            agg.set(row.player_id, cur);
+          }
+          for (const [pid, v] of agg.entries()) {
+            elitePlayerStatsMap.set(pid, {
+              appearances: v.apps,
+              averageRating: v.apps > 0 ? v.weightedRating / v.apps : 0,
+            });
+          }
+        }
+        if (typeof this.prisma.player_contracts?.findMany === 'function') {
+          const loanRows = await this.prisma.player_contracts.findMany({
+            where: { club_id: { in: eliteBatchClubIds }, status: 'ACTIVE', is_loan_contract: true },
+            select: { player_id: true },
+          });
+          for (const row of loanRows) eliteActiveLoanPlayerIds.add(row.player_id);
+        }
+      }
 
       for (const club of clubBatch) {
         const tier = normalizeClubTier(club.competitions?.tier);
@@ -1247,8 +1308,10 @@ export class AiClubMaintenanceService {
         usedYouthNumbersByClub.set(club.id, youthNums);
 
         // --- A. Squad actions: U21 graduation + First Team refill + Youth Regen ---
+        const aiProfile = normalizeAiClubProfile((club as any).ai_profile);
         const plan = planAiClubSquadActions(academyLevel, roster, {
           skipEarlyYouthPromotion: skipFirstTeamRecruitment,
+          aiProfile,
         });
 
         for (const playerId of plan.promoteToFirstTeamIds) {
@@ -1351,7 +1414,7 @@ export class AiClubMaintenanceService {
         if (!skipStaffCoverage) {
           const existingRoles = activeStaffRolesByClub.get(club.id) || new Set<staff_contracts_role>();
           const pendingRoles = pendingStaffRolesByClub.get(club.id) || new Set<staff_contracts_role>();
-          for (const roleSpec of getAiRequiredStaffRoles(tier)) {
+          for (const roleSpec of getAiRequiredStaffRoles(tier, aiProfile)) {
             if (existingRoles.has(roleSpec.role) || pendingRoles.has(roleSpec.role)) continue;
             const freeCoach = claimFreeAgentCoach(tier, club.country_id, roleSpec.staffType);
             if (freeCoach) {
@@ -1418,9 +1481,22 @@ export class AiClubMaintenanceService {
           }
         }
 
-        // --- C. Baseline Sponsorships & Financial Distress Transfer Listing ---
+        // --- C. Elite Seasonal Budget Injection (+100M, 500M cap), Sponsorships & Transfer Listings ---
         const acc = accountByClub.get(club.id);
         let plannedSponsorIncome = 0;
+        let plannedEliteGrant = 0;
+
+        if (acc && aiProfile === 'ELITE') {
+          const grant = computeEliteSeasonalBudgetGrant(acc.balanceCash);
+          if (grant > 0) {
+            plannedEliteGrant = grant;
+            eliteBudgetGrantsToPersist.push({
+              clubId: club.id,
+              accountId: acc.id,
+              amount: grant,
+            });
+          }
+        }
 
         if (acc && (activeSponsorCountByClub.get(club.id) || 0) === 0 && sponsorsCatalog.length > 0) {
           const profile = sponsorshipProfile(club.reputation, financeLevel);
@@ -1457,14 +1533,61 @@ export class AiClubMaintenanceService {
               isTransferListed: meta?.isTransferListed ?? false,
             });
           }
-          const projectedBalance = acc.balanceCash + plannedSponsorIncome;
+          const projectedBalance = acc.balanceCash + plannedSponsorIncome + plannedEliteGrant;
           const distressPlan = planAiFinancialDistressListings(tier, projectedBalance, distressCandidates);
+          const listedIdsForClub = new Set<bigint>();
           if (distressPlan.inDistress && distressPlan.toList.length > 0) {
             summary.aiDistressClubsCount++;
-            distressListingsToPersist.push(...distressPlan.toList);
+            for (const item of distressPlan.toList) {
+              distressListingsToPersist.push(item);
+              listedIdsForClub.add(item.playerId);
+            }
           }
+
+          // Elite AI end-of-season sell-off for low-rating or low-appearance First Team players
+          // Excludes freshly graduated U21 academy players (promotedSet) and high-potential youth prospects.
+          const eliteSellOffIds = new Set<bigint>();
+          if (aiProfile === 'ELITE' && completedSeason) {
+            const sellOffCandidates: EliteSellOffCandidate[] = [];
+            for (const p of roster) {
+              if (releasedSet.has(p.id) || promotedSet.has(p.id)) continue;
+              if (p.age <= ELITE_AI_MAX_YOUTH_AGE && p.potential >= ELITE_AI_MIN_YOUTH_POTENTIAL) continue;
+              const meta = distressMetaByPlayer.get(p.id);
+              const stat = elitePlayerStatsMap.get(p.id);
+              sellOffCandidates.push({
+                id: p.id,
+                age: p.age,
+                ovr: p.ovr,
+                potential: p.potential,
+                marketValue: meta?.marketValue ?? 0,
+                squadType: p.squadType,
+                isGoalkeeper: p.isGoalkeeper,
+                isOnActiveLoan: eliteActiveLoanPlayerIds.has(p.id),
+                isTransferListed: meta?.isTransferListed ?? false,
+                appearances: stat?.appearances ?? 0,
+                averageRating: stat?.averageRating ?? 0,
+              });
+            }
+            const sellOffDecisions = planEliteEndOfSeasonSellOff(sellOffCandidates);
+            for (const decision of sellOffDecisions) {
+              eliteSellOffIds.add(decision.playerId);
+              if (!listedIdsForClub.has(decision.playerId)) {
+                distressListingsToPersist.push({
+                  playerId: decision.playerId,
+                  askingPrice: decision.askingPrice,
+                });
+                listedIdsForClub.add(decision.playerId);
+                summary.aiEliteSellOffListedCount++;
+              }
+            }
+          }
+
           if (distressPlan.toDelistIds.length > 0) {
-            distressDelistPlayerIds.push(...distressPlan.toDelistIds);
+            for (const pid of distressPlan.toDelistIds) {
+              if (!eliteSellOffIds.has(pid)) {
+                distressDelistPlayerIds.push(pid);
+              }
+            }
           }
         }
       }
@@ -1712,6 +1835,71 @@ export class AiClubMaintenanceService {
         });
       }
 
+      if (eliteBudgetGrantsToPersist.length > 0 && typeof this.prisma.financial_accounts?.update === 'function') {
+        const grantKeys = eliteBudgetGrantsToPersist.map(
+          (g) => `AI_ELITE_SEASON_GRANT_${g.clubId.toString()}_${nextSeason.id.toString()}`,
+        );
+        const existingGrantKeys = new Set<string>();
+        if (typeof this.prisma.financial_transactions?.findMany === 'function') {
+          for (const chunk of this.chunkArray(grantKeys, SQL_CHUNK_SIZE)) {
+            const rows = await this.prisma.financial_transactions.findMany({
+              where: { idempotency_key: { in: chunk } },
+              select: { idempotency_key: true },
+            });
+            for (const row of rows) {
+              if (row.idempotency_key) existingGrantKeys.add(row.idempotency_key);
+            }
+          }
+        }
+
+        const pendingGrants = eliteBudgetGrantsToPersist.filter(
+          (g) => !existingGrantKeys.has(`AI_ELITE_SEASON_GRANT_${g.clubId.toString()}_${nextSeason.id.toString()}`),
+        );
+        if (pendingGrants.length > 0) {
+          await this.runWithConcurrency(pendingGrants, CREATE_CONCURRENCY, async (grant) => {
+            const idempotencyKey = `AI_ELITE_SEASON_GRANT_${grant.clubId.toString()}_${nextSeason.id.toString()}`;
+            const applyGrant = async (tx: any) => {
+              if (typeof tx.financial_transactions?.create === 'function') {
+                await tx.financial_transactions.create({
+                  data: {
+                    club_id: grant.clubId,
+                    financial_account_id: grant.accountId,
+                    type: 'OWNER_INJECTION',
+                    category: 'OWNER_INJECTION',
+                    amount: grant.amount,
+                    currency_type: 'CASH',
+                    reference_type: 'SEASON_ELITE_GRANT',
+                    reference_id: nextSeason.id,
+                    description: 'Bơm ngân sách đầu mùa giải cho CLB Elite AI (+100M, trần 500M)',
+                    season_id: nextSeason.id,
+                    season_day: 1,
+                    transaction_date: startDate,
+                    idempotency_key: idempotencyKey,
+                  },
+                });
+              }
+              await tx.financial_accounts.update({
+                where: { id: grant.accountId },
+                data: { balance_cash: { increment: grant.amount } },
+              });
+            };
+            try {
+              if (typeof this.prisma.$transaction === 'function') {
+                await this.prisma.$transaction((tx) => applyGrant(tx));
+              } else {
+                await applyGrant(this.prisma);
+              }
+              summary.aiEliteBudgetGrantsCount++;
+            } catch (error: any) {
+              if (error?.code === 'P2002') {
+                return;
+              }
+              throw error;
+            }
+          });
+        }
+      }
+
       if (distressListingsToPersist.length > 0) {
         if (typeof this.prisma.player_status?.upsert === 'function') {
           await this.runWithConcurrency(distressListingsToPersist, CREATE_CONCURRENCY, async (item) => {
@@ -1902,6 +2090,7 @@ export class AiClubMaintenanceService {
       },
       select: {
         id: true,
+        ai_profile: true,
         competitions: { select: { tier: true } },
         financial_accounts: { select: { balance_cash: true }, orderBy: { id: 'asc' }, take: 1 },
       },
@@ -1960,7 +2149,8 @@ export class AiClubMaintenanceService {
           result.distressClubsCount++;
           toList.push(...plan.toList);
         }
-        if (plan.toDelistIds.length > 0) {
+        // Không gỡ nhầm danh sách thanh lý cuối mùa của CLB Elite AI ở kỳ quét distress giữa mùa
+        if (plan.toDelistIds.length > 0 && normalizeAiClubProfile((club as any).ai_profile) !== 'ELITE') {
           toDelist.push(...plan.toDelistIds);
         }
       }

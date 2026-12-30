@@ -8,9 +8,11 @@ import { parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 import {
   AI_ALL_MANAGED_STAFF_ROLES,
   AI_BASELINE_STAFF_ROLES,
+  AI_ELITE_MANAGED_STAFF_ROLES,
   computeContractEndDate,
   generateAiStaffData,
   getAiRequiredStaffRoles,
+  normalizeAiClubProfile,
   normalizeClubTier,
   pickStaggeredStaffRenewalSeasons,
   STAFF_RETIREMENT_MIN_AGE,
@@ -23,7 +25,10 @@ import {
   buildAiStaffOfferTerms,
   buildExpectedRankMap,
   computeConsecutiveLeagueLosses,
+  computeConsecutiveLeagueWinless,
+  ELITE_AI_SACK_OUTSIDE_TOP_RANK,
   evaluateDailyCrisisSacking,
+  evaluateEliteDailySacking,
   evaluateEndOfSeasonSacking,
   evaluateMidseasonSacking,
   FreeAgentCoachCandidate,
@@ -553,12 +558,19 @@ export class AiStaffLifecycleService {
       }
     }
 
-    // Fast filter: only unowned clubs sitting in bottom relegation places with played >= 5
+    // Fast filter: standard AI clubs in bottom relegation places OR ELITE AI clubs outside Top 10 (played >= 5)
     const bottomRows = await this.prisma.stage_standings.findMany({
       where: {
         played: { gte: 5 },
-        position: { gte: minBottomPosition },
+        position: { gte: Math.min(minBottomPosition, ELITE_AI_SACK_OUTSIDE_TOP_RANK + 1) },
         club_id: { not: null },
+        OR: [
+          { position: { gte: minBottomPosition } },
+          {
+            position: { gt: ELITE_AI_SACK_OUTSIDE_TOP_RANK },
+            clubs: { ai_profile: 'ELITE' },
+          },
+        ],
         clubs: {
           world_id: worldId,
           owner_user_id: null,
@@ -583,6 +595,7 @@ export class AiStaffLifecycleService {
         clubs: {
           select: {
             id: true,
+            ai_profile: true,
             competitions: { select: { tier: true } },
           },
         },
@@ -707,13 +720,14 @@ export class AiStaffLifecycleService {
       const clubMatches = (matchesByClub.get(clubId) || []).sort(
         (a, b) => b.seasonDay - a.seasonDay || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0),
       );
-      const consecutiveLosses = computeConsecutiveLeagueLosses(
-        clubMatches,
-        clubId,
-        season.season_number,
-        Number(head.start_season_id || 1),
-        head.start_season_day ?? 1,
-      );
+      const aiProfile = normalizeAiClubProfile((r.clubs as any)?.ai_profile);
+      const tenure = {
+        startSeasonNumber: Number(head.start_season_id || 1),
+        startSeasonDay: head.start_season_day ?? 1,
+        currentSeasonNumber: season.season_number,
+        currentSeasonDay: season.current_day,
+        seasonDays: season.total_days,
+      };
 
       const tier = normalizeClubTier(
         r.clubs?.competitions?.tier ?? r.competition_stages?.competition_seasons?.competitions?.tier,
@@ -723,18 +737,32 @@ export class AiStaffLifecycleService {
       const teamCount =
         groupTeamCountMap.get(groupKey) ??
         (r.group_id == null && configuredTotalTeams >= 4 && configuredTotalTeams <= 24 ? configuredTotalTeams : 16);
-      const verdict = evaluateDailyCrisisSacking({
-        position: r.position,
-        teamCount,
-        consecutiveLosses,
-        tenure: {
-          startSeasonNumber: Number(head.start_season_id || 1),
-          startSeasonDay: head.start_season_day ?? 1,
-          currentSeasonNumber: season.season_number,
-          currentSeasonDay: season.current_day,
-          seasonDays: season.total_days,
-        },
-      });
+
+      const verdict =
+        aiProfile === 'ELITE'
+          ? evaluateEliteDailySacking({
+              position: r.position,
+              consecutiveWinless: computeConsecutiveLeagueWinless(
+                clubMatches,
+                clubId,
+                season.season_number,
+                Number(head.start_season_id || 1),
+                head.start_season_day ?? 1,
+              ),
+              tenure,
+            })
+          : evaluateDailyCrisisSacking({
+              position: r.position,
+              teamCount,
+              consecutiveLosses: computeConsecutiveLeagueLosses(
+                clubMatches,
+                clubId,
+                season.season_number,
+                Number(head.start_season_id || 1),
+                head.start_season_day ?? 1,
+              ),
+              tenure,
+            });
 
       if (verdict.sack && verdict.reason) {
         targets.push({
@@ -1059,13 +1087,15 @@ export class AiStaffLifecycleService {
     }
 
     const countryFilterId = parseOptionalPositiveBigInt(options?.countryId, 'ID quốc gia') ?? null;
+    const eliteManagedRoleNames = AI_ELITE_MANAGED_STAFF_ROLES.map((r) => r.role);
     const allManagedRoleNames = AI_ALL_MANAGED_STAFF_ROLES.map((r) => r.role);
     const baselineRoleNames = AI_BASELINE_STAFF_ROLES.map((r) => r.role);
 
     // 1. Fast discovery of ONLY unowned clubs missing at least 1 required role
-    //    (Tier 1-2: 7 baseline + SCOUT = 8 roles; Tier 3-4: 7 baseline roles)
+    //    (ELITE: all 12 roles; Tier 1-2: 8 roles; Tier 3-4: 7 roles)
     let vacantClubIds: bigint[] = [];
     if (typeof (this.prisma as any).$queryRaw === 'function') {
+      const eliteRoleListSql = Prisma.join(eliteManagedRoleNames.map((r) => Prisma.sql`${r}`));
       const allRoleListSql = Prisma.join(allManagedRoleNames.map((r) => Prisma.sql`${r}`));
       const baselineRoleListSql = Prisma.join(baselineRoleNames.map((r) => Prisma.sql`${r}`));
       const countryClause = countryFilterId
@@ -1078,14 +1108,15 @@ export class AiStaffLifecycleService {
         LEFT JOIN staff_contracts sc
           ON sc.club_id = c.id
           AND sc.status = 'ACTIVE'
-          AND sc.role IN (${allRoleListSql})
+          AND sc.role IN (${eliteRoleListSql})
         WHERE c.world_id = ${worldId}
           AND c.owner_user_id IS NULL
           ${countryClause}
-        GROUP BY c.id, comp.tier
+        GROUP BY c.id, comp.tier, c.ai_profile
         HAVING (
           CASE
-            WHEN comp.tier IN (1, 2) THEN COUNT(DISTINCT sc.role) < ${allManagedRoleNames.length}
+            WHEN c.ai_profile = 'ELITE' THEN COUNT(DISTINCT sc.role) < ${eliteManagedRoleNames.length}
+            WHEN comp.tier IN (1, 2) THEN COUNT(DISTINCT CASE WHEN sc.role IN (${allRoleListSql}) THEN sc.role ELSE NULL END) < ${allManagedRoleNames.length}
             ELSE COUNT(DISTINCT CASE WHEN sc.role IN (${baselineRoleListSql}) THEN sc.role ELSE NULL END) < ${baselineRoleNames.length}
           END
         )
@@ -1098,7 +1129,7 @@ export class AiStaffLifecycleService {
           owner_user_id: null,
           ...(countryFilterId ? { country_id: countryFilterId } : {}),
         },
-        select: { id: true, competitions: { select: { tier: true } } },
+        select: { id: true, ai_profile: true, competitions: { select: { tier: true } } },
       });
       const allIds = unownedClubs.map((c) => c.id);
       if (allIds.length > 0) {
@@ -1106,7 +1137,7 @@ export class AiStaffLifecycleService {
           where: {
             club_id: { in: allIds },
             status: 'ACTIVE',
-            role: { in: allManagedRoleNames },
+            role: { in: eliteManagedRoleNames },
           },
           select: { club_id: true, role: true },
         });
@@ -1118,7 +1149,7 @@ export class AiStaffLifecycleService {
         }
         vacantClubIds = unownedClubs
           .filter((club) => {
-            const required = getAiRequiredStaffRoles(club.competitions?.tier);
+            const required = getAiRequiredStaffRoles(club.competitions?.tier, (club as any).ai_profile);
             const active = rolesByClub.get(club.id) || new Set<staff_contracts_role>();
             return required.some((spec) => !active.has(spec.role));
           })
@@ -1161,7 +1192,7 @@ export class AiStaffLifecycleService {
         },
       },
     } as const;
-    const loadFreeStaffByType = (staffType: 'COACH' | 'PHYSIO' | 'SCOUT', take: number) =>
+    const loadFreeStaffByType = (staffType: 'COACH' | 'PHYSIO' | 'SCOUT' | 'DIRECTOR', take: number) =>
       typeof this.prisma.staff?.findMany === 'function'
         ? this.prisma.staff.findMany({
             where: {
@@ -1177,7 +1208,7 @@ export class AiStaffLifecycleService {
           })
         : Promise.resolve([]);
 
-    const [currency, formations, freeCoachRows, freePhysioRows, freeScoutRows] = await Promise.all([
+    const [currency, formations, freeCoachRows, freePhysioRows, freeScoutRows, freeDirectorRows] = await Promise.all([
       typeof this.prisma.currencies?.findFirst === 'function'
         ? this.prisma.currencies.findFirst({ where: { code: 'CASH', is_active: true }, orderBy: { id: 'asc' } })
         : Promise.resolve(null),
@@ -1187,21 +1218,23 @@ export class AiStaffLifecycleService {
       loadFreeStaffByType('COACH', 10000),
       loadFreeStaffByType('PHYSIO', 3000),
       loadFreeStaffByType('SCOUT', 3000),
+      loadFreeStaffByType('DIRECTOR', 3000),
     ]);
     const seenFreeStaffIds = new Set<bigint>();
-    const rawFreeCoaches = [...freeCoachRows, ...freePhysioRows, ...freeScoutRows].filter((s: any) => {
+    const rawFreeCoaches = [...freeCoachRows, ...freePhysioRows, ...freeScoutRows, ...freeDirectorRows].filter((s: any) => {
       if (seenFreeStaffIds.has(s.id)) return false;
       seenFreeStaffIds.add(s.id);
       return true;
     });
 
-    const vacantClubs: Array<{ id: bigint; country_id: bigint; competitions: { tier: number | null } | null }> = [];
+    const vacantClubs: Array<{ id: bigint; country_id: bigint; ai_profile?: string | null; competitions: { tier: number | null } | null }> = [];
     for (const chunk of this.chunkArray(vacantClubIds, SQL_CHUNK_SIZE)) {
       const rows = await this.prisma.clubs.findMany({
         where: { id: { in: chunk } },
         select: {
           id: true,
           country_id: true,
+          ai_profile: true,
           competitions: { select: { tier: true } },
         },
       });
@@ -1389,7 +1422,7 @@ export class AiStaffLifecycleService {
       const clubExcluded = excludedByClub.get(club.id) || new Set<bigint>();
       excludedByClub.set(club.id, clubExcluded);
 
-      for (const roleSpec of getAiRequiredStaffRoles(tier)) {
+      for (const roleSpec of getAiRequiredStaffRoles(tier, (club as any).ai_profile)) {
         if (activeRoles.has(roleSpec.role)) continue;
         if (pendingRoles.has(roleSpec.role)) {
           summary.skippedPendingOffersCount++;

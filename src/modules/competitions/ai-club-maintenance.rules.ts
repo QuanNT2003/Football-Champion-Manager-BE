@@ -31,9 +31,43 @@ export const STAFF_RETIREMENT_MIN_AGE = 65;
 export const STAFF_FORCED_RETIREMENT_AGE = 70;
 export const MAX_MARKET_STAFF_AGE = 70;
 
+export type AiClubProfile = 'STANDARD' | 'ELITE';
+
+export function normalizeAiClubProfile(profile?: string | null): AiClubProfile {
+  return String(profile || '').trim().toUpperCase() === 'ELITE' ? 'ELITE' : 'STANDARD';
+}
+
 export const AI_MIN_FIRST_TEAM_SIZE = 20;
 export const AI_TARGET_FIRST_TEAM_SIZE = 23;
+export const ELITE_AI_MIN_FIRST_TEAM_SIZE = 25;
+export const ELITE_AI_TARGET_FIRST_TEAM_SIZE = 26;
 export const AI_MIN_FIRST_TEAM_GK = 2;
+
+export const ELITE_AI_SEASONAL_BUDGET_GRANT = 100_000_000;
+export const ELITE_AI_CASH_CAP = 500_000_000;
+
+export const ELITE_AI_SELLOFF_RATING_THRESHOLD = 6.3;
+export const ELITE_AI_SELLOFF_MIN_APPEARANCES_FOR_RATING = 5;
+export const ELITE_AI_SELLOFF_LOW_APPEARANCES_THRESHOLD = 6;
+
+export const ELITE_AI_MIN_YOUTH_POTENTIAL = 78;
+export const ELITE_AI_MAX_YOUTH_AGE = 20;
+
+export function getAiFirstTeamSizeThresholds(aiProfile?: string | null): {
+  minFirstTeamSize: number;
+  targetFirstTeamSize: number;
+} {
+  if (normalizeAiClubProfile(aiProfile) === 'ELITE') {
+    return {
+      minFirstTeamSize: ELITE_AI_MIN_FIRST_TEAM_SIZE,
+      targetFirstTeamSize: ELITE_AI_TARGET_FIRST_TEAM_SIZE,
+    };
+  }
+  return {
+    minFirstTeamSize: AI_MIN_FIRST_TEAM_SIZE,
+    targetFirstTeamSize: AI_TARGET_FIRST_TEAM_SIZE,
+  };
+}
 
 export const AI_MIN_YOUTH_SIZE = 17;
 export const AI_TARGET_YOUTH_SIZE = 20;
@@ -62,13 +96,35 @@ export const AI_TOP_TIER_EXTRA_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] =
   { role: 'SCOUT', squadType: 'FIRST_TEAM', staffType: 'SCOUT' },
 ];
 
+export const AI_DIRECTOR_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
+  { role: 'YOUTH_DIRECTOR', squadType: 'FIRST_TEAM', staffType: 'DIRECTOR' },
+  { role: 'SCOUT_DIRECTOR', squadType: 'FIRST_TEAM', staffType: 'DIRECTOR' },
+  { role: 'PHYSIO_DIRECTOR', squadType: 'FIRST_TEAM', staffType: 'DIRECTOR' },
+  { role: 'FINANCIAL_DIRECTOR', squadType: 'FIRST_TEAM', staffType: 'DIRECTOR' },
+];
+
 export const AI_ALL_MANAGED_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
   ...AI_BASELINE_STAFF_ROLES,
   ...AI_TOP_TIER_EXTRA_STAFF_ROLES,
 ];
 
-/** Returns required AI staff roles for a club tier (Tier 1–2: 7 baseline + SCOUT; Tier 3–4: 7 baseline). */
-export function getAiRequiredStaffRoles(clubTier?: number | null): readonly AiBaselineStaffRoleSpec[] {
+export const AI_ELITE_MANAGED_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
+  ...AI_ALL_MANAGED_STAFF_ROLES,
+  ...AI_DIRECTOR_STAFF_ROLES,
+];
+
+/**
+ * Returns required AI staff roles:
+ * - ELITE AI: all 12 roles (7 baseline + SCOUT + 4 Directors).
+ * - STANDARD AI: Tier 1–2: 7 baseline + SCOUT (8); Tier 3–4: 7 baseline.
+ */
+export function getAiRequiredStaffRoles(
+  clubTier?: number | null,
+  aiProfile?: string | null,
+): readonly AiBaselineStaffRoleSpec[] {
+  if (normalizeAiClubProfile(aiProfile) === 'ELITE') {
+    return AI_ELITE_MANAGED_STAFF_ROLES;
+  }
   const tier = normalizeClubTier(clubTier);
   return tier <= 2 ? AI_ALL_MANAGED_STAFF_ROLES : AI_BASELINE_STAFF_ROLES;
 }
@@ -442,12 +498,14 @@ export function planAiClubExpiringPlayerDecisions(
   retainedSquad: AiSquadRetainedSnapshot,
   expiringPlayers: AiExpiringPlayerCandidate[],
   random: () => number = Math.random,
+  options?: { aiProfile?: string | null },
 ): {
   toRenew: AiPlayerRenewalDecision[];
   toRelease: AiPlayerRenewalDecision[];
 } {
   const tierConfig = getAiTierConfig(clubTier);
   const youthLimit = youthSquadLimit(clampAcademyLevel(academyLevel));
+  const { minFirstTeamSize } = getAiFirstTeamSizeThresholds(options?.aiProfile);
 
   let firstCount = Math.max(0, retainedSquad.firstTeamCount);
   let firstGk = Math.max(0, retainedSquad.firstTeamGkCount);
@@ -510,7 +568,7 @@ export function planAiClubExpiringPlayerDecisions(
     const currentCount = isYouth ? youthCount : firstCount;
     const currentGk = isYouth ? youthGk : firstGk;
     const cap = isYouth ? youthLimit : FIRST_TEAM_SQUAD_LIMIT;
-    const minFloor = isYouth ? AI_MIN_YOUTH_SIZE : AI_MIN_FIRST_TEAM_SIZE;
+    const minFloor = isYouth ? AI_MIN_YOUTH_SIZE : minFirstTeamSize;
     const minGk = isYouth ? AI_MIN_YOUTH_GK : AI_MIN_FIRST_TEAM_GK;
     const remTotal = isYouth ? remainingEligible.youth : remainingEligible.first;
     const remGk = isYouth ? remainingEligible.youthGk : remainingEligible.firstGk;
@@ -621,9 +679,10 @@ export interface AiClubSquadActionPlan {
 export function planAiClubSquadActions(
   academyLevel: number | null | undefined,
   players: AiRosterPlayerSummary[],
-  options?: { skipEarlyYouthPromotion?: boolean },
+  options?: { skipEarlyYouthPromotion?: boolean; aiProfile?: string | null },
 ): AiClubSquadActionPlan {
   const youthLimit = youthSquadLimit(clampAcademyLevel(academyLevel));
+  const { minFirstTeamSize, targetFirstTeamSize } = getAiFirstTeamSizeThresholds(options?.aiProfile);
 
   const firstTeam = players.filter((p) => !isYouthSquadType(p.squadType) && p.squadType !== 'RESERVES');
   const youthTeam = players.filter((p) => isYouthSquadType(p.squadType));
@@ -660,7 +719,7 @@ export function planAiClubSquadActions(
   //    (skipped at season transition when deferred until after the transfer window closes)
   if (
     !options?.skipEarlyYouthPromotion &&
-    (firstCount < AI_MIN_FIRST_TEAM_SIZE || firstGk < AI_MIN_FIRST_TEAM_GK)
+    (firstCount < minFirstTeamSize || firstGk < AI_MIN_FIRST_TEAM_GK)
   ) {
     const promotable = remainingYouth
       .filter((p) => p.age >= 19)
@@ -668,12 +727,12 @@ export function planAiClubSquadActions(
     const promotedSet = new Set<bigint>();
 
     for (const candidate of promotable) {
-      if (firstCount >= AI_MIN_FIRST_TEAM_SIZE && firstGk >= AI_MIN_FIRST_TEAM_GK) break;
+      if (firstCount >= minFirstTeamSize && firstGk >= AI_MIN_FIRST_TEAM_GK) break;
       if (firstCount >= FIRST_TEAM_SQUAD_LIMIT) break;
       if (youthCount <= AI_MIN_YOUTH_SIZE) break;
       if (candidate.isGoalkeeper && youthGk <= AI_MIN_YOUTH_GK) continue;
 
-      const needGkOnly = firstCount >= AI_MIN_FIRST_TEAM_SIZE && firstGk < AI_MIN_FIRST_TEAM_GK;
+      const needGkOnly = firstCount >= minFirstTeamSize && firstGk < AI_MIN_FIRST_TEAM_GK;
       if (needGkOnly && !candidate.isGoalkeeper) continue;
 
       promoteToFirstTeamIds.push(candidate.id);
@@ -695,8 +754,8 @@ export function planAiClubSquadActions(
   const firstOpenSlots = Math.max(0, FIRST_TEAM_SQUAD_LIMIT - firstCount);
   const firstTeamGkSignNeeded = Math.min(firstOpenSlots, Math.max(0, AI_MIN_FIRST_TEAM_GK - firstGk));
   const rawFirstTeamNeeded =
-    firstCount < AI_MIN_FIRST_TEAM_SIZE
-      ? AI_TARGET_FIRST_TEAM_SIZE - firstCount
+    firstCount < minFirstTeamSize
+      ? targetFirstTeamSize - firstCount
       : 0;
   const firstTeamSignNeeded = Math.min(
     firstOpenSlots,
@@ -1785,4 +1844,98 @@ export function planEndOfSeasonAttributeDecline(
     hadAgingDecline,
     hadPoorSeasonDecline,
   };
+}
+
+/**
+ * Computes the seasonal budget grant for an ELITE AI club (+100M per season, capped at 500M total balance).
+ */
+export function computeEliteSeasonalBudgetGrant(currentBalanceCash: number): number {
+  const safeBalance = Number.isFinite(Number(currentBalanceCash)) ? Number(currentBalanceCash) : 0;
+  if (safeBalance >= ELITE_AI_CASH_CAP) return 0;
+  return Math.max(0, Math.min(ELITE_AI_SEASONAL_BUDGET_GRANT, ELITE_AI_CASH_CAP - safeBalance));
+}
+
+export interface EliteSellOffCandidate {
+  id: bigint;
+  age: number;
+  ovr: number;
+  potential: number;
+  marketValue: number;
+  squadType: string | null;
+  isGoalkeeper: boolean;
+  isOnActiveLoan: boolean;
+  isTransferListed: boolean;
+  appearances: number;
+  averageRating: number;
+}
+
+export interface EliteSellOffDecision {
+  playerId: bigint;
+  askingPrice: number;
+  reason: 'LOW_RATING' | 'LOW_APPEARANCES';
+}
+
+/**
+ * End-of-season sell-off planner for ELITE AI clubs.
+ * Lists first-team players with poor average rating (< 6.30 across >= 5 apps) or low appearances (< 6 apps),
+ * while strictly protecting:
+ * - Players on active loan contracts (never listed)
+ * - Minimum first-team squad retention floor (> 20 total and > 2 GK)
+ */
+export function planEliteEndOfSeasonSellOff(
+  candidates: EliteSellOffCandidate[],
+  options?: {
+    minFirstTeamRetained?: number;
+    minFirstTeamGkRetained?: number;
+  },
+): EliteSellOffDecision[] {
+  const minRetained = options?.minFirstTeamRetained ?? AI_MIN_FIRST_TEAM_SIZE;
+  const minGkRetained = options?.minFirstTeamGkRetained ?? AI_MIN_FIRST_TEAM_GK;
+
+  const firstTeam = candidates.filter(
+    (c) => !isYouthSquadType(c.squadType) && c.squadType !== 'RESERVES',
+  );
+  let remainingTotal = firstTeam.length;
+  let remainingGk = firstTeam.filter((c) => c.isGoalkeeper).length;
+
+  const eligible: Array<{ candidate: EliteSellOffCandidate; reason: 'LOW_RATING' | 'LOW_APPEARANCES'; priority: number }> = [];
+  for (const c of firstTeam) {
+    if (c.isOnActiveLoan) continue;
+    const lowRating =
+      c.appearances >= ELITE_AI_SELLOFF_MIN_APPEARANCES_FOR_RATING &&
+      Number.isFinite(c.averageRating) &&
+      c.averageRating > 0 &&
+      c.averageRating < ELITE_AI_SELLOFF_RATING_THRESHOLD;
+    const lowApps = c.appearances < ELITE_AI_SELLOFF_LOW_APPEARANCES_THRESHOLD;
+    if (!lowRating && !lowApps) continue;
+
+    const reason = lowRating ? 'LOW_RATING' : 'LOW_APPEARANCES';
+    // Prioritize worst rating / fewest appearances / lowest OVR
+    const priority = lowRating
+      ? c.averageRating * 10 + c.ovr * 0.1
+      : 50 + c.appearances * 5 + c.ovr * 0.1;
+    eligible.push({ candidate: c, reason, priority });
+  }
+
+  eligible.sort((a, b) => a.priority - b.priority || a.candidate.ovr - b.candidate.ovr);
+
+  const decisions: EliteSellOffDecision[] = [];
+  for (const { candidate, reason } of eligible) {
+    if (remainingTotal <= minRetained) break;
+    if (candidate.isGoalkeeper && remainingGk <= minGkRetained) continue;
+
+    const refValue = Math.max(50_000, estimateDistressReferenceValue(candidate.marketValue, candidate.ovr));
+    const multiplier = reason === 'LOW_RATING' ? 0.9 : 0.95;
+    const askingPrice = Math.max(50_000, Math.round((refValue * multiplier) / 1000) * 1000);
+
+    decisions.push({
+      playerId: candidate.id,
+      askingPrice,
+      reason,
+    });
+    remainingTotal--;
+    if (candidate.isGoalkeeper) remainingGk--;
+  }
+
+  return decisions;
 }

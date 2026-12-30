@@ -7,11 +7,13 @@ import { AiClubMaintenanceService } from './ai-club-maintenance.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
 import { AiMarketShoppingService } from './ai-market-shopping.service';
+import { AiDailyTrainingService } from './ai-daily-training.service';
 import { RetirementService } from './retirement.service';
 import { AcademyModule } from '../academy/academy.module';
+import { TrainingModule } from '../training/training.module';
 
 @Module({
-  imports: [AcademyModule],
+  imports: [AcademyModule, TrainingModule],
   controllers: [CompetitionsController],
   providers: [
     CompetitionsService,
@@ -21,6 +23,7 @@ import { AcademyModule } from '../academy/academy.module';
     AiStaffLifecycleService,
     AiPlayerRecruitmentService,
     AiMarketShoppingService,
+    AiDailyTrainingService,
     RetirementService,
   ],
   exports: [
@@ -31,6 +34,7 @@ import { AcademyModule } from '../academy/academy.module';
     AiStaffLifecycleService,
     AiPlayerRecruitmentService,
     AiMarketShoppingService,
+    AiDailyTrainingService,
     RetirementService,
   ],
 })

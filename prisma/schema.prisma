@@ -270,6 +270,7 @@ model clubs {
   away_kit_url                                            String?                  @db.VarChar(255)
   third_kit_url                                           String?                  @db.VarChar(255)
   status                                                  String                   @default("") @db.VarChar(30)
+  ai_profile                                              clubs_ai_profile         @default(STANDARD)
   award_nominees                                          award_nominees[]
   club_bonuses                                            club_bonuses[]
   club_news                                               club_news[]
@@ -320,6 +321,7 @@ model clubs {
   @@index([country_id], map: "idx_clubs_country_id")
   @@index([current_competition_id], map: "idx_clubs_current_competition_id")
   @@index([owner_user_id], map: "idx_clubs_owner_user_id")
+  @@index([world_id, ai_profile], map: "idx_clubs_world_ai_profile")
   @@index([world_id, ranking_points(sort: Desc)], map: "idx_clubs_points")
   @@index([world_id], map: "idx_clubs_world_id")
   @@index([world_id, world_rank], map: "idx_clubs_world_ranking")
@@ -2210,4 +2212,9 @@ enum staff_contracts_squad_type {
   RESERVES
   YOUTH_U19
   YOUTH_U21
+}
+
+enum clubs_ai_profile {
+  STANDARD
+  ELITE
 }

@@ -4,6 +4,7 @@ import { CompetitionsService } from './competitions.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
 import { AiMarketShoppingService } from './ai-market-shopping.service';
+import { AiDailyTrainingService } from './ai-daily-training.service';
 import { GenerateFixturesDto } from './dto/generate-fixtures.dto';
 import { InitializeSeasonDto } from './dto/initialize-season.dto';
 import { ProcessSeasonTransitionDto } from './dto/process-season-transition.dto';
@@ -22,6 +23,7 @@ export class CompetitionsController {
     @Optional() private readonly aiStaffLifecycleService?: AiStaffLifecycleService,
     @Optional() private readonly aiPlayerRecruitmentService?: AiPlayerRecruitmentService,
     @Optional() private readonly aiMarketShoppingService?: AiMarketShoppingService,
+    @Optional() private readonly aiDailyTrainingService?: AiDailyTrainingService,
   ) {}
 
   @Get()
@@ -296,6 +298,25 @@ export class CompetitionsController {
       return { skipped: true };
     }
     return this.aiMarketShoppingService.runShoppingTickForWorld(
+      parseOptionalPositiveBigInt(worldId, 'ID thế giới') ?? 1n,
+      { countryId: parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString() },
+    );
+  }
+
+  @Post('ai-elite-training')
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Chạy thủ công buổi tập luyện hằng ngày cho các CLB Elite AI' })
+  @ApiQuery({ name: 'worldId', required: false, example: '1' })
+  @ApiQuery({ name: 'countryId', required: false })
+  async runAiEliteTraining(
+    @Query('worldId') worldId?: string,
+    @Query('countryId') countryId?: string,
+  ) {
+    if (!this.aiDailyTrainingService) {
+      return { skipped: true };
+    }
+    return this.aiDailyTrainingService.runDailyTrainingForWorld(
       parseOptionalPositiveBigInt(worldId, 'ID thế giới') ?? 1n,
       { countryId: parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString() },
     );

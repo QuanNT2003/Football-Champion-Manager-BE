@@ -286,23 +286,13 @@ export class ClubsService {
       await tx.$queryRaw`SELECT id FROM clubs WHERE id = ${chosenClub.id} FOR UPDATE`;
       const updated = await tx.clubs.updateMany({
         where: { id: chosenClub.id, owner_user_id: null },
-        data: { owner_user_id: userId },
+        data: { owner_user_id: userId, ai_profile: 'STANDARD' },
       });
       if (updated.count === 0) {
         throw new ConflictException('Câu lạc bộ này vừa được một HLV khác nhận. Vui lòng thử lại!');
       }
 
-      const fin = await tx.financial_accounts.findFirst({ where: { club_id: chosenClub.id } });
-      if (!fin) {
-        await tx.financial_accounts.create({
-          data: {
-            club_id: chosenClub.id,
-            balance_cash: 1500000.0,
-            balance_gold: 200,
-            status: 'ACTIVE',
-          },
-        });
-      }
+      await this.resetAiClubOnUserTakeover(tx, chosenClub.id);
       return chosenClub;
     }, { isolationLevel: 'ReadCommitted' });
 
@@ -340,22 +330,13 @@ export class ClubsService {
 
       const updated = await tx.clubs.updateMany({
         where: { id: clubId, owner_user_id: null },
-        data: { owner_user_id: userId },
+        data: { owner_user_id: userId, ai_profile: 'STANDARD' },
       });
       if (updated.count === 0) {
         throw new ConflictException('CLB này đã được một Huấn Luyện Viên khác quản lý');
       }
 
-      if (!club.financial_accounts || club.financial_accounts.length === 0) {
-        await tx.financial_accounts.create({
-          data: {
-            club_id: clubId,
-            balance_cash: 1500000.0,
-            balance_gold: 200,
-            status: 'ACTIVE',
-          },
-        });
-      }
+      await this.resetAiClubOnUserTakeover(tx, clubId);
       return club;
     }, { isolationLevel: 'ReadCommitted' });
 
@@ -363,6 +344,53 @@ export class ClubsService {
       message: `Chúc mừng! Bạn đã chính thức trở thành Huấn Luyện Viên trưởng của CLB ${claimed.name}!`,
       club: await this.getClubById(clubId, userId, isAdmin),
     };
+  }
+
+  /**
+   * Resets any AI-managed club (STANDARD or ELITE) to a clean baseline state when taken over by a user:
+   * deletes existing sponsorships & financial transaction history, resets cash to 40M and gold to 100,
+   * and ensures `ai_profile` is STANDARD.
+   */
+  async resetAiClubOnUserTakeover(tx: any, clubId: bigint) {
+    await tx.club_sponsorships.deleteMany({ where: { club_id: clubId } });
+    await tx.financial_transactions.deleteMany({ where: { club_id: clubId } });
+
+    if (typeof tx.transfer_offers?.updateMany === 'function') {
+      await tx.transfer_offers.updateMany({
+        where: { from_club_id: clubId, status: 'PENDING' },
+        data: { status: 'CANCELLED' },
+      });
+    }
+    if (typeof tx.staff_offers?.updateMany === 'function') {
+      await tx.staff_offers.updateMany({
+        where: { club_id: clubId, status: 'PENDING' },
+        data: { status: 'CANCELLED' },
+      });
+    }
+
+    const existingAccount = await tx.financial_accounts.findFirst({
+      where: { club_id: clubId },
+      select: { id: true },
+    });
+    if (existingAccount) {
+      await tx.financial_accounts.updateMany({
+        where: { club_id: clubId },
+        data: {
+          balance_cash: 40_000_000.0,
+          balance_gold: 100,
+          status: 'ACTIVE',
+        },
+      });
+    } else {
+      await tx.financial_accounts.create({
+        data: {
+          club_id: clubId,
+          balance_cash: 40_000_000.0,
+          balance_gold: 100,
+          status: 'ACTIVE',
+        },
+      });
+    }
   }
 
   async getFacilities(clubId: bigint) {

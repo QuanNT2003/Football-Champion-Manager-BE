@@ -5,6 +5,7 @@ import {
   AI_MIN_FIRST_TEAM_SIZE,
   AI_TARGET_FIRST_TEAM_SIZE,
   classifyPositionCategory,
+  getAiFirstTeamSizeThresholds,
   getAiTierConfig,
   normalizeClubTier,
   pickStaggeredPlayerRenewalSeasons,
@@ -73,7 +74,9 @@ export interface AiClubPositionShortagePlan {
 export function planAiClubPositionShortages(
   players: AiFirstTeamPlayerSummary[],
   pendingOfferCategories: PositionCategory[] = [],
+  aiProfile?: string | null,
 ): AiClubPositionShortagePlan {
+  const { minFirstTeamSize, targetFirstTeamSize } = getAiFirstTeamSizeThresholds(aiProfile);
   const countsByCategory: Record<PositionCategory, number> = { GK: 0, DEF: 0, MID: 0, ATT: 0 };
   let currentFirstTeamCount = 0;
 
@@ -106,7 +109,7 @@ export function planAiClubPositionShortages(
     const minRequired = AI_FIRST_TEAM_MIN_BY_CATEGORY[category];
     while (projectedCounts[category] < minRequired && openSlots > 0) {
       const isCriticalFloor =
-        category === 'GK' || projectedTotal < AI_MIN_FIRST_TEAM_SIZE;
+        category === 'GK' || projectedTotal < minFirstTeamSize;
       needs.push({ category, isCriticalFloor });
       projectedCounts[category]++;
       projectedTotal++;
@@ -114,9 +117,9 @@ export function planAiClubPositionShortages(
     }
   }
 
-  // 2. If overall First Team is still below floor (< 20), top up toward target (23) by outfield deficit
-  if (projectedTotal < AI_MIN_FIRST_TEAM_SIZE && openSlots > 0) {
-    const targetTotal = Math.min(FIRST_TEAM_SQUAD_LIMIT, AI_TARGET_FIRST_TEAM_SIZE);
+  // 2. If overall First Team is still below floor (< 20 standard, < 25 elite), top up toward target by outfield deficit
+  if (projectedTotal < minFirstTeamSize && openSlots > 0) {
+    const targetTotal = Math.min(FIRST_TEAM_SQUAD_LIMIT, targetFirstTeamSize);
     while (projectedTotal < targetTotal && openSlots > 0) {
       const outfieldTotal = Math.max(
         1,
@@ -131,7 +134,7 @@ export function planAiClubPositionShortages(
 
       needs.push({
         category: bestOutfield,
-        isCriticalFloor: projectedTotal < AI_MIN_FIRST_TEAM_SIZE,
+        isCriticalFloor: projectedTotal < minFirstTeamSize,
       });
       projectedCounts[bestOutfield]++;
       projectedTotal++;
@@ -290,8 +293,9 @@ export function planPostWindowYouthPromotions(
   youthPlayers: AiYouthPromotionCandidate[],
   minYouthSize: number = 17,
   minYouthGk: number = 2,
+  aiProfile?: string | null,
 ): AiPostWindowPromotionPlan {
-  const shortagePlan = planAiClubPositionShortages(firstTeamPlayers, []);
+  const shortagePlan = planAiClubPositionShortages(firstTeamPlayers, [], aiProfile);
   if (shortagePlan.needs.length === 0) {
     return { promoteYouthIds: [], remainingCriticalNeeds: [] };
   }

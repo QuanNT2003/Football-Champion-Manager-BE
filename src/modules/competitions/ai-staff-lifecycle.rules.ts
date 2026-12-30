@@ -12,6 +12,8 @@ export const AI_STAFF_MAINTENANCE_CRON = '0 20 0 * * *';
 
 export const AI_COACH_MIDSEASON_DAY = 18;
 export const AI_COACH_CRISIS_LOSS_STREAK = 5;
+export const ELITE_AI_SACK_OUTSIDE_TOP_RANK = 10;
+export const ELITE_AI_SACK_WINLESS_STREAK = 5;
 export const AI_COACH_MIN_TENURE_DAYS = 10;
 export const AI_COACH_END_SEASON_MIN_TENURE_DAYS = 8;
 export const AI_COACH_YOUTH_PROMOTION_CHANCE = 0.35;
@@ -20,6 +22,7 @@ export const AI_STAFF_MAX_BIDS_PER_FREE_AGENT = 3;
 
 export type AiCoachSackingReason =
   | 'DAILY_BOTTOM_LOSING_STREAK'
+  | 'ELITE_DAILY_OUTSIDE_TOP10_WINLESS'
   | 'MIDSEASON_RELEGATION'
   | 'MIDSEASON_UNDERPERFORM'
   | 'END_SEASON_RELEGATION'
@@ -87,6 +90,65 @@ export function computeConsecutiveLeagueLosses(
     }
   }
   return streak;
+}
+
+/**
+ * Computes the club's current consecutive league winless streak (draws or losses) under the current coach.
+ * Matches played before the current coach took charge in this season are ignored.
+ */
+export function computeConsecutiveLeagueWinless(
+  finishedLeagueMatchesNewestFirst: LeagueMatchOutcomeInput[],
+  clubId: bigint,
+  currentSeasonNumber: number,
+  coachStartSeasonNumber: number,
+  coachStartSeasonDay: number,
+): number {
+  let streak = 0;
+  for (const m of finishedLeagueMatchesNewestFirst) {
+    if (coachStartSeasonNumber > currentSeasonNumber) break;
+    if (coachStartSeasonNumber === currentSeasonNumber && m.seasonDay < coachStartSeasonDay) {
+      break;
+    }
+    const isHome = m.homeClubId === clubId;
+    const isAway = m.awayClubId === clubId;
+    if (!isHome && !isAway) continue;
+    const myScore = isHome ? m.homeScore : m.awayScore;
+    const oppScore = isHome ? m.awayScore : m.homeScore;
+    if (myScore <= oppScore) {
+      streak++;
+    } else {
+      break;
+    }
+  }
+  return streak;
+}
+
+export interface EliteDailySackingInput {
+  position: number;
+  consecutiveWinless: number;
+  tenure: CoachTenureInput;
+}
+
+/**
+ * Strict daily sacking rule for ELITE AI clubs:
+ * Sacks HEAD_COACH when ALL three conditions hold simultaneously:
+ * 1. League standing is outside Top 10 (`position > 10`), AND
+ * 2. Coach has been in charge for at least 10 game days (`tenureDays >= 10`), AND
+ * 3. Club has 5 consecutive winless league matches (draws or losses) under this coach.
+ */
+export function evaluateEliteDailySacking(
+  input: EliteDailySackingInput,
+): { sack: boolean; reason: AiCoachSackingReason | null } {
+  if (isCoachInGracePeriod(input.tenure, AI_COACH_MIN_TENURE_DAYS)) {
+    return { sack: false, reason: null };
+  }
+  if (
+    input.position > ELITE_AI_SACK_OUTSIDE_TOP_RANK &&
+    input.consecutiveWinless >= ELITE_AI_SACK_WINLESS_STREAK
+  ) {
+    return { sack: true, reason: 'ELITE_DAILY_OUTSIDE_TOP10_WINLESS' };
+  }
+  return { sack: false, reason: null };
 }
 
 /**

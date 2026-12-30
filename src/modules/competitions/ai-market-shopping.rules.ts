@@ -3,8 +3,11 @@ import { calculatePlayerWageValuation } from '@/common/wage-valuation';
 import { coachPositionPresets, CoachPresetSlot } from '../tactics/coach-tactic-preset';
 import { recruitmentNeeds } from '../scouting/scouting.rules';
 import {
+  ELITE_AI_MAX_YOUTH_AGE,
+  ELITE_AI_MIN_YOUTH_POTENTIAL,
   estimateDistressReferenceValue,
   getAiTierConfig,
+  normalizeAiClubProfile,
   normalizeClubTier,
   pickStaggeredPlayerRenewalSeasons,
 } from './ai-club-maintenance.rules';
@@ -17,6 +20,9 @@ export const AI_MARKET_SHOPPING_CLUBS_PER_TICK = 10;
 
 /** Max concurrent PENDING paid transfer offers an AI club can hold at once. */
 export const AI_MARKET_SHOPPING_MAX_PENDING_OFFERS = 2;
+
+/** Max concurrent PENDING paid transfer offers for an ELITE AI club. */
+export const ELITE_AI_MARKET_SHOPPING_MAX_PENDING_OFFERS = 4;
 
 /** Minimum spendable budget above tier cash reserve required to enter the paid transfer market. */
 export const AI_MARKET_SHOPPING_MIN_BUDGET = 250_000;
@@ -64,13 +70,32 @@ export interface AiShoppingCandidate {
 export function computeAiSpendableTransferBudget(
   balanceCash: number,
   clubTier: number | null | undefined,
+  aiProfile?: string | null,
 ): number {
   const safeBalance = Number(balanceCash);
   if (!Number.isFinite(safeBalance)) return 0;
   const minReserve = getAiTierConfig(clubTier).minCashReserve;
   const surplus = safeBalance - minReserve;
   if (surplus <= 0) return 0;
-  return Math.floor(surplus * 0.65);
+  const spendRatio = normalizeAiClubProfile(aiProfile) === 'ELITE' ? 0.8 : 0.65;
+  return Math.floor(surplus * spendRatio);
+}
+
+/**
+ * Prioritizes financially healthy ELITE AI clubs first, then randomly samples STANDARD AI clubs
+ * up to `limit` (or includes all elite clubs up to a generous cap + standard sample).
+ */
+export function sampleHealthyAiClubsWithPriority<T extends { ai_profile?: string | null }>(
+  eligibleClubs: T[],
+  limit: number = AI_MARKET_SHOPPING_CLUBS_PER_TICK,
+  random: () => number = Math.random,
+): T[] {
+  const eliteClubs = eligibleClubs.filter((c) => normalizeAiClubProfile(c.ai_profile) === 'ELITE');
+  const standardClubs = eligibleClubs.filter((c) => normalizeAiClubProfile(c.ai_profile) !== 'ELITE');
+  const eliteSample = sampleHealthyAiClubs(eliteClubs, Math.min(eliteClubs.length, Math.max(limit, 10)), random);
+  const remainingSlots = Math.max(0, limit - Math.min(eliteSample.length, Math.floor(limit / 2)));
+  const standardSample = sampleHealthyAiClubs(standardClubs, remainingSlots, random);
+  return [...eliteSample, ...standardSample];
 }
 
 /**
@@ -109,6 +134,7 @@ export function buildCoachDrivenShoppingNeeds(
   playStylesCatalog: PlayStyle[],
   clubTier: number | null | undefined,
   pendingPositions: ReadonlySet<string> = new Set(),
+  aiProfile?: string | null,
 ): AiShoppingTargetNeed[] {
   if (!slots.length) return [];
 
@@ -137,7 +163,10 @@ export function buildCoachDrivenShoppingNeeds(
   const squadAvgOvr = roster.length
     ? Math.round(roster.reduce((sum, p) => sum + (Number(p.ovr) || 50), 0) / roster.length)
     : tierCfg.targetOvrMin;
-  const maxOvr = TIER_SHOPPING_OVR_MAX[tier];
+  const maxOvr =
+    normalizeAiClubProfile(aiProfile) === 'ELITE' && tier === 1
+      ? 95
+      : TIER_SHOPPING_OVR_MAX[tier];
 
   const rawNeeds = recruitmentNeeds(slots, roster);
   if (rawNeeds.length > 0) {
@@ -292,4 +321,34 @@ export function buildAiShoppingWageAndYears(
   );
   const contractYears = pickStaggeredPlayerRenewalSeasons(candidate.age, random);
   return { proposedWage, contractYears };
+}
+
+/**
+ * Picks the best affordable high-potential youth player (age <= 20, potential >= 78)
+ * for an ELITE AI club's mandatory seasonal youth signing quota.
+ */
+export function selectEliteYouthShoppingCandidate(
+  candidates: AiShoppingCandidate[],
+  clubCountryId: bigint,
+  spendableBudget: number,
+  excludedPlayerIds: ReadonlySet<bigint>,
+  random: () => number = Math.random,
+): { candidate: AiShoppingCandidate; offerAmount: number } | null {
+  let best: { candidate: AiShoppingCandidate; offerAmount: number; score: number } | null = null;
+  for (const candidate of candidates) {
+    if (excludedPlayerIds.has(candidate.id)) continue;
+    if (candidate.age > ELITE_AI_MAX_YOUTH_AGE) continue;
+    if (candidate.potential < ELITE_AI_MIN_YOUTH_POTENTIAL) continue;
+
+    const offerAmount = computeAiShoppingOfferAmount(candidate, spendableBudget, random);
+    if (offerAmount == null) continue;
+
+    const listedBonus = candidate.isTransferListed ? 6 : 0;
+    const domesticBonus = candidate.nationalityId === clubCountryId ? 3 : 0;
+    const score = candidate.potential * 1.5 + candidate.ovr * 0.5 + listedBonus + domesticBonus - candidate.age;
+    if (!best || score > best.score) {
+      best = { candidate, offerAmount, score };
+    }
+  }
+  return best ? { candidate: best.candidate, offerAmount: best.offerAmount } : null;
 }

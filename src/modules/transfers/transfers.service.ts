@@ -1031,9 +1031,12 @@ export class TransfersService {
           select: { owner_user_id: true, competitions: { select: { tier: true } } },
         });
         if (sellerClubMeta && sellerClubMeta.owner_user_id === null) {
-          const sellerUpdatedBalance = Number(sellerFin?.balance_cash ?? 0) + amount;
+          const preSaleBalance = Number(sellerFin?.balance_cash ?? 0);
+          const sellerUpdatedBalance = preSaleBalance + amount;
           const minReserve = getAiTierConfig(sellerClubMeta.competitions?.tier).minCashReserve;
-          if (sellerUpdatedBalance >= minReserve) {
+          // Chỉ gỡ rao bán cứu quỹ khi CLB thực sự chuyển từ khủng hoảng (< minReserve) sang an toàn (>= minReserve),
+          // tránh xóa nhầm danh sách thanh lý cuối mùa của các CLB Elite AI vốn luôn có quỹ cao hơn minReserve.
+          if (preSaleBalance < minReserve && sellerUpdatedBalance >= minReserve) {
             await tx.player_status.updateMany({
               where: {
                 is_transfer_listed: true,

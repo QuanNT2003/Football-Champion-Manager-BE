@@ -8,10 +8,16 @@ import { PlayStyle, playerTacticsForCreate } from '@/common/player-play-styles';
 import { evaluatePlayerWageFromDb } from '@/common/wage-valuation';
 import { isYouthSquadType } from '../players/squad-limits';
 import {
+  AI_MIN_YOUTH_GK,
+  AI_MIN_YOUTH_SIZE,
   allocateNextSquadNumber,
   classifyPositionCategory,
   computeContractEndDate,
+  ELITE_AI_MAX_YOUTH_AGE,
+  ELITE_AI_MIN_YOUTH_POTENTIAL,
   generateAiSeniorPlayerData,
+  generateAiYouthPlayerData,
+  normalizeAiClubProfile,
   normalizeClubTier,
   pickBalancedPosition,
   pickStaggeredPlayerRenewalSeasons,
@@ -31,7 +37,6 @@ import {
   PositionCategory,
   selectFreeAgentPlayerForOffer,
 } from './ai-player-recruitment.rules';
-import { AI_MIN_YOUTH_GK, AI_MIN_YOUTH_SIZE } from './ai-club-maintenance.rules';
 
 const SQL_CHUNK_SIZE = 250;
 const CLUB_BATCH_SIZE = 250;
@@ -252,6 +257,7 @@ export class AiPlayerRecruitmentService {
         id: true,
         country_id: true,
         reputation: true,
+        ai_profile: true,
         competitions: { select: { tier: true } },
       },
       orderBy: [{ reputation: 'desc' }, { id: 'asc' }],
@@ -469,7 +475,11 @@ export class AiPlayerRecruitmentService {
         const clubExcluded = excludedPlayersByClub.get(club.id) || new Set<bigint>();
         excludedPlayersByClub.set(club.id, clubExcluded);
 
-        const shortagePlan = planAiClubPositionShortages(roster, pendingCats);
+        const shortagePlan = planAiClubPositionShortages(
+          roster,
+          pendingCats,
+          (club as any).ai_profile,
+        );
         summary.skippedPendingOffersCount += shortagePlan.pendingOfferCount;
 
         if (shortagePlan.needs.length === 0) continue;
@@ -709,6 +719,7 @@ export class AiPlayerRecruitmentService {
       select: {
         id: true,
         country_id: true,
+        ai_profile: true,
         competitions: { select: { tier: true } },
       },
       orderBy: { id: 'asc' },
@@ -810,6 +821,7 @@ export class AiPlayerRecruitmentService {
           youth,
           AI_MIN_YOUTH_SIZE,
           AI_MIN_YOUTH_GK,
+          (club as any).ai_profile,
         );
 
         for (const playerId of plan.promoteYouthIds) {
@@ -848,6 +860,114 @@ export class AiPlayerRecruitmentService {
             durationSeasons: pickStaggeredPlayerRenewalSeasons(spec.age, random),
             spec,
           });
+        }
+
+        // Elite AI post-window fallback: guarantee at least 1 high-potential youth signing/prospect per season
+        if (normalizeAiClubProfile((club as any).ai_profile) === 'ELITE') {
+          const remainingYouthCount = youth.length - plan.promoteYouthIds.length;
+          if (remainingYouthCount < 21 && typeof this.prisma.players?.create === 'function') {
+            const hasSeasonYouthTransfer =
+              typeof this.prisma.transfers?.findFirst === 'function'
+                ? Boolean(
+                    await this.prisma.transfers.findFirst({
+                      where: {
+                        to_club_id: club.id,
+                        season_id: context.seasonId,
+                        players: {
+                          age: { lte: ELITE_AI_MAX_YOUTH_AGE },
+                          potential: { gte: ELITE_AI_MIN_YOUTH_POTENTIAL },
+                        },
+                      },
+                      select: { id: true },
+                    }),
+                  )
+                : false;
+            const hasSeasonSignedProspect =
+              !hasSeasonYouthTransfer && typeof this.prisma.player_contracts?.findFirst === 'function'
+                ? Boolean(
+                    await this.prisma.player_contracts.findFirst({
+                      where: {
+                        club_id: club.id,
+                        status: 'ACTIVE',
+                        start_season_id: BigInt(context.seasonNumber),
+                        players: {
+                          age: { lte: ELITE_AI_MAX_YOUTH_AGE },
+                          potential: { gte: ELITE_AI_MIN_YOUTH_POTENTIAL },
+                        },
+                      },
+                      select: { id: true },
+                    }),
+                  )
+                : false;
+            if (!hasSeasonYouthTransfer && !hasSeasonSignedProspect) {
+              const youthPos = pickBalancedPosition(positionList, false, catCounts, random);
+              const youthSpec = generateAiYouthPlayerData(
+                tier,
+                8,
+                club.country_id,
+                context.seasonNumber,
+                youthPos,
+                playStyles as PlayStyle[],
+                random,
+              );
+              youthSpec.potential = Math.max(youthSpec.potential, ELITE_AI_MIN_YOUTH_POTENTIAL);
+              const youthTactics = playerTacticsForCreate(
+                youthSpec.tactics,
+                playStyles as PlayStyle[],
+                youthSpec.positionCode,
+              );
+              const youthContractStart = context.referenceDate ?? new Date();
+              const youthSeasonDays = context.totalDays || 36;
+              await this.prisma.players.create({
+                data: {
+                  world_id: worldId,
+                  nationality_id: youthSpec.nationalityId,
+                  first_name: youthSpec.firstName,
+                  last_name: youthSpec.lastName,
+                  age: youthSpec.age,
+                  ovr: youthSpec.ovr,
+                  potential: youthSpec.potential,
+                  reputation: youthSpec.reputation,
+                  current_club_id: club.id,
+                  trained_club_id: club.id,
+                  squad_type: 'YOUTH_U21',
+                  squad_number: allocateNextSquadNumber(new Set<number>()),
+                  birth_season: youthSpec.birthSeason,
+                  birth_season_day: youthSpec.birthSeasonDay,
+                  preferred_foot: youthSpec.preferredFoot,
+                  height: youthSpec.height,
+                  weight: youthSpec.weight,
+                  photo_url: youthSpec.photoUrl,
+                  market_value: youthSpec.marketValue,
+                  player_attributes: { create: youthSpec.attributes },
+                  player_mentality: { create: youthSpec.mentality },
+                  player_tactics: { create: youthTactics },
+                  player_positions: {
+                    create: { position_id: youthSpec.primaryPositionId, ability: 100, is_preferred: true },
+                  },
+                  player_status: {
+                    create: { fitness: 100, condition: 100, morale: 75 },
+                  },
+                  player_contracts: {
+                    create: {
+                      club_id: club.id,
+                      start_season_id: BigInt(context.seasonNumber),
+                      start_season_day: context.seasonDay,
+                      end_season_id: BigInt(context.seasonNumber + 2),
+                      end_season_day: youthSeasonDays,
+                      start_date: youthContractStart,
+                      end_date: computeContractEndDate(youthContractStart, 3, youthSeasonDays),
+                      salary: youthSpec.weeklyWage,
+                      salary_currency_id: currencyId,
+                      squad_role: 'ACADEMY',
+                      status: 'ACTIVE',
+                      is_loan_contract: false,
+                    },
+                  },
+                },
+              });
+            }
+          }
         }
       }
 

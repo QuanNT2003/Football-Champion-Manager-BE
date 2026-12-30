@@ -7,7 +7,13 @@ import { parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 import { PlayStyle } from '@/common/player-play-styles';
 import { evaluatePlayerWageFromDb } from '@/common/wage-valuation';
 import { FIRST_TEAM_SQUAD_LIMIT } from '../players/squad-limits';
-import { classifyPositionCategory, normalizeClubTier } from './ai-club-maintenance.rules';
+import {
+  classifyPositionCategory,
+  ELITE_AI_MAX_YOUTH_AGE,
+  ELITE_AI_MIN_YOUTH_POTENTIAL,
+  normalizeAiClubProfile,
+  normalizeClubTier,
+} from './ai-club-maintenance.rules';
 import {
   AI_MARKET_SHOPPING_CLUBS_PER_TICK,
   AI_MARKET_SHOPPING_CRON,
@@ -18,8 +24,10 @@ import {
   buildAiShoppingWageAndYears,
   buildCoachDrivenShoppingNeeds,
   computeAiSpendableTransferBudget,
-  sampleHealthyAiClubs,
+  ELITE_AI_MARKET_SHOPPING_MAX_PENDING_OFFERS,
+  sampleHealthyAiClubsWithPriority,
   selectAiShoppingCandidate,
+  selectEliteYouthShoppingCandidate,
 } from './ai-market-shopping.rules';
 
 export interface AiMarketShoppingSummary {
@@ -155,6 +163,7 @@ export class AiMarketShoppingService {
             id: true,
             country_id: true,
             reputation: true,
+            ai_profile: true,
             competitions: { select: { tier: true } },
             financial_accounts: {
               select: { balance_cash: true },
@@ -171,17 +180,18 @@ export class AiMarketShoppingService {
       const healthyClubs = clubs
         .map((c) => {
           const tier = normalizeClubTier(c.competitions?.tier);
+          const aiProfile = normalizeAiClubProfile((c as any).ai_profile);
           const balanceCash = Number(c.financial_accounts?.[0]?.balance_cash ?? 0);
-          const spendableBudget = computeAiSpendableTransferBudget(balanceCash, tier);
-          return { ...c, tier, balanceCash, spendableBudget };
+          const spendableBudget = computeAiSpendableTransferBudget(balanceCash, tier, aiProfile);
+          return { ...c, tier, aiProfile, balanceCash, spendableBudget };
         })
         .filter((c) => c.spendableBudget >= AI_MARKET_SHOPPING_MIN_BUDGET);
 
       summary.healthyClubsFound = healthyClubs.length;
       if (healthyClubs.length === 0) return summary;
 
-      // 2. Sample 10 healthy AI clubs for this 30-minute tick
-      const sampledClubs = sampleHealthyAiClubs(healthyClubs, clubLimit, random);
+      // 2. Prioritize healthy ELITE AI clubs + sample STANDARD AI clubs for this 30-minute tick
+      const sampledClubs = sampleHealthyAiClubsWithPriority(healthyClubs, clubLimit, random);
       summary.clubsSampled = sampledClubs.length;
 
       const offersToCreate: Prisma.transfer_offersCreateManyInput[] = [];
@@ -204,6 +214,8 @@ export class AiMarketShoppingService {
               season_number: true,
               players: {
                 select: {
+                  age: true,
+                  potential: true,
                   player_positions: {
                     select: { is_preferred: true, positions: { select: { code: true } } },
                   },
@@ -254,7 +266,11 @@ export class AiMarketShoppingService {
         const pendingPaidCount = pendingPaidOffers.length;
         const totalPendingCount = clubOffers.filter((o) => o.status === 'PENDING').length;
 
-        if (pendingPaidCount >= AI_MARKET_SHOPPING_MAX_PENDING_OFFERS) continue;
+        const maxPendingOffers =
+          club.aiProfile === 'ELITE'
+            ? ELITE_AI_MARKET_SHOPPING_MAX_PENDING_OFFERS
+            : AI_MARKET_SHOPPING_MAX_PENDING_OFFERS;
+        if (pendingPaidCount >= maxPendingOffers) continue;
         if (roster.length + totalPendingCount >= FIRST_TEAM_SQUAD_LIMIT) continue;
 
         const committedCash = pendingPaidOffers.reduce(
@@ -301,8 +317,9 @@ export class AiMarketShoppingService {
           playStyles as PlayStyle[],
           club.tier,
           pendingPositions,
+          club.aiProfile,
         );
-        if (needs.length === 0) continue;
+        if (needs.length === 0 && club.aiProfile !== 'ELITE') continue;
 
         const candidateSelect = {
           id: true,
@@ -317,6 +334,9 @@ export class AiMarketShoppingService {
           player_status: { select: { is_transfer_listed: true, asking_price: true } },
           player_tactics: { select: { primary_style_id: true, secondary_style_id: true } },
           player_mentality: { select: { greed: true } },
+          player_positions: {
+            select: { is_preferred: true, positions: { select: { code: true } } },
+          },
         } satisfies Prisma.playersSelect;
 
         const mapCandidate = (row: any): AiShoppingCandidate => ({
@@ -340,10 +360,93 @@ export class AiMarketShoppingService {
         });
 
         let picked: { candidate: AiShoppingCandidate; offerAmount: number } | null = null;
-        let matchedNeed = needs[0];
+        let pickedPositionCode: string | null = null;
+        let matchedNeed = needs[0] ?? {
+          position: 'CM',
+          deficit: 0,
+          minOvr: 50,
+          maxOvr: 95,
+          roleCodes: [],
+          styleIds: [],
+        };
         let source: 'MARKET' | 'SCOUTED' = 'MARKET';
 
-        for (const targetNeed of needs) {
+        // Elite AI mandatory seasonal high-potential youth quota (at least 1 youth player age <= 20, potential >= 78 per season)
+        if (club.aiProfile === 'ELITE') {
+          const hasPendingYouthOffer = (clubOffers as any[]).some(
+            (o) =>
+              o.status === 'PENDING' &&
+              o.players &&
+              Number(o.players.age ?? 99) <= ELITE_AI_MAX_YOUTH_AGE &&
+              Number(o.players.potential ?? 0) >= ELITE_AI_MIN_YOUTH_POTENTIAL,
+          );
+          const hasSeasonYouthTransfer =
+            hasPendingYouthOffer
+              ? true
+              : typeof this.prisma.transfers?.findFirst === 'function'
+                ? Boolean(
+                    await this.prisma.transfers.findFirst({
+                      where: {
+                        to_club_id: club.id,
+                        season_id: season.id,
+                        players: {
+                          age: { lte: ELITE_AI_MAX_YOUTH_AGE },
+                          potential: { gte: ELITE_AI_MIN_YOUTH_POTENTIAL },
+                        },
+                      },
+                      select: { id: true },
+                    }),
+                  )
+                : false;
+          if (!hasSeasonYouthTransfer) {
+            const excludedList = Array.from(excludedPlayerIds);
+            const youthRows = await this.prisma.players.findMany({
+              where: {
+                world_id: worldId,
+                is_retired: false,
+                ...(excludedList.length > 0 ? { id: { notIn: excludedList } } : {}),
+                current_club_id: { not: null, notIn: [club.id] },
+                age: { lte: ELITE_AI_MAX_YOUTH_AGE },
+                potential: { gte: ELITE_AI_MIN_YOUTH_POTENTIAL },
+                OR: [
+                  { market_value: { lte: Math.round(effectiveBudget * 1.05) } },
+                  {
+                    player_status: {
+                      is: {
+                        is_transfer_listed: true,
+                        asking_price: { lte: effectiveBudget },
+                      },
+                    },
+                  },
+                ],
+                player_contracts: {
+                  none: { status: 'ACTIVE', is_loan_contract: true },
+                },
+              },
+              select: candidateSelect,
+              orderBy: [{ potential: 'desc' }, { ovr: 'desc' }],
+              take: 40,
+            });
+            const youthPick = selectEliteYouthShoppingCandidate(
+              youthRows.map(mapCandidate),
+              club.country_id,
+              effectiveBudget,
+              excludedPlayerIds,
+              random,
+            );
+            if (youthPick) {
+              picked = youthPick;
+              const rawYouthRow = youthRows.find((r: any) => r.id === youthPick.candidate.id) as any;
+              pickedPositionCode =
+                rawYouthRow?.player_positions?.find((pp: any) => pp.is_preferred)?.positions?.code ||
+                rawYouthRow?.player_positions?.[0]?.positions?.code ||
+                'CM';
+              source = youthPick.candidate.isTransferListed ? 'MARKET' : 'SCOUTED';
+            }
+          }
+        }
+
+        for (const targetNeed of picked ? [] : needs) {
           const styleFilter =
             targetNeed.styleIds.length > 0
               ? {
@@ -445,7 +548,7 @@ export class AiMarketShoppingService {
         const { proposedWage, contractYears } = buildAiShoppingWageAndYears(
           picked.candidate,
           club.tier,
-          classifyPositionCategory(matchedNeed.position) === 'GK',
+          classifyPositionCategory(pickedPositionCode ?? matchedNeed.position) === 'GK',
           random,
           dbWage
             ? { recommendedWage: dbWage.recommendedWage, minAcceptableWage: dbWage.minAcceptableWage }
