@@ -87,7 +87,9 @@ export class MatchSimulatorService {
         };
       });
       teams.push({
-        id: club.id.toString(), name: club.name, hasUser: club.owner_user_id != null,
+        id: club.id.toString(), name: club.name,
+        hasUser: club.owner_user_id != null,
+        isEliteAi: club.owner_user_id == null && club.ai_profile === 'ELITE',
         squadType: ready.squadType, players,
         formationCode: snapshot.formation_code ? String(snapshot.formation_code) : undefined,
         instructions: Array.isArray(snapshot.team_instructions) ? snapshot.team_instructions.map(String) : [],

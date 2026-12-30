@@ -373,3 +373,12 @@ test('TrainingService.executeTrainingSession rejects AI_ELITE mode if club was c
     /CLB không còn thuộc nhóm Elite AI/,
   );
 });
+
+test('Match Engine defines stepped attribute bonuses: User +14, Elite AI +8, Standard AI +0', () => {
+  const {
+    USER_CLUB_ATTRIBUTE_BONUS,
+    ELITE_AI_CLUB_ATTRIBUTE_BONUS,
+  } = require('../dist/modules/matches/match-engine');
+  assert.equal(USER_CLUB_ATTRIBUTE_BONUS, 14);
+  assert.equal(ELITE_AI_CLUB_ATTRIBUTE_BONUS, 8);
+});

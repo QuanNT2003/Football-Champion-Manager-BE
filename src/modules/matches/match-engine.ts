@@ -39,6 +39,7 @@ import {
 export const MATCH_ENGINE_VERSION = '2.6.0';
 export const MATCH_CARD_RATE = 2 / 3;
 export const USER_CLUB_ATTRIBUTE_BONUS = 14;
+export const ELITE_AI_CLUB_ATTRIBUTE_BONUS = 8;
 // Strictly below 24 points, including extra time and integer persistence.
 export const MAX_MATCH_FITNESS_LOSS = 23;
 export const ATTRIBUTE_KEYS = [
@@ -66,7 +67,7 @@ export interface EngineTactic {
   mentality: string; tempo: number; passingStyle: string; pressing: number; defensiveLine: number;
 }
 export interface EngineTeam {
-  id: string; name: string; hasUser: boolean; squadType: string;
+  id: string; name: string; hasUser: boolean; isEliteAi?: boolean; squadType: string;
   tactic: EngineTactic; players: EnginePlayer[]; coaches: EngineCoach[];
   formationCode?: string; tacticalStyle?: string; instructions?: string[];
 }
@@ -77,7 +78,7 @@ export interface EngineRules {
 }
 export interface EngineInput {
   seed: number; home: EngineTeam; away: EngineTeam; rules: EngineRules;
-  config?: { userAttributeBonus?: number; injuryRate?: number; homeAdvantage?: number;
+  config?: { userAttributeBonus?: number; eliteAiAttributeBonus?: number; injuryRate?: number; homeAdvantage?: number;
     cardRate?: number; // Omitted in old snapshots: preserve their original card probability.
     playerFitModel?: typeof PLAYER_FIT_MODEL;
     executionModel?: typeof MATCH_EXECUTION_MODEL | typeof MATCH_EXECUTION_MODEL_V2;
@@ -237,6 +238,7 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
   const leadProfile = (team: RuntimeTeam) => leadManagementProfile(team.score - opponentOf(team).score);
   const events: EngineEvent[] = [];
   const bonus = clamp(input.config?.userAttributeBonus ?? USER_CLUB_ATTRIBUTE_BONUS, 0, 30);
+  const eliteBonus = clamp(input.config?.eliteAiAttributeBonus ?? ELITE_AI_CLUB_ATTRIBUTE_BONUS, 0, 30);
   let minute = 0, addedTime = 0, elapsed = 0;
   let phase: MatchPhase = 'FIRST_HALF';
   let abandoned = false;
@@ -255,7 +257,8 @@ export function simulateMatchEngine(input: EngineInput): EngineResult {
     const mentality = (.92 + (value(p.player.status, 'morale') + value(p.player.status, 'form') + value(p.player.status, 'sharpness')) / 300 * .12) *
       (1 + (value(p.player.mentality, 'professionalism') - 50) / 4000);
     const fit = .72 + clamp(p.player.positionAbility, 0, 100) / 100 * .28;
-    return (raw + (team.input.hasUser ? bonus : 0)) * physical * mentality * fit * roleExecution(p.player);
+    const teamBonus = team.input.hasUser ? bonus : team.input.isEliteAi ? eliteBonus : 0;
+    return (raw + teamBonus) * physical * mentality * fit * roleExecution(p.player);
   };
   const skill = (p: RuntimePlayer, keys: AttributeKey[], team: RuntimeTeam) => average(keys.map(k => attr(p, k, team)));
   // A tick's three possessions share a shape. Rebuild after adaptation/substitution/red cards on the next tick.
