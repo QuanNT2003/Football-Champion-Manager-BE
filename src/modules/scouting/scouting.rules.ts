@@ -75,6 +75,7 @@ export function searchScope(worldId: bigint, clubId: bigint, filters: ScoutingFi
     { ovr: { lte: rules.maxOvr } },
     { player_contracts: { none: { status: 'ACTIVE', salary: { gt: rules.maxWage } } } },
     { player_contracts: { none: { status: 'ACTIVE', parent_club_id: clubId } } },
+    { player_contracts: { none: { status: 'RETIRED' } } },
   ];
   if (filters.status === 'FREE') AND.push({ current_club_id: null });
   if (filters.status === 'LOAN') AND.push({ player_status: { is_loan_listed: true } });
@@ -88,7 +89,7 @@ export function searchScope(worldId: bigint, clubId: bigint, filters: ScoutingFi
     FWD: ['ST', 'CF', 'SS', 'LW', 'RW'],
   };
   if (filters.position && filters.position !== 'ALL') AND.push({ player_positions: { some: { positions: { code: { in: groups[filters.position] ?? [filters.position] } } } } });
-  return { world_id: worldId, ...(filters.nationalityId ? { nationality_id: BigInt(filters.nationalityId) } : {}), AND };
+  return { world_id: worldId, is_retired: false, ...(filters.nationalityId ? { nationality_id: BigInt(filters.nationalityId) } : {}), AND };
 }
 
 export function preferenceScope(filters: ScoutingFilters): Prisma.playersWhereInput {

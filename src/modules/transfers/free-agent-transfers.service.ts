@@ -48,6 +48,7 @@ export class FreeAgentTransfersService {
           clubs_transfer_offers_from_club_idToclubs: { world_id: worldId },
           players: {
             OR: [
+              { is_retired: true },
               { current_club_id: { not: null } },
               { age: { gt: MAX_MARKET_PLAYER_AGE } },
               { player_contracts: { some: { status: 'RETIRED' } } },
@@ -72,11 +73,12 @@ export class FreeAgentTransfersService {
       await tx.$queryRaw`SELECT id FROM players WHERE id = ${id} FOR UPDATE`;
       const player = await tx.players.findUnique({ where: { id } });
       if (!player || player.current_club_id !== null) continue;
+      const playerRetiredFlag = Boolean((player as any).is_retired);
       const playerRetiredByAge = typeof (player as any).age === 'number' && Number((player as any).age) > MAX_MARKET_PLAYER_AGE;
-      const retiredPlayerContract = !playerRetiredByAge
+      const retiredPlayerContract = !playerRetiredFlag && !playerRetiredByAge
         ? await tx.player_contracts.findFirst({ where: { player_id: id, status: 'RETIRED' } })
         : null;
-      if (playerRetiredByAge || (retiredPlayerContract && retiredPlayerContract.status === 'RETIRED')) {
+      if (playerRetiredFlag || playerRetiredByAge || (retiredPlayerContract && retiredPlayerContract.status === 'RETIRED')) {
         await tx.transfer_offers.updateMany({
           where: { player_id: id, status: 'PENDING', to_club_id: null, is_loan: false },
           data: { status: 'REJECTED' },
@@ -206,6 +208,7 @@ export class FreeAgentTransfersService {
           clubs_staff_offers_club_idToclubs: { world_id: worldId },
           staff: {
             OR: [
+              { is_retired: true },
               { age: { gt: MAX_MARKET_STAFF_AGE } },
               { staff_contracts: { some: { status: { in: ['ACTIVE', 'RETIRED'] } } } },
             ],
@@ -227,11 +230,12 @@ export class FreeAgentTransfersService {
       const staffMember = typeof tx.staff?.findUnique === 'function'
         ? await tx.staff.findUnique({ where: { id } })
         : null;
+      const staffRetiredFlag = Boolean((staffMember as any)?.is_retired);
       const staffRetiredByAge = typeof (staffMember as any)?.age === 'number' && Number((staffMember as any).age) > MAX_MARKET_STAFF_AGE;
-      const retiredStaffContract = !staffRetiredByAge
+      const retiredStaffContract = !staffRetiredFlag && !staffRetiredByAge
         ? await tx.staff_contracts.findFirst({ where: { staff_id: id, status: 'RETIRED' } })
         : null;
-      if (staffRetiredByAge || (retiredStaffContract && retiredStaffContract.status === 'RETIRED')) {
+      if (staffRetiredFlag || staffRetiredByAge || (retiredStaffContract && retiredStaffContract.status === 'RETIRED')) {
         await tx.staff_offers.updateMany({
           where: { staff_id: id, status: 'PENDING', current_club_id: null },
           data: { status: 'REJECTED', updated_at: new Date() },

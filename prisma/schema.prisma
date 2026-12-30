@@ -1340,6 +1340,7 @@ model players {
   squad_number                                         Int?
   trained_club_id                                      BigInt?                      @db.UnsignedBigInt
   youth_intake_id                                      BigInt?                      @db.UnsignedBigInt
+  is_retired                                           Boolean                      @default(false)
   photo_url                                            String?                      @db.VarChar(255)
   award_nominees                                       award_nominees[]
   club_tactic_positions                                club_tactic_positions[]
@@ -1378,6 +1379,7 @@ model players {
   @@index([second_nationality_id], map: "idx_players_second_nationality_id")
   @@index([current_club_id, squad_type], map: "idx_players_squad_type")
   @@index([trained_club_id], map: "idx_players_trained_club_id")
+  @@index([world_id, is_retired], map: "idx_players_world_retired")
   @@index([world_id], map: "idx_players_world_id")
   @@index([world_id, market_value], map: "idx_players_world_market_value")
   @@index([world_id, current_club_id], map: "idx_players_world_current_club")
@@ -1558,6 +1560,7 @@ model staff {
   secondary_formation_id BigInt?                @db.UnsignedBigInt
   tactical_style         String                 @default("BALANCED") @db.VarChar(50)
   player_id              BigInt?                @db.UnsignedBigInt
+  is_retired             Boolean                @default(false)
   photo_url              String?                @db.VarChar(255)
   scouting_assignments   scouting_assignments[]
   countries              countries              @relation(fields: [nationality_id], references: [id], onDelete: Cascade, map: "fk_staff_nationality_id")
@@ -1573,6 +1576,7 @@ model staff {
 
   @@index([nationality_id], map: "idx_staff_nationality_id")
   @@index([world_id], map: "idx_staff_world_id")
+  @@index([world_id, is_retired], map: "idx_staff_world_retired")
   @@index([preferred_formation_id], map: "idx_staff_preferred_formation_id")
   @@index([secondary_formation_id], map: "idx_staff_secondary_formation_id")
   @@index([player_id], map: "idx_staff_player_id")

@@ -11,6 +11,7 @@ import { isStrictFinalRoundOrStage, SeasonTrophiesService } from './season-troph
 import { AiClubMaintenanceService } from './ai-club-maintenance.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
+import { RetirementService } from './retirement.service';
 import {
   buildCompetitionHistorySummary,
   buildStandingsQualificationRules,
@@ -39,10 +40,15 @@ export class CompetitionsService implements OnModuleInit {
     @Optional() private readonly aiClubMaintenanceService?: AiClubMaintenanceService,
     @Optional() private readonly aiStaffLifecycleService?: AiStaffLifecycleService,
     @Optional() private readonly aiPlayerRecruitmentService?: AiPlayerRecruitmentService,
+    @Optional() private readonly retirementService?: RetirementService,
   ) {}
 
+  private getRetirementService(): RetirementService {
+    return this.retirementService ?? new RetirementService(this.prisma);
+  }
+
   private getAiClubMaintenanceService(): AiClubMaintenanceService {
-    return this.aiClubMaintenanceService ?? new AiClubMaintenanceService(this.prisma);
+    return this.aiClubMaintenanceService ?? new AiClubMaintenanceService(this.prisma, this.getRetirementService());
   }
 
   private getAiStaffLifecycleService(): AiStaffLifecycleService {
@@ -3419,13 +3425,24 @@ export class CompetitionsService implements OnModuleInit {
   }
 
   // =========================================================================
-  // 2. KHÂU HỢP ĐỒNG CẦU THỦ & NHÂN SỰ, CHO MƯỢN, AUTO-RENEW CLB AI & GIẢI NGHỆ
+  // 2. KHÂU GIẢI NGHỆ TOÀN WORLD & HỢP ĐỒNG CẦU THỦ / NHÂN SỰ
   // =========================================================================
-  async processContractsAndRetirements(worldId: bigint, completedSeasonId: bigint, countryId?: string) {
+  async processWorldRetirements(worldId: bigint, completedSeasonId: bigint, countryId?: string) {
+    return this.getRetirementService().processWorldRetirements(worldId, completedSeasonId, countryId);
+  }
+
+  async processContractsAndRetirements(
+    worldId: bigint,
+    completedSeasonId: bigint,
+    countryId?: string,
+    options?: { skipRetirements?: boolean },
+  ) {
     return this.getAiClubMaintenanceService().processContractsAndRetirements(
       worldId,
       completedSeasonId,
       countryId,
+      undefined,
+      options,
     );
   }
 
@@ -4066,22 +4083,57 @@ export class CompetitionsService implements OnModuleInit {
         };
       }
 
-      // 4. Khâu 2: Xử lý Hợp đồng cầu thủ & nhân sự, Trả mượn, Auto-renew CLB AI & Giải nghệ (Mục 1)
+      // 3.8. Khâu giải nghệ độc lập cho TOÀN BỘ cầu thủ & nhân sự trong world (CLB user, CLB AI & Free Agents)
+      let retirementResult: any = {
+        retiredPlayersCount: 0,
+        retiredFreeAgentPlayersCount: 0,
+        retiredOwnedClubPlayersCount: 0,
+        retiredPlayersConvertedToStaffCount: 0,
+        retiredStaffCount: 0,
+        retiredFreeAgentStaffCount: 0,
+        retiredOwnedClubStaffCount: 0,
+      };
+      const ranStandaloneRetirements = dto.processRetirements !== false;
+      if (ranStandaloneRetirements) {
+        const res = await this.processWorldRetirements(worldId, completedSeason.id, dto.countryId);
+        retirementResult = {
+          retiredPlayersCount: res.retiredPlayersCount,
+          retiredFreeAgentPlayersCount: res.retiredFreeAgentPlayersCount,
+          retiredOwnedClubPlayersCount: res.retiredOwnedClubPlayersCount,
+          retiredPlayersConvertedToStaffCount: res.retiredPlayersConvertedToStaffCount,
+          retiredStaffCount: res.retiredStaffCount,
+          retiredFreeAgentStaffCount: res.retiredFreeAgentStaffCount,
+          retiredOwnedClubStaffCount: res.retiredOwnedClubStaffCount,
+        };
+      }
+
+      // 4. Khâu 2: Xử lý Hợp đồng cầu thủ & nhân sự, Trả mượn, Auto-renew CLB AI (Mục 1)
       let contractResult: any = {
         expiredLoansCount: 0,
         expiredContractsCount: 0,
-        retiredPlayersCount: 0,
-        retiredPlayersConvertedToStaffCount: 0,
+        retiredPlayersCount: retirementResult.retiredPlayersCount,
+        retiredPlayersConvertedToStaffCount: retirementResult.retiredPlayersConvertedToStaffCount,
         ownedExpiredPlayerContracts: 0,
         ownedExpiredStaffContracts: 0,
         aiRenewedPlayerContracts: 0,
         aiReleasedOutgrownPlayers: 0,
         aiReleasedOtherPlayers: 0,
         aiRenewedStaffContracts: 0,
-        retiredStaffCount: 0,
+        retiredStaffCount: retirementResult.retiredStaffCount,
       };
       if (dto.processContracts !== false) {
-        contractResult = await this.processContractsAndRetirements(worldId, completedSeason.id, dto.countryId);
+        const contractsOnly = await this.processContractsAndRetirements(
+          worldId,
+          completedSeason.id,
+          dto.countryId,
+          { skipRetirements: true },
+        );
+        contractResult = {
+          ...contractsOnly,
+          retiredPlayersCount: retirementResult.retiredPlayersCount,
+          retiredPlayersConvertedToStaffCount: retirementResult.retiredPlayersConvertedToStaffCount,
+          retiredStaffCount: retirementResult.retiredStaffCount,
+        };
       }
 
       // 5. Khâu 3: Xử lý Lịch sử Án treo giò (Mục 3)
@@ -4104,6 +4156,7 @@ export class CompetitionsService implements OnModuleInit {
           UPDATE players 
           SET age = age + 1
           WHERE world_id = ${worldId}
+            AND is_retired = 0
             AND age < 45
         `;
         playersAgedCount = Number(updateResult);
@@ -4317,6 +4370,7 @@ export class CompetitionsService implements OnModuleInit {
         continentalQualifications,
         playersAgedCount,
         staffAgedCount,
+        retirementResult,
         seasonalDeclineResult,
         contractResult,
         suspensionResult,

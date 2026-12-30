@@ -39,7 +39,12 @@ export class ProcessSeasonTransitionDto {
   @Matches(POSITIVE_ID_REGEX, { message: 'countryId phải là số nguyên dương hợp lệ' })
   countryId?: string;
 
-  @ApiProperty({ description: 'Xử lý hợp đồng hết hạn, trả cầu thủ mượn, giải nghệ cầu thủ cao tuổi', example: true, required: false })
+  @ApiProperty({ description: 'Xử lý giải nghệ cho toàn bộ cầu thủ & nhân sự trong world (CLB user, CLB AI và tự do)', example: true, required: false })
+  @IsOptional()
+  @IsBoolean()
+  processRetirements?: boolean;
+
+  @ApiProperty({ description: 'Xử lý hợp đồng hết hạn, trả cầu thủ mượn, gia hạn/xả hợp đồng CLB AI', example: true, required: false })
   @IsOptional()
   @IsBoolean()
   processContracts?: boolean;

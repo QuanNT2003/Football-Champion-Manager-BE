@@ -1,10 +1,11 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma, staff_contracts_role, staff_contracts_squad_type, staff_staff_type } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 import { calculatePlayerWageValuation, calculateStaffWageValuation } from '@/common/wage-valuation';
 import { PlayStyle, playerTacticsForCreate } from '@/common/player-play-styles';
 import { academyContractExpirationWhere } from '../academy/academy.rules';
+import { RetirementService } from './retirement.service';
 import {
   getClubSquadCapacity,
   getNextAvailableSquadNumber,
@@ -26,8 +27,6 @@ import {
   allocateNextSquadNumber,
   classifyPositionCategory,
   computeContractEndDate,
-  ConvertedPlayerStaffSpec,
-  evaluateRetiredPlayerToStaff,
   generateAiSeniorPlayerData,
   generateAiStaffData,
   generateAiYouthPlayerData,
@@ -41,14 +40,10 @@ import {
   planAiClubSquadActions,
   planAiFinancialDistressListings,
   planEndOfSeasonAttributeDecline,
-  PLAYER_RETIREMENT_MIN_AGE,
   POOR_SEASON_MIN_APPEARANCES,
   POOR_SEASON_RATING_THRESHOLD,
   PositionLookup,
-  shouldPlayerRetire,
-  shouldStaffRetire,
   STAFF_RETIREMENT_MIN_AGE,
-  staffTypeLabelVi,
 } from './ai-club-maintenance.rules';
 
 const SQL_CHUNK_SIZE = 250;
@@ -114,7 +109,14 @@ interface FreeAgentStaffPoolItem {
 export class AiClubMaintenanceService {
   private readonly logger = new Logger(AiClubMaintenanceService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly retirementService?: RetirementService,
+  ) {}
+
+  private getRetirementService(): RetirementService {
+    return this.retirementService ?? new RetirementService(this.prisma);
+  }
 
   private chunkArray<T>(items: T[], size: number): T[][] {
     const chunks: T[][] = [];
@@ -251,6 +253,7 @@ export class AiClubMaintenanceService {
     completedSeasonId: bigint,
     countryId?: string,
     random: () => number = Math.random,
+    options?: { skipRetirements?: boolean },
   ): Promise<ContractsAndRetirementsSummary> {
     const completedSeason = await this.prisma.seasons.findFirst({
       where: { id: completedSeasonId, world_id: worldId },
@@ -415,288 +418,23 @@ export class AiClubMaintenanceService {
     }
 
     // =========================================================================
-    // 2. RETIREMENTS FIRST (Players >= 34 & Staff >= 65) + PLAYER -> STAFF CONVERSION
-    //    Retiring before renewals ensures retiring veterans are never auto-renewed.
+    // 2. RETIREMENTS (delegated to standalone RetirementService covering ALL players & staff)
     // =========================================================================
-    const veteranPlayers = await this.prisma.players.findMany({
-      where: {
-        world_id: worldId,
-        age: { gte: PLAYER_RETIREMENT_MIN_AGE },
-        current_club_id: { not: null },
-        ...(countryFilterId ? { clubs_players_current_club_idToclubs: { country_id: countryFilterId } } : {}),
-      },
-      select: {
-        id: true,
-        age: true,
-        ovr: true,
-        reputation: true,
-        nationality_id: true,
-        birth_season: true,
-        birth_season_day: true,
-        first_name: true,
-        last_name: true,
-        photo_url: true,
-        current_club_id: true,
-        player_mentality: {
-          select: {
-            professionalism: true,
-            determination: true,
-            complacency: true,
-            leadership: true,
-            temperament: true,
-            pressure_handling: true,
-            ambition: true,
-            loyalty: true,
-            adaptability: true,
-            injury_proneness: true,
-          },
-        },
-        player_positions: {
-          select: { is_preferred: true, positions: { select: { code: true } } },
-        },
-      },
-    });
-
-    const retiringPlayers: Array<typeof veteranPlayers[number] & { primaryPositionCode: string }> = [];
-    for (const p of veteranPlayers) {
-      const primaryPosCode =
-        p.player_positions?.find((pos) => pos.is_preferred)?.positions?.code ||
-        p.player_positions?.[0]?.positions?.code ||
-        'CM';
-      const isGk = classifyPositionCategory(primaryPosCode) === 'GK';
-      if (
-        shouldPlayerRetire(
-          p.age,
-          {
-            professionalism: p.player_mentality?.professionalism,
-            injuryProneness: p.player_mentality?.injury_proneness,
-            isGoalkeeper: isGk,
-            ovr: p.ovr,
-          },
-          random,
-        )
-      ) {
-        retiringPlayers.push({ ...p, primaryPositionCode: primaryPosCode });
-      }
+    const retiringPlayerIdSet = new Set<bigint>();
+    const retiringStaffIdSet = new Set<bigint>();
+    if (!options?.skipRetirements) {
+      const retirementRes = await this.getRetirementService().processWorldRetirements(
+        worldId,
+        completedSeasonId,
+        countryId,
+        random,
+      );
+      summary.retiredPlayersCount = retirementRes.retiredPlayersCount;
+      summary.retiredPlayersConvertedToStaffCount = retirementRes.retiredPlayersConvertedToStaffCount;
+      summary.retiredStaffCount = retirementRes.retiredStaffCount;
+      for (const id of retirementRes.retiredPlayerIds) retiringPlayerIdSet.add(id);
+      for (const id of retirementRes.retiredStaffIds) retiringStaffIdSet.add(id);
     }
-
-    const retiringPlayerIds = retiringPlayers.map((p) => p.id);
-    const convertedStaffByPlayerId = new Map<bigint, ConvertedPlayerStaffSpec>();
-
-    if (retiringPlayerIds.length > 0) {
-      for (const chunk of this.chunkArray(retiringPlayerIds, SQL_CHUNK_SIZE)) {
-        await this.prisma.players.updateMany({
-          where: { id: { in: chunk } },
-          data: { current_club_id: null, squad_number: null },
-        });
-        await this.prisma.player_contracts.updateMany({
-          where: { player_id: { in: chunk }, status: 'ACTIVE' },
-          data: { status: 'RETIRED', end_date: now },
-        });
-        if (typeof this.prisma.transfer_offers?.updateMany === 'function') {
-          await this.prisma.transfer_offers.updateMany({
-            where: { player_id: { in: chunk }, status: 'PENDING' },
-            data: { status: 'CANCELLED' },
-          });
-        }
-        if (typeof this.prisma.player_status?.updateMany === 'function') {
-          await this.prisma.player_status.updateMany({
-            where: { player_id: { in: chunk } },
-            data: { is_transfer_listed: false, is_loan_listed: false, asking_price: null },
-          });
-        }
-        if (typeof this.prisma.club_tactic_positions?.updateMany === 'function') {
-          await this.prisma.club_tactic_positions.updateMany({
-            where: { player_id: { in: chunk } },
-            data: { player_id: null },
-          });
-        }
-      }
-      summary.retiredPlayersCount = retiringPlayerIds.length;
-
-      // Convert eligible retired players into Free Agent Staff based on mentality & tactical IQ attributes
-      if (typeof this.prisma.staff?.create === 'function') {
-        const formations =
-          typeof this.prisma.formations?.findMany === 'function'
-            ? await this.prisma.formations.findMany({ select: { id: true }, orderBy: { id: 'asc' } })
-            : [];
-        const formationIds = formations.map((f) => f.id);
-
-        const existingStaffPlayerIds = new Set<bigint>();
-        if (typeof this.prisma.staff?.findMany === 'function') {
-          for (const chunk of this.chunkArray(retiringPlayerIds, SQL_CHUNK_SIZE)) {
-            const linked = await this.prisma.staff.findMany({
-              where: { player_id: { in: chunk } },
-              select: { player_id: true },
-            });
-            for (const row of linked) {
-              if (row.player_id) existingStaffPlayerIds.add(row.player_id);
-            }
-          }
-        }
-
-        const attrsByPlayerId = new Map<bigint, any>();
-        if (typeof this.prisma.player_attributes?.findMany === 'function') {
-          for (const chunk of this.chunkArray(retiringPlayerIds, SQL_CHUNK_SIZE)) {
-            const attrRows = await this.prisma.player_attributes.findMany({
-              where: { player_id: { in: chunk } },
-            });
-            for (const row of attrRows) {
-              attrsByPlayerId.set(row.player_id, row);
-            }
-          }
-        }
-
-        const specsToCreate: ConvertedPlayerStaffSpec[] = [];
-        for (const p of retiringPlayers) {
-          if (existingStaffPlayerIds.has(p.id)) continue;
-          const converted = evaluateRetiredPlayerToStaff(
-            {
-              id: p.id,
-              worldId,
-              nationalityId: p.nationality_id ?? 3n,
-              firstName: p.first_name,
-              lastName: p.last_name,
-              age: p.age,
-              birthSeason: p.birth_season ?? Math.max(1, completedSeason.season_number - p.age),
-              birthSeasonDay: p.birth_season_day ?? 1,
-              ovr: p.ovr ?? 50,
-              reputation: p.reputation ?? 1000,
-              photoUrl: p.photo_url ?? null,
-              positionCode: p.primaryPositionCode,
-              mentality: p.player_mentality ?? null,
-              attributes: attrsByPlayerId.get(p.id) ?? (p as any).player_attributes ?? null,
-            },
-            formationIds,
-            random,
-          );
-          if (converted) {
-            specsToCreate.push(converted);
-            convertedStaffByPlayerId.set(p.id, converted);
-          }
-        }
-
-        if (specsToCreate.length > 0) {
-          await this.runWithConcurrency(specsToCreate, CREATE_CONCURRENCY, async (spec) => {
-            await this.prisma.staff.create({
-              data: {
-                world_id: spec.worldId,
-                player_id: spec.playerId,
-                name: spec.name,
-                birth_season: spec.birthSeason,
-                birth_season_day: spec.birthSeasonDay,
-                age: spec.age,
-                staff_type: spec.staffType,
-                nationality_id: spec.nationalityId,
-                reputation: spec.reputation,
-                ovr: spec.ovr,
-                potential: spec.potential,
-                coaching_license: spec.coachingLicense,
-                preferred_formation_id: spec.preferredFormationId,
-                secondary_formation_id: spec.secondaryFormationId,
-                tactical_style: spec.tacticalStyle,
-                photo_url: spec.photoUrl,
-                staff_attributes: { create: spec.attributes },
-              },
-            });
-          });
-          summary.retiredPlayersConvertedToStaffCount = specsToCreate.length;
-        }
-      }
-    }
-
-    const ownedPlayerRetirementNews: Prisma.club_newsCreateManyInput[] = [];
-    for (const p of retiringPlayers) {
-      const clubMeta = p.current_club_id ? clubMetaMap.get(p.current_club_id) : undefined;
-      if (clubMeta?.isOwned && p.current_club_id) {
-        const pName = `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Cầu thủ';
-        const newStaff = convertedStaffByPlayerId.get(p.id);
-        ownedPlayerRetirementNews.push({
-          club_id: p.current_club_id,
-          season_id: completedSeasonId,
-          news_type: 'RETIREMENT',
-          title: newStaff
-            ? `Giải Nghệ: ${pName} treo giày và chuyển sang làm ${staffTypeLabelVi(newStaff.staffType)}`
-            : `Giải Nghệ: ${pName} treo giày ở tuổi ${p.age}`,
-          thumbnail_url: p.photo_url || null,
-          content: newStaff
-            ? `Sau sự nghiệp cống hiến đáng nhớ, ${pName} (${p.age} tuổi) đã chính thức treo giày cùng ${clubMeta.name} và chuyển sang sự nghiệp ${staffTypeLabelVi(newStaff.staffType)} (Bằng ${newStaff.coachingLicense}) trên thị trường nhân sự tự do.`
-            : `Sau sự nghiệp cống hiến đáng nhớ, cầu thủ ${pName} (${p.age} tuổi) đã chính thức tuyên bố giải nghệ sau khi khép lại mùa giải cùng ${clubMeta.name}.`,
-          published_at: now,
-        });
-      }
-    }
-
-    const retiringPlayerIdSet = new Set<bigint>(retiringPlayerIds);
-
-    // Staff retirements (age >= 65, forced at >= 70)
-    const retiringStaffIds: bigint[] = [];
-    const ownedStaffRetirementNews: Prisma.club_newsCreateManyInput[] = [];
-    if (typeof this.prisma.staff_contracts?.findMany === 'function') {
-      const veteranStaffContracts = await this.prisma.staff_contracts.findMany({
-        where: {
-          status: 'ACTIVE',
-          staff: {
-            world_id: worldId,
-            age: { gte: STAFF_RETIREMENT_MIN_AGE },
-          },
-          ...(countryFilterId ? { clubs: { country_id: countryFilterId } } : {}),
-        },
-        select: {
-          id: true,
-          staff_id: true,
-          club_id: true,
-          role: true,
-          staff: {
-            select: { id: true, name: true, age: true, photo_url: true },
-          },
-        },
-      });
-
-      const seenStaff = new Set<bigint>();
-      for (const sc of veteranStaffContracts) {
-        if (!sc.staff || seenStaff.has(sc.staff_id)) continue;
-        seenStaff.add(sc.staff_id);
-        if (shouldStaffRetire(sc.staff.age, random)) {
-          retiringStaffIds.push(sc.staff_id);
-          const clubMeta = clubMetaMap.get(sc.club_id);
-          if (clubMeta?.isOwned) {
-            ownedStaffRetirementNews.push({
-              club_id: sc.club_id,
-              season_id: completedSeasonId,
-              news_type: 'RETIREMENT',
-              title: `Giải Nghệ: ${sc.staff.name || 'Nhân sự'} kết thúc sự nghiệp ở tuổi ${sc.staff.age}`,
-              thumbnail_url: sc.staff.photo_url || null,
-              content: `${sc.staff.name || 'Nhân sự'} (${sc.staff.age} tuổi) đã chính thức nghỉ hưu sau khi hoàn thành mùa giải cùng ${clubMeta.name}.`,
-              published_at: now,
-            });
-          }
-        }
-      }
-
-      if (retiringStaffIds.length > 0) {
-        for (const chunk of this.chunkArray(retiringStaffIds, SQL_CHUNK_SIZE)) {
-          await this.prisma.staff_contracts.updateMany({
-            where: { staff_id: { in: chunk }, status: 'ACTIVE' },
-            data: {
-              status: 'RETIRED',
-              end_date: now,
-              departure_season_number: completedSeason.season_number,
-              departure_season_day: seasonDays,
-            },
-          });
-          if (typeof this.prisma.staff_offers?.updateMany === 'function') {
-            await this.prisma.staff_offers.updateMany({
-              where: { staff_id: { in: chunk }, status: 'PENDING' },
-              data: { status: 'CANCELLED', updated_at: now },
-            });
-          }
-        }
-        summary.retiredStaffCount = retiringStaffIds.length;
-      }
-    }
-
-    const retiringStaffIdSet = new Set<bigint>(retiringStaffIds);
 
     // =========================================================================
     // 3. EXPIRING REGULAR PLAYER CONTRACTS (Owned => Expire + News; Unowned => Tier-Aware AI Renewal)
@@ -1048,14 +786,9 @@ export class AiClubMaintenanceService {
       }
     }
 
-    // Batch-insert news ONLY for owned clubs
-    const allOwnedNews = [
-      ...ownedPlayerRetirementNews,
-      ...ownedStaffRetirementNews,
-      ...ownedExpiryNews,
-    ];
-    if (allOwnedNews.length > 0 && typeof this.prisma.club_news?.createMany === 'function') {
-      for (const chunk of this.chunkArray(allOwnedNews, SQL_CHUNK_SIZE)) {
+    // Batch-insert expiry news ONLY for owned clubs (retirement news is emitted by RetirementService)
+    if (ownedExpiryNews.length > 0 && typeof this.prisma.club_news?.createMany === 'function') {
+      for (const chunk of this.chunkArray(ownedExpiryNews, SQL_CHUNK_SIZE)) {
         try {
           await this.prisma.club_news.createMany({ data: chunk });
         } catch (err) {
@@ -1080,13 +813,14 @@ export class AiClubMaintenanceService {
         UPDATE staff
         SET age = age + 1
         WHERE world_id = ${worldId}
+          AND is_retired = 0
           AND age < 75
       `;
       return Number(updated);
     }
     if (typeof this.prisma.staff?.updateMany === 'function') {
       const res = await this.prisma.staff.updateMany({
-        where: { world_id: worldId, age: { lt: 75 } },
+        where: { world_id: worldId, is_retired: false, age: { lt: 75 } },
         data: { age: { increment: 1 } },
       });
       return res.count;
@@ -1224,6 +958,7 @@ export class AiClubMaintenanceService {
       const rawFreeAgents = await this.prisma.players.findMany({
         where: {
           world_id: worldId,
+          is_retired: false,
           current_club_id: null,
           age: { lte: 35 },
           player_contracts: { none: { status: 'RETIRED' } },
@@ -1274,6 +1009,7 @@ export class AiClubMaintenanceService {
       const rawFreeStaff = await this.prisma.staff.findMany({
         where: {
           world_id: worldId,
+          is_retired: false,
           staff_type: { in: ['COACH', 'PHYSIO', 'SCOUT'] },
           age: { lt: STAFF_RETIREMENT_MIN_AGE },
           staff_contracts: { none: { status: { in: ['ACTIVE', 'RETIRED'] } } },
@@ -2372,6 +2108,7 @@ export class AiClubMaintenanceService {
     const agingCandidateRows = await this.prisma.players.findMany({
       where: {
         world_id: worldId,
+        is_retired: false,
         age: { gte: 30 },
         player_contracts: { none: { status: 'RETIRED' } },
       },
@@ -2386,6 +2123,7 @@ export class AiClubMaintenanceService {
         where: {
           id: { in: idChunk },
           world_id: worldId,
+          is_retired: false,
           player_contracts: { none: { status: 'RETIRED' } },
         },
         select: { id: true },

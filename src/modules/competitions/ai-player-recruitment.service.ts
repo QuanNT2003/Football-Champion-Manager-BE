@@ -277,6 +277,7 @@ export class AiPlayerRecruitmentService {
       this.prisma.players.findMany({
         where: {
           world_id: worldId,
+          is_retired: false,
           current_club_id: null,
           age: { lte: AI_PLAYER_RECRUITMENT_MAX_AGE },
           player_contracts: { none: { status: { in: ['ACTIVE', 'RETIRED'] } } },
@@ -357,6 +358,7 @@ export class AiPlayerRecruitmentService {
                 season_number: true,
                 players: {
                   select: {
+                    is_retired: true,
                     current_club_id: true,
                     age: true,
                     player_positions: {
@@ -403,7 +405,8 @@ export class AiPlayerRecruitmentService {
           const isStale =
             isFreeAgentOffer &&
             target != null &&
-            (target.current_club_id != null ||
+            (Boolean(target.is_retired) ||
+              target.current_club_id != null ||
               (typeof target.age === 'number' && target.age > AI_PLAYER_RECRUITMENT_MAX_AGE) ||
               (Array.isArray(target.player_contracts) && target.player_contracts.length > 0));
           if (isStale) {

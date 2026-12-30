@@ -158,6 +158,7 @@ export class TransfersService {
     // Only search active (non-retired) players in the manager's world.
     const where: any = {
       world_id: club.world_id,
+      is_retired: false,
       AND: [
         { age: { lte: MAX_MARKET_PLAYER_AGE } },
         { player_contracts: { none: { status: 'RETIRED' } } },
@@ -408,12 +409,13 @@ export class TransfersService {
       throw new NotFoundException('Không tìm thấy cầu thủ');
     }
 
+    const playerRetiredFlag = Boolean((player as any).is_retired);
     const playerRetiredByAge = typeof (player as any).age === 'number' && Number((player as any).age) > MAX_MARKET_PLAYER_AGE;
     const retiredPlayerContract =
-      !playerRetiredByAge && typeof this.prisma.player_contracts?.findFirst === 'function'
+      !playerRetiredFlag && !playerRetiredByAge && typeof this.prisma.player_contracts?.findFirst === 'function'
         ? await this.prisma.player_contracts.findFirst({ where: { player_id: playerId, status: 'RETIRED' } })
         : null;
-    if (playerRetiredByAge || (retiredPlayerContract && (retiredPlayerContract as any).status === 'RETIRED')) {
+    if (playerRetiredFlag || playerRetiredByAge || (retiredPlayerContract && (retiredPlayerContract as any).status === 'RETIRED')) {
       throw new BadRequestException({
         code: 'PLAYER_RETIRED',
         message: 'Cầu thủ này đã giải nghệ và không thể tham gia chuyển nhượng.',
@@ -788,6 +790,12 @@ export class TransfersService {
     }
 
     // 2. Trường hợp ĐỒNG Ý (ACCEPTED): Thực thi toàn bộ quy trình chuyển nhượng / cho mượn
+    if (Boolean((offer.players as any)?.is_retired)) {
+      throw new BadRequestException({
+        code: 'PLAYER_RETIRED',
+        message: 'Cầu thủ này đã giải nghệ và không thể tham gia chuyển nhượng.',
+      });
+    }
     const isLoan = Boolean(offer.is_loan);
     const amount = isLoan ? 0 : Number(offer.offer_amount);
     const buyerClub = offer.clubs_transfer_offers_from_club_idToclubs;
@@ -1293,6 +1301,7 @@ export class TransfersService {
     // Chỉ lấy staff đang tự do không có câu lạc bộ (không có hợp đồng ACTIVE và chưa giải nghệ)
     const where: any = {
       ...(worldIdFilter ? { world_id: worldIdFilter } : {}),
+      is_retired: false,
       AND: [
         { age: { lte: MAX_MARKET_STAFF_AGE } },
         { staff_contracts: { none: { status: { in: ['ACTIVE', 'RETIRED'] } } } },
@@ -1472,6 +1481,7 @@ export class TransfersService {
       throw new BadRequestException('CLB và nhân sự phải thuộc cùng thế giới');
     }
     const isRetired =
+      Boolean((staff as any).is_retired) ||
       (typeof staff.age === 'number' && staff.age > MAX_MARKET_STAFF_AGE) ||
       staff.staff_contracts.some((c) => c.status === 'RETIRED');
     if (isRetired) {
@@ -1813,12 +1823,13 @@ export class TransfersService {
       throw new NotFoundException('Không tìm thấy thông tin nhân viên');
     }
 
+    const staffRetiredFlag = Boolean((staff as any).is_retired);
     const staffRetiredByAge = typeof (staff as any).age === 'number' && Number((staff as any).age) > MAX_MARKET_STAFF_AGE;
     const retiredStaffContract =
-      !staffRetiredByAge && typeof this.prisma.staff_contracts?.findFirst === 'function'
+      !staffRetiredFlag && !staffRetiredByAge && typeof this.prisma.staff_contracts?.findFirst === 'function'
         ? await this.prisma.staff_contracts.findFirst({ where: { staff_id: staffId, status: 'RETIRED' } })
         : null;
-    if (staffRetiredByAge || (retiredStaffContract && (retiredStaffContract as any).status === 'RETIRED')) {
+    if (staffRetiredFlag || staffRetiredByAge || (retiredStaffContract && (retiredStaffContract as any).status === 'RETIRED')) {
       throw new BadRequestException({
         code: 'STAFF_RETIRED',
         message: 'Nhân sự này đã giải nghệ và không thể tuyển dụng.',
@@ -2012,6 +2023,13 @@ export class TransfersService {
       });
       if (!rejected.count) throw new BadRequestException('Lời đề nghị này đã được xử lý trước đó');
       return { message: 'Đã từ chối lời đề nghị chuyển nhượng nhân sự' };
+    }
+
+    if (Boolean((offer.staff as any)?.is_retired)) {
+      throw new BadRequestException({
+        code: 'STAFF_RETIRED',
+        message: 'Nhân sự này đã giải nghệ và không thể tuyển dụng.',
+      });
     }
 
     const buyerClubId = offer.club_id;

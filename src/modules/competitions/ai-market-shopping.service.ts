@@ -360,6 +360,7 @@ export class AiMarketShoppingService {
 
           const baseCandidateWhere: Prisma.playersWhereInput = {
             world_id: worldId,
+            is_retired: false,
             current_club_id: { not: null, notIn: [club.id] },
             age: { lte: AI_MARKET_SHOPPING_MAX_AGE },
             ovr: { gte: targetNeed.minOvr, lte: targetNeed.maxOvr },

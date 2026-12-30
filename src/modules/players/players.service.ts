@@ -81,7 +81,7 @@ export class PlayersService {
     const p = parseBoundedInt(page, 1, 1, 10_000);
     const l = parseBoundedInt(limit, 20, 1, 100);
     const skip = (p - 1) * l;
-    const where: any = {};
+    const where: any = { is_retired: false };
 
     if (worldId) {
       where.world_id = worldId;
@@ -156,6 +156,7 @@ export class PlayersService {
           market_value: p.market_value,
           squad_type: p.squad_type,
           squad_number: p.squad_number,
+          is_retired: Boolean((p as any).is_retired),
           photo_url: p.photo_url,
           is_on_loan: isOnLoan,
           parent_club: activeLoan?.clubs_player_contracts_parent_club_idToclubs ? {

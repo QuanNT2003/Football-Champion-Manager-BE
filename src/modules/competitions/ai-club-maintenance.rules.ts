@@ -326,10 +326,12 @@ export function shouldStaffRetire(age: number, random: () => number = Math.rando
 }
 
 export function isPlayerRetired(player: {
+  is_retired?: boolean | null;
   age?: number | null;
   hasRetiredContract?: boolean;
   player_contracts?: Array<{ status?: string | null }>;
 }): boolean {
+  if (player.is_retired) return true;
   if (player.hasRetiredContract) return true;
   if (Array.isArray(player.player_contracts) && player.player_contracts.some((c) => c.status === 'RETIRED')) {
     return true;
@@ -338,10 +340,12 @@ export function isPlayerRetired(player: {
 }
 
 export function isStaffRetired(staff: {
+  is_retired?: boolean | null;
   age?: number | null;
   hasRetiredContract?: boolean;
   staff_contracts?: Array<{ status?: string | null }>;
 }): boolean {
+  if (staff.is_retired) return true;
   if (staff.hasRetiredContract) return true;
   if (Array.isArray(staff.staff_contracts) && staff.staff_contracts.some((c) => c.status === 'RETIRED')) {
     return true;

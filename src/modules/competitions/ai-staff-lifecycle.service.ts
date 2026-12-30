@@ -1166,6 +1166,7 @@ export class AiStaffLifecycleService {
         ? this.prisma.staff.findMany({
             where: {
               world_id: worldId,
+              is_retired: false,
               staff_type: staffType,
               age: { lt: STAFF_RETIREMENT_MIN_AGE },
               staff_contracts: { none: { status: { in: ['ACTIVE', 'RETIRED'] } } },
@@ -1284,6 +1285,7 @@ export class AiStaffLifecycleService {
                 season_day: true,
                 staff: {
                   select: {
+                    is_retired: true,
                     age: true,
                     staff_contracts: {
                       where: { status: { in: ['ACTIVE', 'RETIRED'] } },
@@ -1325,7 +1327,8 @@ export class AiStaffLifecycleService {
           const isStaleFreeAgentOffer =
             offer.current_club_id == null &&
             targetStaff != null &&
-            ((typeof targetStaff.age === 'number' && targetStaff.age >= STAFF_RETIREMENT_MIN_AGE) ||
+            (Boolean(targetStaff.is_retired) ||
+              (typeof targetStaff.age === 'number' && targetStaff.age >= STAFF_RETIREMENT_MIN_AGE) ||
               (Array.isArray(targetStaff.staff_contracts) && targetStaff.staff_contracts.length > 0));
           if (isStaleFreeAgentOffer) {
             if (offer.id != null) stalePendingOfferIds.push(offer.id);

@@ -7,6 +7,7 @@ import { AiClubMaintenanceService } from './ai-club-maintenance.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
 import { AiMarketShoppingService } from './ai-market-shopping.service';
+import { RetirementService } from './retirement.service';
 import { AcademyModule } from '../academy/academy.module';
 
 @Module({
@@ -20,6 +21,7 @@ import { AcademyModule } from '../academy/academy.module';
     AiStaffLifecycleService,
     AiPlayerRecruitmentService,
     AiMarketShoppingService,
+    RetirementService,
   ],
   exports: [
     CompetitionsService,
@@ -29,6 +31,7 @@ import { AcademyModule } from '../academy/academy.module';
     AiStaffLifecycleService,
     AiPlayerRecruitmentService,
     AiMarketShoppingService,
+    RetirementService,
   ],
 })
 export class CompetitionsModule {}
