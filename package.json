@@ -37,7 +37,8 @@
     "test:tactics:dominance": "node scripts/calibrate-tactical-dominance.cjs",
     "test:sponsorships": "npm run build && node --test test/sponsorships.test.cjs",
     "test:scouting": "npm run build && node --test test/scouting.test.cjs",
-    "test:transfers": "npm run build && node --test test/free-agent-transfers.test.cjs"
+    "test:transfers": "npm run build && node --test test/free-agent-transfers.test.cjs",
+    "test:logger": "npm run build && node --test test/module-file-logger.test.cjs"
   },
   "dependencies": {
     "@nestjs/common": "^10.4.15",
