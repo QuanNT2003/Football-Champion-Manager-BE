@@ -35,6 +35,7 @@ import {
   generateAiSeniorPlayerData,
   generateAiStaffData,
   generateAiYouthPlayerData,
+  getAiProfileConfig,
   getAiRequiredStaffRoles,
   getAiTierConfig,
   normalizeAiClubProfile,
@@ -47,6 +48,8 @@ import {
   planAiFinancialDistressListings,
   planEliteEndOfSeasonSellOff,
   planEndOfSeasonAttributeDecline,
+  planSellingClubProfitListings,
+  SellingClubProfitCandidate,
   POOR_SEASON_MIN_APPEARANCES,
   POOR_SEASON_RATING_THRESHOLD,
   PositionLookup,
@@ -1258,41 +1261,42 @@ export class AiClubMaintenanceService {
       const distressDelistPlayerIds: bigint[] = [];
       const eliteBudgetGrantsToPersist: Array<{ clubId: bigint; accountId: bigint; amount: number }> = [];
 
-      // Preload completed-season stats & active loan flags for ELITE AI clubs in this batch (for end-of-season sell-off)
+      // Preload completed-season stats & active loan flags for ELITE and SELLING_CLUB AI clubs in this batch
       const eliteBatchClubIds = clubBatch
         .filter((c) => normalizeAiClubProfile((c as any).ai_profile) === 'ELITE')
         .map((c) => c.id);
+      const listingProtectedBatchClubIds = clubBatch
+        .filter((c) => getAiProfileConfig((c as any).ai_profile).preserveListingsOnDistressRefresh)
+        .map((c) => c.id);
       const elitePlayerStatsMap = new Map<bigint, { appearances: number; averageRating: number }>();
       const eliteActiveLoanPlayerIds = new Set<bigint>();
-      if (eliteBatchClubIds.length > 0) {
-        if (completedSeason && typeof this.prisma.player_statistics?.findMany === 'function') {
-          const statRows = await this.prisma.player_statistics.findMany({
-            where: { club_id: { in: eliteBatchClubIds }, season_id: completedSeason.id },
-            select: { player_id: true, appearances: true, average_rating: true },
-          });
-          const agg = new Map<bigint, { apps: number; weightedRating: number }>();
-          for (const row of statRows) {
-            const apps = Number(row.appearances || 0);
-            const rating = Number(row.average_rating || 0);
-            const cur = agg.get(row.player_id) || { apps: 0, weightedRating: 0 };
-            cur.apps += apps;
-            if (apps > 0 && rating > 0) cur.weightedRating += rating * apps;
-            agg.set(row.player_id, cur);
-          }
-          for (const [pid, v] of agg.entries()) {
-            elitePlayerStatsMap.set(pid, {
-              appearances: v.apps,
-              averageRating: v.apps > 0 ? v.weightedRating / v.apps : 0,
-            });
-          }
+      if (eliteBatchClubIds.length > 0 && completedSeason && typeof this.prisma.player_statistics?.findMany === 'function') {
+        const statRows = await this.prisma.player_statistics.findMany({
+          where: { club_id: { in: eliteBatchClubIds }, season_id: completedSeason.id },
+          select: { player_id: true, appearances: true, average_rating: true },
+        });
+        const agg = new Map<bigint, { apps: number; weightedRating: number }>();
+        for (const row of statRows) {
+          const apps = Number(row.appearances || 0);
+          const rating = Number(row.average_rating || 0);
+          const cur = agg.get(row.player_id) || { apps: 0, weightedRating: 0 };
+          cur.apps += apps;
+          if (apps > 0 && rating > 0) cur.weightedRating += rating * apps;
+          agg.set(row.player_id, cur);
         }
-        if (typeof this.prisma.player_contracts?.findMany === 'function') {
-          const loanRows = await this.prisma.player_contracts.findMany({
-            where: { club_id: { in: eliteBatchClubIds }, status: 'ACTIVE', is_loan_contract: true },
-            select: { player_id: true },
+        for (const [pid, v] of agg.entries()) {
+          elitePlayerStatsMap.set(pid, {
+            appearances: v.apps,
+            averageRating: v.apps > 0 ? v.weightedRating / v.apps : 0,
           });
-          for (const row of loanRows) eliteActiveLoanPlayerIds.add(row.player_id);
         }
+      }
+      if (listingProtectedBatchClubIds.length > 0 && typeof this.prisma.player_contracts?.findMany === 'function') {
+        const loanRows = await this.prisma.player_contracts.findMany({
+          where: { club_id: { in: listingProtectedBatchClubIds }, status: 'ACTIVE', is_loan_contract: true },
+          select: { player_id: true },
+        });
+        for (const row of loanRows) eliteActiveLoanPlayerIds.add(row.player_id);
       }
 
       for (const club of clubBatch) {
@@ -1570,6 +1574,38 @@ export class AiClubMaintenanceService {
             }
             const sellOffDecisions = planEliteEndOfSeasonSellOff(sellOffCandidates);
             for (const decision of sellOffDecisions) {
+              eliteSellOffIds.add(decision.playerId);
+              if (!listedIdsForClub.has(decision.playerId)) {
+                distressListingsToPersist.push({
+                  playerId: decision.playerId,
+                  askingPrice: decision.askingPrice,
+                });
+                listedIdsForClub.add(decision.playerId);
+                summary.aiEliteSellOffListedCount++;
+              }
+            }
+          }
+
+          // SELLING_CLUB proactive end-of-season profit-taking listings (age 21-25 peak assets at 115-130% value)
+          if (aiProfile === 'SELLING_CLUB') {
+            const profitCandidates: SellingClubProfitCandidate[] = [];
+            for (const p of roster) {
+              if (releasedSet.has(p.id) || promotedSet.has(p.id)) continue;
+              const meta = distressMetaByPlayer.get(p.id);
+              profitCandidates.push({
+                id: p.id,
+                age: p.age,
+                ovr: p.ovr,
+                potential: p.potential,
+                marketValue: meta?.marketValue ?? 0,
+                squadType: p.squadType,
+                isGoalkeeper: p.isGoalkeeper,
+                isOnActiveLoan: eliteActiveLoanPlayerIds.has(p.id),
+                isTransferListed: meta?.isTransferListed ?? false,
+              });
+            }
+            const profitDecisions = planSellingClubProfitListings(profitCandidates, tier);
+            for (const decision of profitDecisions) {
               eliteSellOffIds.add(decision.playerId);
               if (!listedIdsForClub.has(decision.playerId)) {
                 distressListingsToPersist.push({
@@ -2149,8 +2185,11 @@ export class AiClubMaintenanceService {
           result.distressClubsCount++;
           toList.push(...plan.toList);
         }
-        // Không gỡ nhầm danh sách thanh lý cuối mùa của CLB Elite AI ở kỳ quét distress giữa mùa
-        if (plan.toDelistIds.length > 0 && normalizeAiClubProfile((club as any).ai_profile) !== 'ELITE') {
+        // Không gỡ nhầm danh sách thanh lý / rao bán chốt lời của CLB ELITE hoặc SELLING_CLUB ở kỳ quét distress giữa mùa
+        if (
+          plan.toDelistIds.length > 0 &&
+          !getAiProfileConfig((club as any).ai_profile).preserveListingsOnDistressRefresh
+        ) {
           toDelist.push(...plan.toDelistIds);
         }
       }

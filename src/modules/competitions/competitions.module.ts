@@ -11,9 +11,10 @@ import { AiDailyTrainingService } from './ai-daily-training.service';
 import { RetirementService } from './retirement.service';
 import { AcademyModule } from '../academy/academy.module';
 import { TrainingModule } from '../training/training.module';
+import { TransfersModule } from '../transfers/transfers.module';
 
 @Module({
-  imports: [AcademyModule, TrainingModule],
+  imports: [AcademyModule, TrainingModule, TransfersModule],
   controllers: [CompetitionsController],
   providers: [
     CompetitionsService,

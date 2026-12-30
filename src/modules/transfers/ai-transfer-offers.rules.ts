@@ -3,6 +3,7 @@ import {
   AI_MIN_FIRST_TEAM_SIZE,
   AI_MIN_YOUTH_GK,
   AI_MIN_YOUTH_SIZE,
+  getAiProfileConfig,
 } from '../competitions/ai-club-maintenance.rules';
 import { isYouthSquadType } from '../players/squad-limits';
 
@@ -46,11 +47,13 @@ export interface AiTransferOfferAssessmentInput {
   mentality?: AiPlayerMentalityInput | null;
   isForeignMove?: boolean;
   squadDepth?: AiSquadDepthInput | null;
+  aiProfile?: string | null;
 }
 
 export type AiTransferOfferReason =
   | 'OFFER_MEETS_MINIMUM'
   | 'OFFER_MEETS_ASKING_PRICE'
+  | 'SELLING_CLUB_PROFIT_TARGET'
   | 'OFFER_BELOW_MINIMUM'
   | 'LOAN_LISTED_ACCEPTED'
   | 'LOAN_FOR_DEVELOPMENT'
@@ -249,6 +252,22 @@ export function assessAiTransferOffer(input: AiTransferOfferAssessmentInput): Ai
       minimumRatio,
       mentalityAdjustment,
     };
+  }
+
+  // SELLING_CLUB profile: willing to sell even KEY_PLAYER starters when offer hits profit threshold (>= 115% market value)
+  const profitRatio = getAiProfileConfig(input.aiProfile).sellingClubProfitAcceptRatio;
+  if (profitRatio != null && profitRatio > 0) {
+    const profitTarget = Math.round(referenceValue * profitRatio);
+    if (offerAmount >= profitTarget) {
+      return {
+        accept: true,
+        reason: 'SELLING_CLUB_PROFIT_TARGET',
+        referenceValue,
+        minimumAmount: profitTarget,
+        minimumRatio: profitRatio,
+        mentalityAdjustment,
+      };
+    }
   }
 
   const minimumAmount = Math.max(askingPrice, referenceValue * minimumRatio);

@@ -14,10 +14,9 @@ import {
   classifyPositionCategory,
   computeContractEndDate,
   ELITE_AI_MAX_YOUTH_AGE,
-  ELITE_AI_MIN_YOUTH_POTENTIAL,
   generateAiSeniorPlayerData,
   generateAiYouthPlayerData,
-  normalizeAiClubProfile,
+  getAiProfileConfig,
   normalizeClubTier,
   pickBalancedPosition,
   pickStaggeredPlayerRenewalSeasons,
@@ -862,111 +861,108 @@ export class AiPlayerRecruitmentService {
           });
         }
 
-        // Elite AI post-window fallback: guarantee at least 1 high-potential youth signing/prospect per season
-        if (normalizeAiClubProfile((club as any).ai_profile) === 'ELITE') {
-          const remainingYouthCount = youth.length - plan.promoteYouthIds.length;
-          if (remainingYouthCount < 21 && typeof this.prisma.players?.create === 'function') {
-            const hasSeasonYouthTransfer =
-              typeof this.prisma.transfers?.findFirst === 'function'
-                ? Boolean(
-                    await this.prisma.transfers.findFirst({
-                      where: {
-                        to_club_id: club.id,
-                        season_id: context.seasonId,
-                        players: {
-                          age: { lte: ELITE_AI_MAX_YOUTH_AGE },
-                          potential: { gte: ELITE_AI_MIN_YOUTH_POTENTIAL },
-                        },
-                      },
-                      select: { id: true },
-                    }),
-                  )
-                : false;
-            const hasSeasonSignedProspect =
-              !hasSeasonYouthTransfer && typeof this.prisma.player_contracts?.findFirst === 'function'
-                ? Boolean(
-                    await this.prisma.player_contracts.findFirst({
-                      where: {
-                        club_id: club.id,
-                        status: 'ACTIVE',
-                        start_season_id: BigInt(context.seasonNumber),
-                        players: {
-                          age: { lte: ELITE_AI_MAX_YOUTH_AGE },
-                          potential: { gte: ELITE_AI_MIN_YOUTH_POTENTIAL },
-                        },
-                      },
-                      select: { id: true },
-                    }),
-                  )
-                : false;
-            if (!hasSeasonYouthTransfer && !hasSeasonSignedProspect) {
-              const youthPos = pickBalancedPosition(positionList, false, catCounts, random);
-              const youthSpec = generateAiYouthPlayerData(
-                tier,
-                8,
-                club.country_id,
-                context.seasonNumber,
-                youthPos,
-                playStyles as PlayStyle[],
-                random,
-              );
-              youthSpec.potential = Math.max(youthSpec.potential, ELITE_AI_MIN_YOUTH_POTENTIAL);
-              const youthTactics = playerTacticsForCreate(
-                youthSpec.tactics,
-                playStyles as PlayStyle[],
-                youthSpec.positionCode,
-              );
-              const youthContractStart = context.referenceDate ?? new Date();
-              const youthSeasonDays = context.totalDays || 36;
-              await this.prisma.players.create({
-                data: {
-                  world_id: worldId,
-                  nationality_id: youthSpec.nationalityId,
-                  first_name: youthSpec.firstName,
-                  last_name: youthSpec.lastName,
-                  age: youthSpec.age,
-                  ovr: youthSpec.ovr,
-                  potential: youthSpec.potential,
-                  reputation: youthSpec.reputation,
-                  current_club_id: club.id,
-                  trained_club_id: club.id,
-                  squad_type: 'YOUTH_U21',
-                  squad_number: allocateNextSquadNumber(new Set<number>()),
-                  birth_season: youthSpec.birthSeason,
-                  birth_season_day: youthSpec.birthSeasonDay,
-                  preferred_foot: youthSpec.preferredFoot,
-                  height: youthSpec.height,
-                  weight: youthSpec.weight,
-                  photo_url: youthSpec.photoUrl,
-                  market_value: youthSpec.marketValue,
-                  player_attributes: { create: youthSpec.attributes },
-                  player_mentality: { create: youthSpec.mentality },
-                  player_tactics: { create: youthTactics },
-                  player_positions: {
-                    create: { position_id: youthSpec.primaryPositionId, ability: 100, is_preferred: true },
-                  },
-                  player_status: {
-                    create: { fitness: 100, condition: 100, morale: 75 },
-                  },
-                  player_contracts: {
-                    create: {
-                      club_id: club.id,
-                      start_season_id: BigInt(context.seasonNumber),
-                      start_season_day: context.seasonDay,
-                      end_season_id: BigInt(context.seasonNumber + 2),
-                      end_season_day: youthSeasonDays,
-                      start_date: youthContractStart,
-                      end_date: computeContractEndDate(youthContractStart, 3, youthSeasonDays),
-                      salary: youthSpec.weeklyWage,
-                      salary_currency_id: currencyId,
-                      squad_role: 'ACADEMY',
-                      status: 'ACTIVE',
-                      is_loan_contract: false,
+        // Post-window youth prospect fallback for ELITE (quota 1, pot>=78) & SELLING_CLUB (quota 2, pot>=75)
+        const clubProfileCfg = getAiProfileConfig((club as any).ai_profile);
+        if (clubProfileCfg.seasonalYouthQuota > 0 && typeof this.prisma.players?.create === 'function') {
+          let remainingYouthCount = youth.length - plan.promoteYouthIds.length;
+          const minPot = clubProfileCfg.minYouthPotential;
+          const transferCount =
+            typeof this.prisma.transfers?.count === 'function'
+              ? await this.prisma.transfers.count({
+                  where: {
+                    to_club_id: club.id,
+                    season_id: context.seasonId,
+                    players: {
+                      age: { lte: ELITE_AI_MAX_YOUTH_AGE },
+                      potential: { gte: minPot },
                     },
                   },
+                })
+              : 0;
+          const signedProspectCount =
+            typeof this.prisma.player_contracts?.count === 'function'
+              ? await this.prisma.player_contracts.count({
+                  where: {
+                    club_id: club.id,
+                    status: 'ACTIVE',
+                    start_season_id: BigInt(context.seasonNumber),
+                    players: {
+                      age: { lte: ELITE_AI_MAX_YOUTH_AGE },
+                      potential: { gte: minPot },
+                    },
+                  },
+                })
+              : 0;
+          const alreadyAcquired = Math.max(transferCount, signedProspectCount);
+          const neededProspects = Math.max(0, clubProfileCfg.seasonalYouthQuota - alreadyAcquired);
+          for (let q = 0; q < neededProspects && remainingYouthCount < 21; q++) {
+            const youthPos = pickBalancedPosition(positionList, false, catCounts, random);
+            const youthSpec = generateAiYouthPlayerData(
+              tier,
+              8,
+              club.country_id,
+              context.seasonNumber,
+              youthPos,
+              playStyles as PlayStyle[],
+              random,
+            );
+            youthSpec.potential = Math.max(youthSpec.potential, minPot);
+            const youthTactics = playerTacticsForCreate(
+              youthSpec.tactics,
+              playStyles as PlayStyle[],
+              youthSpec.positionCode,
+            );
+            const youthContractStart = context.referenceDate ?? new Date();
+            const youthSeasonDays = context.totalDays || 36;
+            await this.prisma.players.create({
+              data: {
+                world_id: worldId,
+                nationality_id: youthSpec.nationalityId,
+                first_name: youthSpec.firstName,
+                last_name: youthSpec.lastName,
+                age: youthSpec.age,
+                ovr: youthSpec.ovr,
+                potential: youthSpec.potential,
+                reputation: youthSpec.reputation,
+                current_club_id: club.id,
+                trained_club_id: club.id,
+                squad_type: 'YOUTH_U21',
+                squad_number: allocateNextSquadNumber(new Set<number>()),
+                birth_season: youthSpec.birthSeason,
+                birth_season_day: youthSpec.birthSeasonDay,
+                preferred_foot: youthSpec.preferredFoot,
+                height: youthSpec.height,
+                weight: youthSpec.weight,
+                photo_url: youthSpec.photoUrl,
+                market_value: youthSpec.marketValue,
+                player_attributes: { create: youthSpec.attributes },
+                player_mentality: { create: youthSpec.mentality },
+                player_tactics: { create: youthTactics },
+                player_positions: {
+                  create: { position_id: youthSpec.primaryPositionId, ability: 100, is_preferred: true },
                 },
-              });
-            }
+                player_status: {
+                  create: { fitness: 100, condition: 100, morale: 75 },
+                },
+                player_contracts: {
+                  create: {
+                    club_id: club.id,
+                    start_season_id: BigInt(context.seasonNumber),
+                    start_season_day: context.seasonDay,
+                    end_season_id: BigInt(context.seasonNumber + 2),
+                    end_season_day: youthSeasonDays,
+                    start_date: youthContractStart,
+                    end_date: computeContractEndDate(youthContractStart, 3, youthSeasonDays),
+                    salary: youthSpec.weeklyWage,
+                    salary_currency_id: currencyId,
+                    squad_role: 'ACADEMY',
+                    status: 'ACTIVE',
+                    is_loan_contract: false,
+                  },
+                },
+              },
+            });
+            remainingYouthCount++;
           }
         }
       }

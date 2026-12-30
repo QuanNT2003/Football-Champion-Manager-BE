@@ -1,17 +1,20 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { Prisma, staff_contracts_role, staff_contracts_squad_type } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { GAME_TIME_ZONE } from '@/common/match-schedule';
 import { calculateStaffWageValuation, evaluateStaffWageFromDb } from '@/common/wage-valuation';
 import { parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
+import { TransfersService } from '../transfers/transfers.service';
 import {
   AI_ALL_MANAGED_STAFF_ROLES,
   AI_BASELINE_STAFF_ROLES,
   AI_ELITE_MANAGED_STAFF_ROLES,
+  AI_SELLING_CLUB_MANAGED_STAFF_ROLES,
   computeContractEndDate,
   generateAiStaffData,
   getAiRequiredStaffRoles,
+  getAiTierConfig,
   normalizeAiClubProfile,
   normalizeClubTier,
   pickStaggeredStaffRenewalSeasons,
@@ -22,18 +25,23 @@ import {
   AI_STAFF_MAINTENANCE_CRON,
   AI_STAFF_MAX_REJECTIONS_BEFORE_FALLBACK,
   AiCoachSackingReason,
+  assessIncomingAiStaffPoachOffer,
   buildAiStaffOfferTerms,
   buildExpectedRankMap,
   computeConsecutiveLeagueLosses,
   computeConsecutiveLeagueWinless,
   ELITE_AI_SACK_OUTSIDE_TOP_RANK,
+  EmployedStaffPoachCandidate,
   evaluateDailyCrisisSacking,
   evaluateEliteDailySacking,
   evaluateEndOfSeasonSacking,
+  evaluateEndOfSeasonSpecialistSackings,
   evaluateMidseasonSacking,
   FreeAgentCoachCandidate,
   isCoachInGracePeriod,
+  selectEmployedStaffForPoaching,
   selectFreeAgentCoachForOffer,
+  shouldClearOutAssistantWithHeadCoach,
   shouldPromoteYouthCoachToHead,
 } from './ai-staff-lifecycle.rules';
 
@@ -81,7 +89,10 @@ export class AiStaffLifecycleService {
   private running = false;
   private readonly runningWorlds = new Set<string>();
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly transfersService?: TransfersService,
+  ) {}
 
   private chunkArray<T>(items: T[], size: number): T[][] {
     const chunks: T[][] = [];
@@ -266,10 +277,14 @@ export class AiStaffLifecycleService {
         }
       }
 
-      // 3. Daily Unified AI Staff Coverage Check (Option 2: via `staff_offers` on Free Agent market)
+      // 2.5. Evaluate incoming poaching `staff_offers` addressed to unowned AI clubs (NEVER touches user-owned clubs)
+      await this.processIncomingAiStaffOffers(worldId, season.season_number);
+
+      // 3. Daily Unified AI Staff Coverage Check (Free Agent first, then poaching employed staff incl. user clubs)
       const coverage = await this.ensureAiClubsStaffCoverage(
         worldId,
         {
+          seasonId: season.id,
           seasonNumber: season.season_number,
           seasonDay,
           totalDays: seasonDays,
@@ -902,6 +917,31 @@ export class AiStaffLifecycleService {
       });
     }
 
+    // 1.5. Backroom Clearout: 65% chance the club's active ASSISTANT_COACH departs alongside the sacked HEAD_COACH
+    if (typeof this.prisma.staff_contracts?.findMany === 'function') {
+      const assistantContracts = await this.prisma.staff_contracts.findMany({
+        where: { club_id: { in: sackedClubIds }, role: 'ASSISTANT_COACH', status: 'ACTIVE' },
+        select: { id: true, club_id: true, staff_id: true },
+      });
+      const clearoutIds: bigint[] = [];
+      for (const ac of assistantContracts) {
+        if (shouldClearOutAssistantWithHeadCoach(random)) {
+          clearoutIds.push(ac.id);
+        }
+      }
+      for (const chunk of this.chunkArray(clearoutIds, SQL_CHUNK_SIZE)) {
+        await this.prisma.staff_contracts.updateMany({
+          where: { id: { in: chunk }, status: 'ACTIVE' },
+          data: {
+            status: 'TERMINATED',
+            end_date: now,
+            departure_season_number: season.season_number,
+            departure_season_day: season.current_day,
+          },
+        });
+      }
+    }
+
     // 2. Safely clear stale FIRST_TEAM club_tactics without cascading historical match_lineups
     await this.clearClubTacticsSafely(sackedClubIds, 'FIRST_TEAM');
 
@@ -1059,6 +1099,7 @@ export class AiStaffLifecycleService {
   async ensureAiClubsStaffCoverage(
     worldId: bigint,
     context: {
+      seasonId?: bigint;
       seasonNumber: number;
       seasonDay: number;
       totalDays: number;
@@ -1088,14 +1129,16 @@ export class AiStaffLifecycleService {
 
     const countryFilterId = parseOptionalPositiveBigInt(options?.countryId, 'ID quốc gia') ?? null;
     const eliteManagedRoleNames = AI_ELITE_MANAGED_STAFF_ROLES.map((r) => r.role);
+    const sellingManagedRoleNames = AI_SELLING_CLUB_MANAGED_STAFF_ROLES.map((r) => r.role);
     const allManagedRoleNames = AI_ALL_MANAGED_STAFF_ROLES.map((r) => r.role);
     const baselineRoleNames = AI_BASELINE_STAFF_ROLES.map((r) => r.role);
 
     // 1. Fast discovery of ONLY unowned clubs missing at least 1 required role
-    //    (ELITE: all 12 roles; Tier 1-2: 8 roles; Tier 3-4: 7 roles)
+    //    (ELITE: 12 roles; SELLING_CLUB: 10 roles; STANDARD Tier 1-2: 8 roles; Tier 3-4: 7 roles)
     let vacantClubIds: bigint[] = [];
     if (typeof (this.prisma as any).$queryRaw === 'function') {
       const eliteRoleListSql = Prisma.join(eliteManagedRoleNames.map((r) => Prisma.sql`${r}`));
+      const sellingRoleListSql = Prisma.join(sellingManagedRoleNames.map((r) => Prisma.sql`${r}`));
       const allRoleListSql = Prisma.join(allManagedRoleNames.map((r) => Prisma.sql`${r}`));
       const baselineRoleListSql = Prisma.join(baselineRoleNames.map((r) => Prisma.sql`${r}`));
       const countryClause = countryFilterId
@@ -1116,6 +1159,7 @@ export class AiStaffLifecycleService {
         HAVING (
           CASE
             WHEN c.ai_profile = 'ELITE' THEN COUNT(DISTINCT sc.role) < ${eliteManagedRoleNames.length}
+            WHEN c.ai_profile = 'SELLING_CLUB' THEN COUNT(DISTINCT CASE WHEN sc.role IN (${sellingRoleListSql}) THEN sc.role ELSE NULL END) < ${sellingManagedRoleNames.length}
             WHEN comp.tier IN (1, 2) THEN COUNT(DISTINCT CASE WHEN sc.role IN (${allRoleListSql}) THEN sc.role ELSE NULL END) < ${allManagedRoleNames.length}
             ELSE COUNT(DISTINCT CASE WHEN sc.role IN (${baselineRoleListSql}) THEN sc.role ELSE NULL END) < ${baselineRoleNames.length}
           END
@@ -1227,19 +1271,91 @@ export class AiStaffLifecycleService {
       return true;
     });
 
-    const vacantClubs: Array<{ id: bigint; country_id: bigint; ai_profile?: string | null; competitions: { tier: number | null } | null }> = [];
+    const vacantClubs: Array<{
+      id: bigint;
+      name?: string;
+      country_id: bigint;
+      reputation?: number;
+      ai_profile?: string | null;
+      competitions: { tier: number | null } | null;
+      financial_accounts?: Array<{ balance_cash: any }>;
+    }> = [];
     for (const chunk of this.chunkArray(vacantClubIds, SQL_CHUNK_SIZE)) {
       const rows = await this.prisma.clubs.findMany({
         where: { id: { in: chunk } },
         select: {
           id: true,
+          name: true,
           country_id: true,
+          reputation: true,
           ai_profile: true,
           competitions: { select: { tier: true } },
+          financial_accounts: { select: { balance_cash: true }, orderBy: { id: 'asc' }, take: 1 },
         },
       });
       vacantClubs.push(...rows);
     }
+
+    // Load employed staff poaching pool (other clubs in the same world — INCLUDING human-owned clubs)
+    const employedPoachPool: EmployedStaffPoachCandidate[] = [];
+    if (
+      typeof this.prisma.staff_offers?.createMany === 'function' &&
+      typeof this.prisma.staff_contracts?.findMany === 'function'
+    ) {
+      const employedContracts = await this.prisma.staff_contracts.findMany({
+        where: {
+          status: 'ACTIVE',
+          clubs: { world_id: worldId },
+          staff: {
+            world_id: worldId,
+            is_retired: false,
+            age: { lt: STAFF_RETIREMENT_MIN_AGE },
+          },
+        },
+        select: {
+          club_id: true,
+          role: true,
+          salary: true,
+          end_season_id: true,
+          clubs: {
+            select: {
+              id: true,
+              name: true,
+              owner_user_id: true,
+              reputation: true,
+              competitions: { select: { tier: true } },
+            },
+          },
+          staff: { select: staffPoolSelect },
+        },
+        orderBy: [{ staff: { ovr: 'desc' } }, { id: 'asc' }],
+        take: 1500,
+      });
+      for (const ec of employedContracts as any[]) {
+        if (!ec.staff || !ec.clubs) continue;
+        employedPoachPool.push({
+          id: ec.staff.id,
+          age: ec.staff.age,
+          ovr: ec.staff.ovr,
+          potential: ec.staff.potential || ec.staff.ovr,
+          reputation: ec.staff.reputation || 1000,
+          nationalityId: ec.staff.nationality_id,
+          staffType: ec.staff.staff_type ?? 'COACH',
+          coachingLicense: ec.staff.coaching_license ?? null,
+          tacticalStyle: ec.staff.tactical_style ?? null,
+          attributes: ec.staff.staff_attributes ?? null,
+          currentClubId: ec.club_id,
+          currentClubName: ec.clubs.name || 'CLB',
+          currentClubOwnerUserId: ec.clubs.owner_user_id ?? null,
+          currentClubTier: normalizeClubTier(ec.clubs.competitions?.tier),
+          currentClubReputation: Number(ec.clubs.reputation ?? 1000),
+          currentRole: ec.role,
+          currentSalary: Number(ec.salary || 0),
+          remainingSeasons: Math.max(1, Number(ec.end_season_id || context.seasonNumber) - context.seasonNumber + 1),
+        });
+      }
+    }
+    const userPoachNewsToCreate: Prisma.club_newsCreateManyInput[] = [];
 
     const currencyId = currency?.id ?? 1n;
     const formationIds = formations.map((f) => f.id);
@@ -1259,6 +1375,7 @@ export class AiStaffLifecycleService {
     // Load active baseline contracts, current pending/rejected offers, and recently sacked coaches for these vacant clubs
     const activeRolesByClub = new Map<bigint, Set<staff_contracts_role>>();
     const pendingRolesByClub = new Map<bigint, Set<staff_contracts_role>>();
+    const committedPoachFeeByClub = new Map<bigint, number>();
     const rejectedCountByClubRole = new Map<string, number>();
     const lastDepartureDayByClubRole = new Map<string, number>();
     const stalePendingOfferIds: bigint[] = [];
@@ -1274,7 +1391,7 @@ export class AiStaffLifecycleService {
     for (const chunk of this.chunkArray(vacantClubIds, SQL_CHUNK_SIZE)) {
       const [activeContracts, terminatedThisSeason, clubOffers] = await Promise.all([
         this.prisma.staff_contracts.findMany({
-          where: { club_id: { in: chunk }, status: 'ACTIVE', role: { in: allManagedRoleNames } },
+          where: { club_id: { in: chunk }, status: 'ACTIVE', role: { in: eliteManagedRoleNames } },
           select: { club_id: true, role: true },
         }),
         this.prisma.staff_contracts.findMany({
@@ -1313,6 +1430,7 @@ export class AiStaffLifecycleService {
                 staff_id: true,
                 current_club_id: true,
                 role_offered: true,
+                compensation_fee: true,
                 status: true,
                 season_number: true,
                 season_day: true,
@@ -1373,6 +1491,13 @@ export class AiStaffLifecycleService {
           const set = pendingRolesByClub.get(offer.club_id) || new Set<staff_contracts_role>();
           set.add(offer.role_offered);
           pendingRolesByClub.set(offer.club_id, set);
+          const pendingFee = Math.max(0, Number(offer.compensation_fee || 0));
+          if (pendingFee > 0) {
+            committedPoachFeeByClub.set(
+              offer.club_id,
+              (committedPoachFeeByClub.get(offer.club_id) || 0) + pendingFee,
+            );
+          }
           bidCountByStaffId.set(offer.staff_id, (bidCountByStaffId.get(offer.staff_id) || 0) + 1);
           const ex = excludedByClub.get(offer.club_id) || new Set<bigint>();
           ex.add(offer.staff_id);
@@ -1484,22 +1609,86 @@ export class AiStaffLifecycleService {
           clubExcluded.add(candidate.id);
           bidCountByStaffId.set(candidate.id, (bidCountByStaffId.get(candidate.id) || 0) + 1);
         } else {
-          // Pool exhausted or repeated rejections -> generate fresh replacement coach directly
-          const spec = generateAiStaffData(
-            tier,
-            roleSpec.role,
-            club.country_id,
-            context.seasonNumber,
-            formationIds,
-            random,
+          // Try poaching an employed staff member from a lower-tier/reputation club (including user clubs)
+          const clubBalance = Number(club.financial_accounts?.[0]?.balance_cash ?? 0);
+          const clubMinReserve = getAiTierConfig(tier).minCashReserve;
+          const alreadyCommittedPoachFee = committedPoachFeeByClub.get(club.id) || 0;
+          const poachSpendableBudget = Math.max(
+            0,
+            Math.floor((clubBalance - clubMinReserve) * 0.4) - alreadyCommittedPoachFee,
           );
-          fallbackGenerateTasks.push({
-            clubId: club.id,
-            role: roleSpec.role,
-            squadType: roleSpec.squadType,
-            durationSeasons: pickStaggeredStaffRenewalSeasons(spec.age, random),
-            spec,
-          });
+          const poachPick =
+            canSendOffers &&
+            rejections < AI_STAFF_MAX_REJECTIONS_BEFORE_FALLBACK &&
+            poachSpendableBudget >= 200_000
+              ? selectEmployedStaffForPoaching({
+                  pool: employedPoachPool,
+                  buyingClubId: club.id,
+                  buyingClubTier: tier,
+                  buyingClubReputation: Number(club.reputation ?? 1000),
+                  buyingClubCountryId: club.country_id,
+                  role: roleSpec.role,
+                  spendableBudget: poachSpendableBudget,
+                  excludedStaffIds: clubExcluded,
+                  avoidTacticalStyle: avoidStyle,
+                  bidCountByStaffId,
+                })
+              : null;
+
+          if (poachPick) {
+            const { candidate: target, compensationFee } = poachPick;
+            const { proposedWage: baseWage, contractYears } = buildAiStaffOfferTerms(
+              target,
+              tier,
+              roleSpec.role,
+              random,
+            );
+            const proposedWage = Math.max(baseWage, Math.round((target.currentSalary * 1.15) / 50) * 50);
+            offersToCreate.push({
+              staff_id: target.id,
+              club_id: club.id,
+              current_club_id: target.currentClubId,
+              role_offered: roleSpec.role,
+              proposed_wage: proposedWage,
+              contract_years: contractYears,
+              signing_bonus: 0,
+              compensation_fee: compensationFee,
+              status: 'PENDING',
+              season_number: context.seasonNumber,
+              season_day: context.seasonDay,
+            });
+            committedPoachFeeByClub.set(club.id, alreadyCommittedPoachFee + compensationFee);
+            clubExcluded.add(target.id);
+            bidCountByStaffId.set(target.id, (bidCountByStaffId.get(target.id) || 0) + 1);
+
+            if (target.currentClubOwnerUserId !== null) {
+              userPoachNewsToCreate.push({
+                club_id: target.currentClubId,
+                season_id: context.seasonId ?? null,
+                news_type: 'TRANSFER',
+                title: `Lời đề nghị chiêu mộ nhân sự (${roleSpec.role})`,
+                content: `${club.name || 'Một CLB AI'} đã gửi lời đề nghị chiêu mộ nhân sự của bạn với phí đền bù ${compensationFee.toLocaleString('en-US')} CASH. Bạn có thể vào mục Chuyển nhượng nhân sự để đồng ý hoặc từ chối.`,
+                published_at: context.referenceDate || new Date(),
+              });
+            }
+          } else {
+            // Pool exhausted or repeated rejections -> generate fresh replacement coach directly
+            const spec = generateAiStaffData(
+              tier,
+              roleSpec.role,
+              club.country_id,
+              context.seasonNumber,
+              formationIds,
+              random,
+            );
+            fallbackGenerateTasks.push({
+              clubId: club.id,
+              role: roleSpec.role,
+              squadType: roleSpec.squadType,
+              durationSeasons: pickStaggeredStaffRenewalSeasons(spec.age, random),
+              spec,
+            });
+          }
         }
       }
     }
@@ -1508,6 +1697,12 @@ export class AiStaffLifecycleService {
       for (const chunk of this.chunkArray(offersToCreate, SQL_CHUNK_SIZE)) {
         const res = await this.prisma.staff_offers.createMany({ data: chunk });
         summary.offersCreatedCount += res.count;
+      }
+    }
+
+    if (userPoachNewsToCreate.length > 0 && typeof this.prisma.club_news?.createMany === 'function') {
+      for (const chunk of this.chunkArray(userPoachNewsToCreate, SQL_CHUNK_SIZE)) {
+        await this.prisma.club_news.createMany({ data: chunk });
       }
     }
 
@@ -1566,5 +1761,270 @@ export class AiStaffLifecycleService {
     }
 
     return summary;
+  }
+
+  /**
+   * Automatically evaluates incoming poaching `staff_offers` (`current_club_id IS NOT NULL`)
+   * addressed to unowned AI clubs (`owner_user_id IS NULL`).
+   * User-owned clubs are strictly excluded so human managers always decide manually.
+   */
+  async processIncomingAiStaffOffers(
+    worldId: bigint,
+    currentSeasonNumber: number,
+  ): Promise<{ evaluated: number; accepted: number; rejected: number }> {
+    const result = { evaluated: 0, accepted: 0, rejected: 0 };
+    if (typeof this.prisma.staff_offers?.findMany !== 'function') return result;
+
+    const pendingPoachOffers = await this.prisma.staff_offers.findMany({
+      where: {
+        status: 'PENDING',
+        current_club_id: { not: null },
+        clubs_staff_offers_current_club_idToclubs: {
+          world_id: worldId,
+          owner_user_id: null,
+        },
+      },
+      include: {
+        staff: {
+          select: {
+            id: true,
+            ovr: true,
+            staff_contracts: {
+              where: { status: 'ACTIVE' },
+              select: { club_id: true, role: true, salary: true, end_season_id: true },
+              take: 1,
+            },
+          },
+        },
+        clubs_staff_offers_current_club_idToclubs: {
+          select: {
+            id: true,
+            owner_user_id: true,
+            ai_profile: true,
+            competitions: { select: { tier: true } },
+            financial_accounts: { select: { balance_cash: true }, orderBy: { id: 'asc' }, take: 1 },
+          },
+        },
+      },
+      orderBy: [{ compensation_fee: 'desc' }, { id: 'asc' }],
+    });
+
+    for (const offer of pendingPoachOffers as any[]) {
+      const sellerClub = offer.clubs_staff_offers_current_club_idToclubs;
+      if (!sellerClub || sellerClub.owner_user_id !== null || !offer.current_club_id) continue;
+      result.evaluated++;
+
+      const activeContract = offer.staff?.staff_contracts?.find((c: any) => c.club_id === sellerClub.id);
+      const verdict = assessIncomingAiStaffPoachOffer({
+        compensationFee: Number(offer.compensation_fee || 0),
+        currentSalary: Number(activeContract?.salary || 5000),
+        remainingSeasons: Math.max(
+          1,
+          Number(activeContract?.end_season_id || currentSeasonNumber) - currentSeasonNumber + 1,
+        ),
+        staffOvr: Number(offer.staff?.ovr || 55),
+        staffRole: activeContract?.role || offer.role_offered,
+        sellerTier: sellerClub.competitions?.tier,
+        sellerAiProfile: sellerClub.ai_profile,
+        sellerBalanceCash: Number(sellerClub.financial_accounts?.[0]?.balance_cash ?? 0),
+      });
+
+      const decision = verdict.accept ? 'ACCEPTED' : 'REJECTED';
+      try {
+        if (this.transfersService && typeof this.transfersService.respondStaffOffer === 'function') {
+          await this.transfersService.respondStaffOffer(offer.id, sellerClub.id, decision);
+        } else if (typeof this.prisma.staff_offers?.updateMany === 'function') {
+          await this.prisma.staff_offers.updateMany({
+            where: { id: offer.id, status: 'PENDING' },
+            data: { status: decision },
+          });
+        }
+        if (verdict.accept) result.accepted++;
+        else result.rejected++;
+      } catch (err: any) {
+        this.logger.warn(
+          `[AiStaffLifecycle] Lỗi xử lý staff_offer ${offer.id} cho CLB AI ${sellerClub.id}: ${(err as Error)?.message || err}`,
+        );
+        // Prevent permanent PENDING deadlock when offer fails unrecoverable business validation (e.g. insufficient budget, slot occupied, retired/moved)
+        const errStatus = err?.status ?? err?.getStatus?.();
+        if (errStatus === 400 && typeof this.prisma.staff_offers?.updateMany === 'function') {
+          await this.prisma.staff_offers.updateMany({
+            where: { id: offer.id, status: 'PENDING' },
+            data: { status: 'REJECTED' },
+          });
+          result.rejected++;
+        }
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * End-of-season specialist KPI sacking for unowned AI clubs (`owner_user_id IS NULL`):
+   * - Injury KPI (from `injuries` table) -> PHYSIO / PHYSIO_DIRECTOR / FITNESS_COACH
+   * - Youth KPI (from youth `matches` + `youth_dev`) -> HEAD_COACH_YOUTH / ASSISTANT_COACH_YOUTH / YOUTH_DIRECTOR
+   * - Quality Upgrade Turnover -> ELITE (all non-HEAD roles) & SELLING_CLUB (Youth/Scout roles)
+   */
+  async processEndOfSeasonSpecialistSackings(
+    worldId: bigint,
+    completedSeason: { id: bigint; season_number: number; total_days?: number; end_date?: Date | null },
+    countryId?: string,
+  ): Promise<{ clubsChecked: number; contractsTerminated: number }> {
+    const result = { clubsChecked: 0, contractsTerminated: 0 };
+    if (
+      typeof this.prisma.clubs?.findMany !== 'function' ||
+      typeof this.prisma.staff_contracts?.findMany !== 'function'
+    ) {
+      return result;
+    }
+
+    const countryFilterId = parseOptionalPositiveBigInt(countryId, 'ID quốc gia') ?? null;
+    const seasonDays = completedSeason.total_days || 36;
+    const now = completedSeason.end_date ? new Date(completedSeason.end_date) : new Date();
+
+    const aiClubs = await this.prisma.clubs.findMany({
+      where: {
+        world_id: worldId,
+        owner_user_id: null,
+        ...(countryFilterId ? { country_id: countryFilterId } : {}),
+      },
+      select: {
+        id: true,
+        ai_profile: true,
+        competitions: { select: { tier: true } },
+      },
+      orderBy: { id: 'asc' },
+    });
+    if (aiClubs.length === 0) return result;
+    result.clubsChecked = aiClubs.length;
+
+    for (const clubBatch of this.chunkArray(aiClubs, SQL_CHUNK_SIZE)) {
+      const batchIds = clubBatch.map((c) => c.id);
+
+      const [contracts, injuryRows, youthMatches] = await Promise.all([
+        this.prisma.staff_contracts.findMany({
+          where: { club_id: { in: batchIds }, status: 'ACTIVE', role: { not: 'HEAD_COACH' } },
+          select: {
+            id: true,
+            club_id: true,
+            staff_id: true,
+            role: true,
+            start_season_id: true,
+            start_season_day: true,
+            staff: { select: { ovr: true, staff_attributes: true } },
+          },
+        }),
+        typeof this.prisma.injuries?.findMany === 'function'
+          ? this.prisma.injuries.findMany({
+              where: {
+                start_season_id: completedSeason.id,
+                players: { current_club_id: { in: batchIds } },
+              },
+              select: {
+                days_injured: true,
+                players: { select: { current_club_id: true } },
+              },
+            })
+          : Promise.resolve([]),
+        typeof this.prisma.matches?.findMany === 'function'
+          ? this.prisma.matches.findMany({
+              where: {
+                status: { in: ['FINISHED', 'COMPLETED'] },
+                competition_seasons: {
+                  season_id: completedSeason.id,
+                  competitions: { is_youth: true },
+                },
+                OR: [{ home_club_id: { in: batchIds } }, { away_club_id: { in: batchIds } }],
+              },
+              select: { home_club_id: true, away_club_id: true, home_score: true, away_score: true },
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const contractsByClub = new Map<bigint, any[]>();
+      for (const sc of contracts) {
+        const list = contractsByClub.get(sc.club_id) || [];
+        list.push(sc);
+        contractsByClub.set(sc.club_id, list);
+      }
+
+      const injuriesByClub = new Map<bigint, { count: number; days: number }>();
+      for (const inj of injuryRows as any[]) {
+        const cid = inj.players?.current_club_id;
+        if (!cid) continue;
+        const cur = injuriesByClub.get(cid) || { count: 0, days: 0 };
+        cur.count++;
+        cur.days += Math.max(1, Number(inj.days_injured || 0));
+        injuriesByClub.set(cid, cur);
+      }
+
+      const youthStatsByClub = new Map<bigint, { played: number; wins: number }>();
+      const batchSet = new Set(batchIds);
+      for (const m of youthMatches as any[]) {
+        const hs = Number(m.home_score ?? 0);
+        const as = Number(m.away_score ?? 0);
+        if (batchSet.has(m.home_club_id)) {
+          const cur = youthStatsByClub.get(m.home_club_id) || { played: 0, wins: 0 };
+          cur.played++;
+          if (hs > as) cur.wins++;
+          youthStatsByClub.set(m.home_club_id, cur);
+        }
+        if (batchSet.has(m.away_club_id)) {
+          const cur = youthStatsByClub.get(m.away_club_id) || { played: 0, wins: 0 };
+          cur.played++;
+          if (as > hs) cur.wins++;
+          youthStatsByClub.set(m.away_club_id, cur);
+        }
+      }
+
+      const contractIdsToTerminate: bigint[] = [];
+      for (const club of clubBatch) {
+        const clubContracts = contractsByClub.get(club.id) || [];
+        if (clubContracts.length === 0) continue;
+        const inj = injuriesByClub.get(club.id) || { count: 0, days: 0 };
+        const yStat = youthStatsByClub.get(club.id) || { played: 0, wins: 0 };
+        const decisions = evaluateEndOfSeasonSpecialistSackings({
+          clubTier: club.competitions?.tier,
+          aiProfile: (club as any).ai_profile,
+          seasonInjuries: inj.count,
+          seasonInjuryDays: inj.days,
+          youthMatchesPlayed: yStat.played,
+          youthWins: yStat.wins,
+          contracts: clubContracts.map((sc) => ({
+            contractId: sc.id,
+            staffId: sc.staff_id,
+            role: sc.role,
+            ovr: Number(sc.staff?.ovr || 55),
+            tenure: {
+              startSeasonNumber: Number(sc.start_season_id || 1),
+              startSeasonDay: sc.start_season_day ?? 1,
+              currentSeasonNumber: completedSeason.season_number,
+              currentSeasonDay: seasonDays,
+              seasonDays,
+            },
+            attributes: sc.staff?.staff_attributes ?? null,
+          })),
+        });
+        for (const d of decisions) contractIdsToTerminate.push(d.contractId);
+      }
+
+      if (contractIdsToTerminate.length > 0) {
+        for (const chunk of this.chunkArray(contractIdsToTerminate, SQL_CHUNK_SIZE)) {
+          await this.prisma.staff_contracts.updateMany({
+            where: { id: { in: chunk }, status: 'ACTIVE' },
+            data: {
+              status: 'TERMINATED',
+              end_date: now,
+              departure_season_number: completedSeason.season_number,
+              departure_season_day: seasonDays,
+            },
+          });
+        }
+        result.contractsTerminated += contractIdsToTerminate.length;
+      }
+    }
+
+    return result;
   }
 }

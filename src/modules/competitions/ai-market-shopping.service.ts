@@ -10,7 +10,7 @@ import { FIRST_TEAM_SQUAD_LIMIT } from '../players/squad-limits';
 import {
   classifyPositionCategory,
   ELITE_AI_MAX_YOUTH_AGE,
-  ELITE_AI_MIN_YOUTH_POTENTIAL,
+  getAiProfileConfig,
   normalizeAiClubProfile,
   normalizeClubTier,
 } from './ai-club-maintenance.rules';
@@ -266,10 +266,8 @@ export class AiMarketShoppingService {
         const pendingPaidCount = pendingPaidOffers.length;
         const totalPendingCount = clubOffers.filter((o) => o.status === 'PENDING').length;
 
-        const maxPendingOffers =
-          club.aiProfile === 'ELITE'
-            ? ELITE_AI_MARKET_SHOPPING_MAX_PENDING_OFFERS
-            : AI_MARKET_SHOPPING_MAX_PENDING_OFFERS;
+        const profileCfg = getAiProfileConfig(club.aiProfile);
+        const maxPendingOffers = profileCfg.maxPendingOffers;
         if (pendingPaidCount >= maxPendingOffers) continue;
         if (roster.length + totalPendingCount >= FIRST_TEAM_SQUAD_LIMIT) continue;
 
@@ -319,7 +317,7 @@ export class AiMarketShoppingService {
           pendingPositions,
           club.aiProfile,
         );
-        if (needs.length === 0 && club.aiProfile !== 'ELITE') continue;
+        if (needs.length === 0 && profileCfg.seasonalYouthQuota === 0) continue;
 
         const candidateSelect = {
           id: true,
@@ -371,34 +369,44 @@ export class AiMarketShoppingService {
         };
         let source: 'MARKET' | 'SCOUTED' = 'MARKET';
 
-        // Elite AI mandatory seasonal high-potential youth quota (at least 1 youth player age <= 20, potential >= 78 per season)
-        if (club.aiProfile === 'ELITE') {
-          const hasPendingYouthOffer = (clubOffers as any[]).some(
+        // Mandatory seasonal high-potential youth quota (ELITE: 1x pot>=78; SELLING_CLUB: 2x pot>=75)
+        if (profileCfg.seasonalYouthQuota > 0) {
+          const minYouthPotential = profileCfg.minYouthPotential;
+          const pendingYouthOffersCount = (clubOffers as any[]).filter(
             (o) =>
               o.status === 'PENDING' &&
               o.players &&
               Number(o.players.age ?? 99) <= ELITE_AI_MAX_YOUTH_AGE &&
-              Number(o.players.potential ?? 0) >= ELITE_AI_MIN_YOUTH_POTENTIAL,
-          );
-          const hasSeasonYouthTransfer =
-            hasPendingYouthOffer
-              ? true
+              Number(o.players.potential ?? 0) >= minYouthPotential,
+          ).length;
+          const completedYouthTransfersCount =
+            typeof this.prisma.transfers?.count === 'function'
+              ? await this.prisma.transfers.count({
+                  where: {
+                    to_club_id: club.id,
+                    season_id: season.id,
+                    players: {
+                      age: { lte: ELITE_AI_MAX_YOUTH_AGE },
+                      potential: { gte: minYouthPotential },
+                    },
+                  },
+                })
               : typeof this.prisma.transfers?.findFirst === 'function'
-                ? Boolean(
-                    await this.prisma.transfers.findFirst({
-                      where: {
-                        to_club_id: club.id,
-                        season_id: season.id,
-                        players: {
-                          age: { lte: ELITE_AI_MAX_YOUTH_AGE },
-                          potential: { gte: ELITE_AI_MIN_YOUTH_POTENTIAL },
-                        },
+                ? (await this.prisma.transfers.findFirst({
+                    where: {
+                      to_club_id: club.id,
+                      season_id: season.id,
+                      players: {
+                        age: { lte: ELITE_AI_MAX_YOUTH_AGE },
+                        potential: { gte: minYouthPotential },
                       },
-                      select: { id: true },
-                    }),
-                  )
-                : false;
-          if (!hasSeasonYouthTransfer) {
+                    },
+                    select: { id: true },
+                  }))
+                  ? 1
+                  : 0
+                : 0;
+          if (completedYouthTransfersCount + pendingYouthOffersCount < profileCfg.seasonalYouthQuota) {
             const excludedList = Array.from(excludedPlayerIds);
             const youthRows = await this.prisma.players.findMany({
               where: {
@@ -407,7 +415,7 @@ export class AiMarketShoppingService {
                 ...(excludedList.length > 0 ? { id: { notIn: excludedList } } : {}),
                 current_club_id: { not: null, notIn: [club.id] },
                 age: { lte: ELITE_AI_MAX_YOUTH_AGE },
-                potential: { gte: ELITE_AI_MIN_YOUTH_POTENTIAL },
+                potential: { gte: minYouthPotential },
                 OR: [
                   { market_value: { lte: Math.round(effectiveBudget * 1.05) } },
                   {
@@ -433,6 +441,7 @@ export class AiMarketShoppingService {
               effectiveBudget,
               excludedPlayerIds,
               random,
+              minYouthPotential,
             );
             if (youthPick) {
               picked = youthPick;
@@ -465,7 +474,7 @@ export class AiMarketShoppingService {
             world_id: worldId,
             is_retired: false,
             current_club_id: { not: null, notIn: [club.id] },
-            age: { lte: AI_MARKET_SHOPPING_MAX_AGE },
+            age: { lte: Math.min(AI_MARKET_SHOPPING_MAX_AGE, profileCfg.maxShoppingAge) },
             ovr: { gte: targetNeed.minOvr, lte: targetNeed.maxOvr },
             player_contracts: {
               none: {

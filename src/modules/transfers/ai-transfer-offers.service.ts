@@ -121,6 +121,9 @@ export class AiTransferOffersService {
         clubs_transfer_offers_from_club_idToclubs: {
           select: { world_id: true, country_id: true },
         },
+        clubs_transfer_offers_to_club_idToclubs: {
+          select: { ai_profile: true },
+        },
       },
       // Consider stronger bids first when a player has multiple pending offers.
       orderBy: [{ offer_amount: 'desc' }, { created_at: 'asc' }, { id: 'asc' }],
@@ -314,6 +317,7 @@ export class AiTransferOffersService {
         importance,
         mentality,
         isForeignMove,
+        aiProfile: (offer as any).clubs_transfer_offers_to_club_idToclubs?.ai_profile ?? null,
         squadDepth: sellerDepth
           ? {
               ...sellerDepth,

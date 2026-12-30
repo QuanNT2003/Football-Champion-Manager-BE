@@ -6,6 +6,7 @@ import {
   ELITE_AI_MAX_YOUTH_AGE,
   ELITE_AI_MIN_YOUTH_POTENTIAL,
   estimateDistressReferenceValue,
+  getAiProfileConfig,
   getAiTierConfig,
   normalizeAiClubProfile,
   normalizeClubTier,
@@ -77,25 +78,27 @@ export function computeAiSpendableTransferBudget(
   const minReserve = getAiTierConfig(clubTier).minCashReserve;
   const surplus = safeBalance - minReserve;
   if (surplus <= 0) return 0;
-  const spendRatio = normalizeAiClubProfile(aiProfile) === 'ELITE' ? 0.8 : 0.65;
+  const spendRatio = getAiProfileConfig(aiProfile).marketSpendRatio;
   return Math.floor(surplus * spendRatio);
 }
 
 /**
- * Prioritizes financially healthy ELITE AI clubs first, then randomly samples STANDARD AI clubs
- * up to `limit` (or includes all elite clubs up to a generous cap + standard sample).
+ * Prioritizes financially healthy ELITE & SELLING_CLUB AI clubs first, then randomly samples STANDARD AI clubs.
  */
 export function sampleHealthyAiClubsWithPriority<T extends { ai_profile?: string | null }>(
   eligibleClubs: T[],
   limit: number = AI_MARKET_SHOPPING_CLUBS_PER_TICK,
   random: () => number = Math.random,
 ): T[] {
-  const eliteClubs = eligibleClubs.filter((c) => normalizeAiClubProfile(c.ai_profile) === 'ELITE');
-  const standardClubs = eligibleClubs.filter((c) => normalizeAiClubProfile(c.ai_profile) !== 'ELITE');
-  const eliteSample = sampleHealthyAiClubs(eliteClubs, Math.min(eliteClubs.length, Math.max(limit, 10)), random);
-  const remainingSlots = Math.max(0, limit - Math.min(eliteSample.length, Math.floor(limit / 2)));
+  const priorityClubs = eligibleClubs.filter((c) => {
+    const p = normalizeAiClubProfile(c.ai_profile);
+    return p === 'ELITE' || p === 'SELLING_CLUB';
+  });
+  const standardClubs = eligibleClubs.filter((c) => normalizeAiClubProfile(c.ai_profile) === 'STANDARD');
+  const prioritySample = sampleHealthyAiClubs(priorityClubs, Math.min(priorityClubs.length, Math.max(limit, 10)), random);
+  const remainingSlots = Math.max(0, limit - Math.min(prioritySample.length, Math.floor(limit / 2)));
   const standardSample = sampleHealthyAiClubs(standardClubs, remainingSlots, random);
-  return [...eliteSample, ...standardSample];
+  return [...prioritySample, ...standardSample];
 }
 
 /**
@@ -324,8 +327,8 @@ export function buildAiShoppingWageAndYears(
 }
 
 /**
- * Picks the best affordable high-potential youth player (age <= 20, potential >= 78)
- * for an ELITE AI club's mandatory seasonal youth signing quota.
+ * Picks the best affordable high-potential youth player (age <= 20, potential >= minPotential)
+ * for ELITE or SELLING_CLUB mandatory seasonal youth signing quotas.
  */
 export function selectEliteYouthShoppingCandidate(
   candidates: AiShoppingCandidate[],
@@ -333,12 +336,13 @@ export function selectEliteYouthShoppingCandidate(
   spendableBudget: number,
   excludedPlayerIds: ReadonlySet<bigint>,
   random: () => number = Math.random,
+  minPotential: number = ELITE_AI_MIN_YOUTH_POTENTIAL,
 ): { candidate: AiShoppingCandidate; offerAmount: number } | null {
   let best: { candidate: AiShoppingCandidate; offerAmount: number; score: number } | null = null;
   for (const candidate of candidates) {
     if (excludedPlayerIds.has(candidate.id)) continue;
     if (candidate.age > ELITE_AI_MAX_YOUTH_AGE) continue;
-    if (candidate.potential < ELITE_AI_MIN_YOUTH_POTENTIAL) continue;
+    if (candidate.potential < minPotential) continue;
 
     const offerAmount = computeAiShoppingOfferAmount(candidate, spendableBudget, random);
     if (offerAmount == null) continue;

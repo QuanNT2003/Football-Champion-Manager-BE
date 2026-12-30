@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { calculateDynamicOvr } from '../players/players.service';
+import { getAiProfileConfig } from '../competitions/ai-club-maintenance.rules';
 import { ScheduleTrainingDto } from './dto';
 import {
   agePenalty, categoryCoachAttribute, coachTrainingSquad, drillAttributes, DRILL_GAIN_WEIGHTS, FITNESS_PER_DRILL, groupCoaches,
@@ -161,7 +162,7 @@ export class TrainingService {
   async executeTrainingSession(
     clubId: bigint,
     dto: ScheduleTrainingDto,
-    actor: { mode: 'USER'; ownerUserId: bigint } | { mode: 'AI_ELITE' },
+    actor: { mode: 'USER'; ownerUserId: bigint } | { mode: 'AI_AUTOMATED' } | { mode: 'AI_ELITE' },
   ) {
     const squadFilter = this.squadFilter(dto.squadType);
     // Validate here too: direct service callers must obey the same six-slot contract.
@@ -171,6 +172,7 @@ export class TrainingService {
       || [...dto.trainingTypeIds, ...dto.playerIds].some(id => typeof id !== 'string' || !/^[1-9]\d{0,18}$/.test(id))) {
       throw new BadRequestException('Chọn đúng 6 bài tập và ít nhất 1 cầu thủ, không lặp cầu thủ');
     }
+    const isAiAutomated = actor.mode === 'AI_AUTOMATED' || actor.mode === 'AI_ELITE';
     const resolveClub = async (tx: any) => {
       if (actor.mode === 'USER') {
         return this.ownedClub(tx, actor.ownerUserId, clubId);
@@ -180,7 +182,11 @@ export class TrainingService {
         select: { id: true, world_id: true, owner_user_id: true, ai_profile: true },
       });
       if (!found) throw new NotFoundException('Không tìm thấy câu lạc bộ');
-      if (found.owner_user_id !== null || found.ai_profile !== 'ELITE') {
+      const profileCfg = getAiProfileConfig((found as any).ai_profile);
+      if (found.owner_user_id !== null || profileCfg.dailyTrainingMode === 'NONE') {
+        throw new ConflictException('CLB không còn thuộc nhóm AI được tập luyện tự động');
+      }
+      if (actor.mode === 'AI_ELITE' && profileCfg.profile !== 'ELITE') {
         throw new ConflictException('CLB không còn thuộc nhóm Elite AI');
       }
       return found;
@@ -199,7 +205,7 @@ export class TrainingService {
       if (timeline.seasons.status !== 'ACTIVE' || timeline.seasons.world_id !== club.world_id) {
         throw new BadRequestException('Mùa giải hiện tại đã kết thúc');
       }
-      if (actor.mode === 'AI_ELITE') {
+      if (isAiAutomated) {
         const existingToday = await tx.training_sessions.findMany({
           where: { club_id: clubId, season_id: timeline.season_id, season_day: timeline.season_day },
           select: { id: true, plan: true },

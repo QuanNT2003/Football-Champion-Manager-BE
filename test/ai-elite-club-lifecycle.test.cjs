@@ -340,7 +340,7 @@ test('AiDailyTrainingService runs idempotently once per day per squad for ELITE 
   assert.equal(executedCalls[0].clubId, 100n);
   assert.equal(executedCalls[0].dto.squadType, 'FIRST_TEAM');
   assert.deepEqual(executedCalls[0].dto.playerIds, ['1001']);
-  assert.deepEqual(executedCalls[0].actor, { mode: 'AI_ELITE' });
+  assert.deepEqual(executedCalls[0].actor, { mode: 'AI_AUTOMATED' });
 });
 
 test('TrainingService.executeTrainingSession rejects AI_ELITE mode if club was claimed by a user after lock', async () => {
@@ -370,7 +370,7 @@ test('TrainingService.executeTrainingSession rejects AI_ELITE mode if club was c
         { squadType: 'FIRST_TEAM', trainingTypeIds: ['1', '2', '3', '4', '5', '6'], playerIds: ['1001'] },
         { mode: 'AI_ELITE' },
       ),
-    /CLB không còn thuộc nhóm Elite AI/,
+    /CLB không còn thuộc nhóm AI được tập luyện tự động/,
   );
 });
 

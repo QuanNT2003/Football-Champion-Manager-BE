@@ -4076,6 +4076,16 @@ export class CompetitionsService implements OnModuleInit {
         );
         endSeasonExcludedStaffByClub = sackRes.excludedStaffByClub;
         endSeasonAvoidStyleByClub = sackRes.avoidStyleByClub;
+        try {
+          await this.getAiStaffLifecycleService().processEndOfSeasonSpecialistSackings(
+            worldId,
+            completedSeason,
+          );
+        } catch (err) {
+          this.logger.warn(
+            `[SeasonTransition] Lỗi đánh giá sa thải specialist KPI cuối mùa: ${(err as Error)?.message || err}`,
+          );
+        }
         endSeasonCoachSackingResult = {
           clubsSackedCount: sackRes.clubsSackedCount,
           promotedYouthCoachesCount: sackRes.promotedYouthCoachesCount,

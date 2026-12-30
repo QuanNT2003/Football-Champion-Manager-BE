@@ -5,6 +5,7 @@ import { GAME_TIME_ZONE } from '@/common/match-schedule';
 import { parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 import { TRAINING_COST, TRAINING_SLOTS } from '../training/training.rules';
 import { TrainingService } from '../training/training.service';
+import { getAiProfileConfig } from './ai-club-maintenance.rules';
 
 /** Runs daily at 00:45 UTC (after advanceDay 00:00, staff 00:20, transfer offers 00:30, recruitment 00:35). */
 export const AI_ELITE_DAILY_TRAINING_CRON = '0 45 0 * * *';
@@ -15,6 +16,7 @@ export const ELITE_SAFE_TRAINING_FITNESS_YOUTH = 60;
 
 export interface EliteTrainingCandidatePlayer {
   id: bigint;
+  age?: number | null;
   hasAttributes: boolean;
   fitness: number | null;
   isInjured: boolean;
@@ -22,14 +24,19 @@ export interface EliteTrainingCandidatePlayer {
 }
 
 /**
- * Selects eligible players for an ELITE AI club's daily automated training session.
- * Enforces health checks (not injured, not on national duty), attribute presence,
- * minimum training cost (>= 12), and safe fitness reserve threshold per squad type.
+ * Selects eligible players for an automated AI club's daily training session (ELITE or SELLING_CLUB).
+ * - Enforces health checks (not injured, not on national duty), attribute presence,
+ *   minimum training cost (>= 12), and safe fitness reserve threshold per squad type.
+ * - For SELLING_CLUB FIRST_TEAM, only includes young players (`age <= 23`).
  */
 export function filterEliteTrainingEligiblePlayerIds(
   players: EliteTrainingCandidatePlayer[],
   squadType: 'FIRST_TEAM' | 'YOUTH',
+  aiProfile: string | null = 'ELITE',
 ): string[] {
+  const profileCfg = getAiProfileConfig(aiProfile);
+  if (profileCfg.dailyTrainingMode === 'NONE') return [];
+  const maxFirstTeamAge = squadType === 'FIRST_TEAM' ? profileCfg.dailyTrainingFirstTeamMaxAge : null;
   const safeThreshold = Math.max(
     TRAINING_COST,
     squadType === 'FIRST_TEAM'
@@ -41,6 +48,9 @@ export function filterEliteTrainingEligiblePlayerIds(
     if (!p.hasAttributes) continue;
     if (p.isInjured || p.isOnNationalDuty) continue;
     if (p.fitness === null || !Number.isFinite(p.fitness) || p.fitness < safeThreshold) continue;
+    if (maxFirstTeamAge != null && p.age != null && Number.isFinite(p.age) && p.age > maxFirstTeamAge) {
+      continue;
+    }
     ids.push(p.id.toString());
   }
   return ids;
@@ -135,10 +145,10 @@ export class AiDailyTrainingService {
         where: {
           world_id: worldId,
           owner_user_id: null,
-          ai_profile: 'ELITE',
+          ai_profile: { in: ['ELITE', 'SELLING_CLUB'] },
           ...(countryFilterId ? { country_id: countryFilterId } : {}),
         },
-        select: { id: true },
+        select: { id: true, ai_profile: true },
         orderBy: { id: 'asc' },
       });
 
@@ -193,6 +203,7 @@ export class AiDailyTrainingService {
               where: { current_club_id: club.id, ...squadFilter },
               select: {
                 id: true,
+                age: true,
                 player_attributes: { select: { player_id: true } },
                 player_status: {
                   select: { fitness: true, is_injured: true, is_on_national_duty: true },
@@ -204,12 +215,14 @@ export class AiDailyTrainingService {
             const eligibleIds = filterEliteTrainingEligiblePlayerIds(
               players.map((p) => ({
                 id: p.id,
+                age: p.age,
                 hasAttributes: Boolean(p.player_attributes),
                 fitness: p.player_status ? Number(p.player_status.fitness) : null,
                 isInjured: Boolean(p.player_status?.is_injured),
                 isOnNationalDuty: Boolean(p.player_status?.is_on_national_duty),
               })),
               squadType,
+              (club as any).ai_profile ?? 'ELITE',
             );
 
             if (eligibleIds.length === 0) {
@@ -230,7 +243,7 @@ export class AiDailyTrainingService {
                 trainingTypeIds: drillIds,
                 playerIds: eligibleIds,
               },
-              { mode: 'AI_ELITE' },
+              { mode: 'AI_AUTOMATED' },
             );
             trainedKeys.add(key);
             if ((execResult as any)?.skippedAlreadyTrained) {

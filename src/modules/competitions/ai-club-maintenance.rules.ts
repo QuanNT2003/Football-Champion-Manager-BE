@@ -31,16 +31,42 @@ export const STAFF_RETIREMENT_MIN_AGE = 65;
 export const STAFF_FORCED_RETIREMENT_AGE = 70;
 export const MAX_MARKET_STAFF_AGE = 70;
 
-export type AiClubProfile = 'STANDARD' | 'ELITE';
+export type AiClubProfile = 'STANDARD' | 'ELITE' | 'SELLING_CLUB';
+
+export type AiDailyTrainingMode = 'NONE' | 'ALL' | 'YOUTH_AND_U23';
+
+export interface AiProfileConfig {
+  profile: AiClubProfile;
+  minFirstTeamSize: number;
+  targetFirstTeamSize: number;
+  seasonalBudgetGrant: number;
+  cashCap: number;
+  marketSpendRatio: number;
+  maxPendingOffers: number;
+  maxShoppingAge: number;
+  seasonalYouthQuota: number;
+  minYouthPotential: number;
+  dailyTrainingMode: AiDailyTrainingMode;
+  dailyTrainingFirstTeamMaxAge: number | null;
+  strictEliteSacking: boolean;
+  preserveListingsOnDistressRefresh: boolean;
+  sellingClubProfitAcceptRatio: number | null;
+  matchEngineAttributeBonus: number;
+}
 
 export function normalizeAiClubProfile(profile?: string | null): AiClubProfile {
-  return String(profile || '').trim().toUpperCase() === 'ELITE' ? 'ELITE' : 'STANDARD';
+  const upper = String(profile || '').trim().toUpperCase();
+  if (upper === 'ELITE') return 'ELITE';
+  if (upper === 'SELLING_CLUB') return 'SELLING_CLUB';
+  return 'STANDARD';
 }
 
 export const AI_MIN_FIRST_TEAM_SIZE = 20;
 export const AI_TARGET_FIRST_TEAM_SIZE = 23;
 export const ELITE_AI_MIN_FIRST_TEAM_SIZE = 25;
 export const ELITE_AI_TARGET_FIRST_TEAM_SIZE = 26;
+export const SELLING_CLUB_MIN_FIRST_TEAM_SIZE = 22;
+export const SELLING_CLUB_TARGET_FIRST_TEAM_SIZE = 23;
 export const AI_MIN_FIRST_TEAM_GK = 2;
 
 export const ELITE_AI_SEASONAL_BUDGET_GRANT = 100_000_000;
@@ -53,19 +79,81 @@ export const ELITE_AI_SELLOFF_LOW_APPEARANCES_THRESHOLD = 6;
 export const ELITE_AI_MIN_YOUTH_POTENTIAL = 78;
 export const ELITE_AI_MAX_YOUTH_AGE = 20;
 
+export const SELLING_CLUB_MAX_SHOPPING_AGE = 22;
+export const SELLING_CLUB_MIN_YOUTH_POTENTIAL = 75;
+export const SELLING_CLUB_SEASONAL_YOUTH_QUOTA = 2;
+export const SELLING_CLUB_FIRST_TEAM_TRAINING_MAX_AGE = 23;
+export const SELLING_CLUB_PROFIT_ACCEPT_RATIO = 1.15;
+
+export const AI_PROFILE_CONFIG: Readonly<Record<AiClubProfile, AiProfileConfig>> = {
+  STANDARD: {
+    profile: 'STANDARD',
+    minFirstTeamSize: AI_MIN_FIRST_TEAM_SIZE,
+    targetFirstTeamSize: AI_TARGET_FIRST_TEAM_SIZE,
+    seasonalBudgetGrant: 0,
+    cashCap: 0,
+    marketSpendRatio: 0.65,
+    maxPendingOffers: 2,
+    maxShoppingAge: 32,
+    seasonalYouthQuota: 0,
+    minYouthPotential: 0,
+    dailyTrainingMode: 'NONE',
+    dailyTrainingFirstTeamMaxAge: null,
+    strictEliteSacking: false,
+    preserveListingsOnDistressRefresh: false,
+    sellingClubProfitAcceptRatio: null,
+    matchEngineAttributeBonus: 0,
+  },
+  ELITE: {
+    profile: 'ELITE',
+    minFirstTeamSize: ELITE_AI_MIN_FIRST_TEAM_SIZE,
+    targetFirstTeamSize: ELITE_AI_TARGET_FIRST_TEAM_SIZE,
+    seasonalBudgetGrant: ELITE_AI_SEASONAL_BUDGET_GRANT,
+    cashCap: ELITE_AI_CASH_CAP,
+    marketSpendRatio: 0.8,
+    maxPendingOffers: 4,
+    maxShoppingAge: 32,
+    seasonalYouthQuota: 1,
+    minYouthPotential: ELITE_AI_MIN_YOUTH_POTENTIAL,
+    dailyTrainingMode: 'ALL',
+    dailyTrainingFirstTeamMaxAge: null,
+    strictEliteSacking: true,
+    preserveListingsOnDistressRefresh: true,
+    sellingClubProfitAcceptRatio: null,
+    matchEngineAttributeBonus: 8,
+  },
+  SELLING_CLUB: {
+    profile: 'SELLING_CLUB',
+    minFirstTeamSize: SELLING_CLUB_MIN_FIRST_TEAM_SIZE,
+    targetFirstTeamSize: SELLING_CLUB_TARGET_FIRST_TEAM_SIZE,
+    seasonalBudgetGrant: 0,
+    cashCap: 0,
+    marketSpendRatio: 0.7,
+    maxPendingOffers: 3,
+    maxShoppingAge: SELLING_CLUB_MAX_SHOPPING_AGE,
+    seasonalYouthQuota: SELLING_CLUB_SEASONAL_YOUTH_QUOTA,
+    minYouthPotential: SELLING_CLUB_MIN_YOUTH_POTENTIAL,
+    dailyTrainingMode: 'YOUTH_AND_U23',
+    dailyTrainingFirstTeamMaxAge: SELLING_CLUB_FIRST_TEAM_TRAINING_MAX_AGE,
+    strictEliteSacking: false,
+    preserveListingsOnDistressRefresh: true,
+    sellingClubProfitAcceptRatio: SELLING_CLUB_PROFIT_ACCEPT_RATIO,
+    matchEngineAttributeBonus: 0,
+  },
+};
+
+export function getAiProfileConfig(aiProfile?: string | null): AiProfileConfig {
+  return AI_PROFILE_CONFIG[normalizeAiClubProfile(aiProfile)];
+}
+
 export function getAiFirstTeamSizeThresholds(aiProfile?: string | null): {
   minFirstTeamSize: number;
   targetFirstTeamSize: number;
 } {
-  if (normalizeAiClubProfile(aiProfile) === 'ELITE') {
-    return {
-      minFirstTeamSize: ELITE_AI_MIN_FIRST_TEAM_SIZE,
-      targetFirstTeamSize: ELITE_AI_TARGET_FIRST_TEAM_SIZE,
-    };
-  }
+  const cfg = getAiProfileConfig(aiProfile);
   return {
-    minFirstTeamSize: AI_MIN_FIRST_TEAM_SIZE,
-    targetFirstTeamSize: AI_TARGET_FIRST_TEAM_SIZE,
+    minFirstTeamSize: cfg.minFirstTeamSize,
+    targetFirstTeamSize: cfg.targetFirstTeamSize,
   };
 }
 
@@ -96,9 +184,13 @@ export const AI_TOP_TIER_EXTRA_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] =
   { role: 'SCOUT', squadType: 'FIRST_TEAM', staffType: 'SCOUT' },
 ];
 
-export const AI_DIRECTOR_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
+export const AI_SELLING_CLUB_EXTRA_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
   { role: 'YOUTH_DIRECTOR', squadType: 'FIRST_TEAM', staffType: 'DIRECTOR' },
   { role: 'SCOUT_DIRECTOR', squadType: 'FIRST_TEAM', staffType: 'DIRECTOR' },
+];
+
+export const AI_DIRECTOR_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
+  ...AI_SELLING_CLUB_EXTRA_STAFF_ROLES,
   { role: 'PHYSIO_DIRECTOR', squadType: 'FIRST_TEAM', staffType: 'DIRECTOR' },
   { role: 'FINANCIAL_DIRECTOR', squadType: 'FIRST_TEAM', staffType: 'DIRECTOR' },
 ];
@@ -106,6 +198,11 @@ export const AI_DIRECTOR_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
 export const AI_ALL_MANAGED_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
   ...AI_BASELINE_STAFF_ROLES,
   ...AI_TOP_TIER_EXTRA_STAFF_ROLES,
+];
+
+export const AI_SELLING_CLUB_MANAGED_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
+  ...AI_ALL_MANAGED_STAFF_ROLES,
+  ...AI_SELLING_CLUB_EXTRA_STAFF_ROLES,
 ];
 
 export const AI_ELITE_MANAGED_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = [
@@ -116,14 +213,19 @@ export const AI_ELITE_MANAGED_STAFF_ROLES: readonly AiBaselineStaffRoleSpec[] = 
 /**
  * Returns required AI staff roles:
  * - ELITE AI: all 12 roles (7 baseline + SCOUT + 4 Directors).
+ * - SELLING_CLUB AI: 10 roles (7 baseline + SCOUT + YOUTH_DIRECTOR + SCOUT_DIRECTOR).
  * - STANDARD AI: Tier 1–2: 7 baseline + SCOUT (8); Tier 3–4: 7 baseline.
  */
 export function getAiRequiredStaffRoles(
   clubTier?: number | null,
   aiProfile?: string | null,
 ): readonly AiBaselineStaffRoleSpec[] {
-  if (normalizeAiClubProfile(aiProfile) === 'ELITE') {
+  const profile = normalizeAiClubProfile(aiProfile);
+  if (profile === 'ELITE') {
     return AI_ELITE_MANAGED_STAFF_ROLES;
+  }
+  if (profile === 'SELLING_CLUB') {
+    return AI_SELLING_CLUB_MANAGED_STAFF_ROLES;
   }
   const tier = normalizeClubTier(clubTier);
   return tier <= 2 ? AI_ALL_MANAGED_STAFF_ROLES : AI_BASELINE_STAFF_ROLES;
@@ -1932,6 +2034,80 @@ export function planEliteEndOfSeasonSellOff(
       playerId: candidate.id,
       askingPrice,
       reason,
+    });
+    remainingTotal--;
+    if (candidate.isGoalkeeper) remainingGk--;
+  }
+
+  return decisions;
+}
+
+export interface SellingClubProfitCandidate {
+  id: bigint;
+  age: number;
+  ovr: number;
+  potential: number;
+  marketValue: number;
+  squadType: string | null;
+  isGoalkeeper: boolean;
+  isOnActiveLoan: boolean;
+  isTransferListed: boolean;
+}
+
+export interface SellingClubProfitListingDecision {
+  playerId: bigint;
+  askingPrice: number;
+  markupRatio: number;
+}
+
+/**
+ * Proactive end-of-season profit-taking planner for SELLING_CLUB AI clubs.
+ * Lists up to `maxListings` (default 3) peak-value First Team players (age 21–25, strong OVR,
+ * not on active loan) at a 115%–130% profit margin above market value, while strictly keeping
+ * the squad above playable retention floors (> 20 total and > 2 GK).
+ */
+export function planSellingClubProfitListings(
+  candidates: SellingClubProfitCandidate[],
+  clubTier?: number | null,
+  options?: {
+    maxListings?: number;
+    minFirstTeamRetained?: number;
+    minFirstTeamGkRetained?: number;
+  },
+): SellingClubProfitListingDecision[] {
+  const maxListings = options?.maxListings ?? 3;
+  const minRetained = options?.minFirstTeamRetained ?? AI_MIN_FIRST_TEAM_SIZE;
+  const minGkRetained = options?.minFirstTeamGkRetained ?? AI_MIN_FIRST_TEAM_GK;
+  const tierCfg = getAiTierConfig(clubTier);
+  const minOvrForProfit = tierCfg.targetOvrMin + 4;
+
+  const firstTeam = candidates.filter(
+    (c) => !isYouthSquadType(c.squadType) && c.squadType !== 'RESERVES',
+  );
+  let remainingTotal = firstTeam.length;
+  let remainingGk = firstTeam.filter((c) => c.isGoalkeeper).length;
+
+  const eligible = firstTeam
+    .filter((c) => !c.isOnActiveLoan && c.age >= 21 && c.age <= 25 && c.ovr >= minOvrForProfit)
+    .sort((a, b) => b.marketValue - a.marketValue || b.ovr - a.ovr || a.age - b.age);
+
+  const decisions: SellingClubProfitListingDecision[] = [];
+  for (const candidate of eligible) {
+    if (decisions.length >= maxListings) break;
+    if (remainingTotal <= minRetained) break;
+    if (candidate.isGoalkeeper && remainingGk <= minGkRetained) continue;
+
+    const refValue = Math.max(250_000, estimateDistressReferenceValue(candidate.marketValue, candidate.ovr));
+    // Younger / higher-upside peak assets command closer to 130%, older/closer-to-ceiling ~115%
+    const upsideBonus = clamp(Math.max(0, candidate.potential - candidate.ovr) * 0.01, 0, 0.1);
+    const ageBonus = candidate.age <= 23 ? 0.05 : 0;
+    const markupRatio = Number(clamp(1.15 + upsideBonus + ageBonus, 1.15, 1.3).toFixed(2));
+    const askingPrice = Math.max(250_000, Math.round((refValue * markupRatio) / 10_000) * 10_000);
+
+    decisions.push({
+      playerId: candidate.id,
+      askingPrice,
+      markupRatio,
     });
     remainingTotal--;
     if (candidate.isGoalkeeper) remainingGk--;

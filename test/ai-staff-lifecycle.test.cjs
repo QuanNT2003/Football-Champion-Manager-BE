@@ -326,8 +326,9 @@ test('runDailyMaintenanceForWorld sacks crisis AI clubs, promotes qualified yout
   assert.equal(state.staff_contracts.find((c) => c.id === 2n).status, 'TERMINATED');
   assert.ok(state.staff_contracts.some((c) => c.club_id === 20n && c.staff_id === 302n && c.role === 'HEAD_COACH' && c.status === 'ACTIVE'));
 
-  // 3. Option 2: Club 20 sent a PENDING `staff_offers` for HEAD_COACH_YOUTH; Club 21 sent a PENDING `staff_offers` for HEAD_COACH (never re-offering sacked 311n)!
-  assert.equal(res.coverage.offersCreatedCount, 2);
+  // 3. Option 2: Club 20 sent PENDING `staff_offers` for HEAD_COACH_YOUTH + cleared ASSISTANT_COACH;
+  //    Club 21 sent PENDING `staff_offers` for HEAD_COACH (never re-offering sacked 311n) + cleared ASSISTANT_COACH!
+  assert.equal(res.coverage.offersCreatedCount, 4);
   const club20Offer = state.staff_offers.find((o) => o.club_id === 20n && o.role_offered === 'HEAD_COACH_YOUTH' && o.status === 'PENDING');
   const club21Offer = state.staff_offers.find((o) => o.club_id === 21n && o.role_offered === 'HEAD_COACH' && o.status === 'PENDING');
   assert.ok(club20Offer && club20Offer.current_club_id === null && Number(club20Offer.proposed_wage) > 0);

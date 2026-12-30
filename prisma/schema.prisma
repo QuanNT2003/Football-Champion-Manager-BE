@@ -2217,4 +2217,5 @@ enum staff_contracts_squad_type {
 enum clubs_ai_profile {
   STANDARD
   ELITE
+  SELLING_CLUB
 }
