@@ -221,15 +221,29 @@ export class CompetitionsController {
   @ApiOperation({ summary: 'Lấy danh sách các thương vụ chuyển nhượng cầu thủ của các CLB trong giải ở mùa hiện tại' })
   @ApiQuery({ name: 'countryId', required: false })
   @ApiQuery({ name: 'groupId', required: false })
+  @ApiQuery({ name: 'page', required: false })
+  @ApiQuery({ name: 'limit', required: false })
+  @ApiQuery({ name: 'type', required: false, description: 'ALL | PAID | LOAN | FREE' })
+  @ApiQuery({ name: 'sort', required: false, description: 'LATEST | FEE' })
   async getCompetitionTransfers(
     @Param('id') id: string,
     @Query('countryId') countryId?: string,
     @Query('groupId') groupId?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('type') type?: string,
+    @Query('sort') sort?: string,
   ) {
     return this.competitionsService.getCompetitionTransfers(
       parsePositiveBigInt(id, 'ID giải đấu'),
       parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
       parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
+      {
+        page: page ? Number(page) : undefined,
+        limit: limit ? Number(limit) : undefined,
+        type,
+        sort,
+      },
     );
   }
 
@@ -237,15 +251,26 @@ export class CompetitionsController {
   @ApiOperation({ summary: 'Lấy danh sách biến động HLV trưởng (bổ nhiệm, sa thải, rời ghế) của các CLB trong giải ở mùa hiện tại' })
   @ApiQuery({ name: 'countryId', required: false })
   @ApiQuery({ name: 'groupId', required: false })
+  @ApiQuery({ name: 'page', required: false })
+  @ApiQuery({ name: 'limit', required: false })
+  @ApiQuery({ name: 'eventType', required: false, description: 'ALL | APPOINTED | SACKED | DEPARTED' })
   async getCompetitionManagers(
     @Param('id') id: string,
     @Query('countryId') countryId?: string,
     @Query('groupId') groupId?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('eventType') eventType?: string,
   ) {
     return this.competitionsService.getCompetitionManagers(
       parsePositiveBigInt(id, 'ID giải đấu'),
       parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
       parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
+      {
+        page: page ? Number(page) : undefined,
+        limit: limit ? Number(limit) : undefined,
+        eventType,
+      },
     );
   }
 

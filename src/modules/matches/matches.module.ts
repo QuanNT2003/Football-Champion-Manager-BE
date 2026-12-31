@@ -7,11 +7,22 @@ import { MatchesGateway } from './matches.gateway';
 import { MatchLineupService } from './match-lineup.service';
 import { MatchResultService } from './match-result.service';
 import { MatchAutoSchedulerService } from './match-auto-scheduler.service';
+import { SeasonTrophiesService } from '../competitions/season-trophies.service';
+import { ReputationService } from '../competitions/reputation.service';
 
 @Module({
   imports: [AuthModule],
   controllers: [MatchesController],
-  providers: [MatchesService, MatchSimulatorService, MatchLineupService, MatchResultService, MatchesGateway, MatchAutoSchedulerService],
+  providers: [
+    MatchesService,
+    MatchSimulatorService,
+    MatchLineupService,
+    MatchResultService,
+    MatchesGateway,
+    MatchAutoSchedulerService,
+    SeasonTrophiesService,
+    ReputationService,
+  ],
   exports: [MatchesService, MatchSimulatorService],
 })
 export class MatchesModule {}

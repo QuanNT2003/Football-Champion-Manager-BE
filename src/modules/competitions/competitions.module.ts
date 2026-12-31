@@ -3,6 +3,7 @@ import { CompetitionsService } from './competitions.service';
 import { CompetitionsController } from './competitions.controller';
 import { ContinentalCoefficientService } from './continental-coefficient.service';
 import { SeasonTrophiesService } from './season-trophies.service';
+import { ReputationService } from './reputation.service';
 import { AiClubMaintenanceService } from './ai-club-maintenance.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
@@ -20,6 +21,7 @@ import { TransfersModule } from '../transfers/transfers.module';
     CompetitionsService,
     ContinentalCoefficientService,
     SeasonTrophiesService,
+    ReputationService,
     AiClubMaintenanceService,
     AiStaffLifecycleService,
     AiPlayerRecruitmentService,
@@ -31,6 +33,7 @@ import { TransfersModule } from '../transfers/transfers.module';
     CompetitionsService,
     ContinentalCoefficientService,
     SeasonTrophiesService,
+    ReputationService,
     AiClubMaintenanceService,
     AiStaffLifecycleService,
     AiPlayerRecruitmentService,

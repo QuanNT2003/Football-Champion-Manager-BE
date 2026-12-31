@@ -18,6 +18,7 @@ import { parseOptionalPositiveBigInt, parsePositiveBigInt } from '@/common/pipes
 import { expandPositionFilterCodes } from '@/common/position-filter';
 
 import { getAiTierConfig, MAX_MARKET_PLAYER_AGE, MAX_MARKET_STAFF_AGE } from '../competitions/ai-club-maintenance.rules';
+import { applyReputationDelta, computeStaffSackedReputationDelta } from '../competitions/reputation.rules';
 import { GetMarketFilterDto } from './dto';
 
 const MAX_WAGE_AMOUNT = 100_000_000;
@@ -3058,7 +3059,7 @@ export class TransfersService {
         status: 'ACTIVE',
       },
       orderBy: { id: 'desc' },
-      include: { staff: { select: { world_id: true } } },
+      include: { staff: { select: { world_id: true, reputation: true } } },
     });
 
     if (!contract) {
@@ -3077,6 +3078,15 @@ export class TransfersService {
         departure_season_day: timeline?.season_day,
       },
     });
+
+    const currentRep = Number(contract.staff?.reputation ?? 1000);
+    const nextRep = applyReputationDelta(currentRep, computeStaffSackedReputationDelta(contract.role));
+    if (nextRep !== currentRep) {
+      await this.prisma.staff.update({
+        where: { id: staffId },
+        data: { reputation: nextRep },
+      });
+    }
 
     return {
       success: true,

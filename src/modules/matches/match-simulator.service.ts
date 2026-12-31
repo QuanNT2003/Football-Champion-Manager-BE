@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { randomInt } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -18,6 +18,8 @@ import {
   MATCHDAY_TICKET_PRICE_CASH,
   resolveMatchBonusAmounts,
 } from '../competitions/competition-prize-rules';
+import { SeasonTrophiesService } from '../competitions/season-trophies.service';
+import { ReputationService } from '../competitions/reputation.service';
 
 const MATCH_TRANSACTION_TIMEOUT_MS = 30_000;
 
@@ -28,14 +30,31 @@ export class MatchSimulatorService {
     private readonly prisma: PrismaService,
     private readonly lineups: MatchLineupService,
     private readonly results: MatchResultService,
+    @Optional() private readonly seasonTrophies?: SeasonTrophiesService,
+    @Optional() private readonly reputationService?: ReputationService,
   ) {}
 
   async simulateMatch(matchId: bigint) {
     const startedAt = Date.now();
     try {
-      return await this.prisma.$transaction(tx => this.simulatePreparedMatch(tx, matchId), {
+      const outcome = await this.prisma.$transaction(tx => this.simulatePreparedMatch(tx, matchId), {
         timeout: MATCH_TRANSACTION_TIMEOUT_MS, isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
       });
+      if (this.seasonTrophies && !(outcome as any)?.alreadyFinished) {
+        try {
+          await this.seasonTrophies.awardCupFinalTrophyImmediate(matchId);
+        } catch (trophyErr) {
+          this.logger.warn(`Match ${matchId}: không thể kiểm tra trao cúp tức thì`, trophyErr);
+        }
+      }
+      if (this.reputationService && !(outcome as any)?.alreadyFinished) {
+        try {
+          await this.reputationService.applyPostMatchReputation(matchId, (outcome as any)?.motmPlayerId ?? null);
+        } catch (repErr) {
+          this.logger.warn(`Match ${matchId}: không thể cập nhật reputation sau trận`, repErr);
+        }
+      }
+      return outcome;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028') {
         this.logger.error(`Match ${matchId}: transaction closed after ${Date.now() - startedAt}ms (timeout ${MATCH_TRANSACTION_TIMEOUT_MS}ms)`);

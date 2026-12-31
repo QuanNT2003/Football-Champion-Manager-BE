@@ -6,6 +6,7 @@ import { GAME_TIME_ZONE } from '@/common/match-schedule';
 import { calculateStaffWageValuation, evaluateStaffWageFromDb } from '@/common/wage-valuation';
 import { parseOptionalPositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
 import { TransfersService } from '../transfers/transfers.service';
+import { ReputationService } from './reputation.service';
 import {
   AI_ALL_MANAGED_STAFF_ROLES,
   AI_BASELINE_STAFF_ROLES,
@@ -92,6 +93,7 @@ export class AiStaffLifecycleService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly transfersService?: TransfersService,
+    @Optional() private readonly reputationService?: ReputationService,
   ) {}
 
   private chunkArray<T>(items: T[], size: number): T[][] {
@@ -917,6 +919,11 @@ export class AiStaffLifecycleService {
       });
     }
 
+    const sackedReputationItems: Array<{ staffId: bigint; role: string }> = targets.map((t) => ({
+      staffId: t.headStaffId,
+      role: 'HEAD_COACH',
+    }));
+
     // 1.5. Backroom Clearout: 65% chance the club's active ASSISTANT_COACH departs alongside the sacked HEAD_COACH
     if (typeof this.prisma.staff_contracts?.findMany === 'function') {
       const assistantContracts = await this.prisma.staff_contracts.findMany({
@@ -927,6 +934,7 @@ export class AiStaffLifecycleService {
       for (const ac of assistantContracts) {
         if (shouldClearOutAssistantWithHeadCoach(random)) {
           clearoutIds.push(ac.id);
+          sackedReputationItems.push({ staffId: ac.staff_id, role: 'ASSISTANT_COACH' });
         }
       }
       for (const chunk of this.chunkArray(clearoutIds, SQL_CHUNK_SIZE)) {
@@ -939,6 +947,14 @@ export class AiStaffLifecycleService {
             departure_season_day: season.current_day,
           },
         });
+      }
+    }
+
+    if (this.reputationService && sackedReputationItems.length > 0) {
+      try {
+        await this.reputationService.applyStaffSackedPenalty(sackedReputationItems);
+      } catch (repErr) {
+        this.logger.warn('[executeCoachSackings] Không thể trừ reputation cho HLV bị sa thải:', repErr);
       }
     }
 

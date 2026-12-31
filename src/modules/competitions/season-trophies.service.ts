@@ -45,6 +45,21 @@ export function isStrictFinalRoundOrStage(roundName?: string | null, stageName?:
   return matchesFinalText(roundName) || matchesFinalText(stageName);
 }
 
+export function isClubTrophyParticipant(participantType?: string | null): boolean {
+  if (!participantType) return true;
+  return participantType === 'CLUB' || participantType === 'YOUTH_CLUB';
+}
+
+export function isLeagueStandingsTrophyCompetition(comp?: {
+  competition_type?: string | null;
+  format_type?: string | null;
+  tier?: number | null;
+} | null): boolean {
+  if (!comp) return false;
+  if (comp.competition_type === 'DOMESTIC_LEAGUE') return true;
+  return comp.format_type === 'LEAGUE' && Number(comp.tier) > 0;
+}
+
 export interface AwardTrophyItem {
   clubId: bigint;
   clubName: string;
@@ -98,8 +113,8 @@ export class SeasonTrophiesService {
 
       if (!comp || !season) return { awarded: false };
 
-      // Chỉ áp dụng cho giải đấu cấp CLB
-      if (comp.participant_type && comp.participant_type !== 'CLUB') {
+      // Áp dụng cho giải đấu cấp CLB (Đội 1 & Đội trẻ U21), bỏ qua giải ĐTQG và giải League tính điểm
+      if (!isClubTrophyParticipant(comp.participant_type) || isLeagueStandingsTrophyCompetition(comp)) {
         return { awarded: false };
       }
 
@@ -244,12 +259,12 @@ export class SeasonTrophiesService {
       const comp = (cs as any).competitions;
       const season = (cs as any).seasons;
       if (!comp || !season) continue;
-      if (comp.participant_type && comp.participant_type !== 'CLUB') continue;
+      if (!isClubTrophyParticipant(comp.participant_type)) continue;
 
       const compType = comp.competition_type;
 
       // A. Nếu là Giải VĐQG (League) -> Kiểm tra xem toàn bộ các trận đã FINISHED chưa
-      if (compType === 'DOMESTIC_LEAGUE' || comp.tier !== null) {
+      if (isLeagueStandingsTrophyCompetition(comp)) {
         const totalMatches = await this.prisma.matches.count({
           where: { competition_season_id: cs.id },
         });
@@ -338,9 +353,9 @@ export class SeasonTrophiesService {
 
     for (const cs of compSeasons) {
       const comp = (cs as any).competitions;
-      if (!comp || (comp.participant_type && comp.participant_type !== 'CLUB')) continue;
+      if (!comp || !isClubTrophyParticipant(comp.participant_type)) continue;
 
-      if (comp.competition_type === 'DOMESTIC_LEAGUE' || comp.tier !== null) {
+      if (isLeagueStandingsTrophyCompetition(comp)) {
         const awarded = await this.awardLeagueTrophies(cs, seasonNumber);
         if (awarded) newlyAwardedCount++;
       } else {

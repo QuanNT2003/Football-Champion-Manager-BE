@@ -8,6 +8,7 @@ import {
   getMatchScheduleFromLocalSlot, formatKickoffTime,
 } from '@/common/match-schedule';
 import { isStrictFinalRoundOrStage, SeasonTrophiesService } from './season-trophies.service';
+import { ReputationService } from './reputation.service';
 import { AiClubMaintenanceService } from './ai-club-maintenance.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
@@ -50,7 +51,12 @@ export class CompetitionsService implements OnModuleInit {
     @Optional() private readonly aiStaffLifecycleService?: AiStaffLifecycleService,
     @Optional() private readonly aiPlayerRecruitmentService?: AiPlayerRecruitmentService,
     @Optional() private readonly retirementService?: RetirementService,
+    @Optional() private readonly reputationService?: ReputationService,
   ) {}
+
+  private getReputationService(): ReputationService {
+    return this.reputationService ?? new ReputationService(this.prisma);
+  }
 
   private getRetirementService(): RetirementService {
     return this.retirementService ?? new RetirementService(this.prisma);
@@ -1217,9 +1223,21 @@ export class CompetitionsService implements OnModuleInit {
   }
 
   /**
-   * Danh sách các thương vụ chuyển nhượng cầu thủ của các CLB trong giải ở mùa hiện tại.
+   * Danh sách các thương vụ chuyển nhượng cầu thủ của các CLB trong giải ở mùa hiện tại (hỗ trợ phân trang & lọc).
    */
-  async getCompetitionTransfers(competitionId: bigint, countryId?: string, groupId?: string) {
+  async getCompetitionTransfers(
+    competitionId: bigint,
+    countryId?: string,
+    groupId?: string,
+    options?: { page?: number; limit?: number; type?: string; sort?: string },
+  ) {
+    const rawPage = Number(options?.page);
+    const rawLimit = Number(options?.limit);
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+    const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(100, Math.floor(rawLimit)) : 20;
+    const typeFilter = String(options?.type || 'ALL').toUpperCase();
+    const sortBy = String(options?.sort || 'LATEST').toUpperCase();
+
     const ctx = await this.resolveLeagueSeasonContext(competitionId, countryId, groupId);
     if (!ctx || ctx.clubIds.length === 0) {
       return {
@@ -1228,12 +1246,13 @@ export class CompetitionsService implements OnModuleInit {
         seasonNumber: ctx?.seasonNumber ?? 1,
         totalFee: 0,
         count: 0,
+        pagination: { page, limit, total: 0, totalPages: 1 },
         items: [],
       };
     }
 
     const clubIdSet = new Set(ctx.clubIds.map((id) => id.toString()));
-    const transferWhere = {
+    const baseWhere: Prisma.transfersWhereInput = {
       season_id: ctx.seasonId,
       OR: [
         { from_club_id: { in: ctx.clubIds } },
@@ -1241,41 +1260,66 @@ export class CompetitionsService implements OnModuleInit {
       ],
     };
 
-    const [agg, rows] = await Promise.all([
+    const filteredWhere: Prisma.transfersWhereInput = { ...baseWhere };
+    if (typeFilter === 'LOAN') {
+      filteredWhere.is_loan = true;
+    } else if (typeFilter === 'PAID') {
+      filteredWhere.is_loan = false;
+      filteredWhere.transfer_fee = { gt: 0 };
+    } else if (typeFilter === 'FREE') {
+      filteredWhere.is_loan = false;
+      filteredWhere.transfer_fee = { lte: 0 };
+    }
+
+    const orderBy: Prisma.transfersOrderByWithRelationInput[] =
+      sortBy === 'FEE'
+        ? [{ transfer_fee: 'desc' }, { season_day: 'desc' }, { id: 'desc' }]
+        : [{ season_day: 'desc' }, { transfer_date: 'desc' }, { id: 'desc' }];
+
+    const [agg, filteredTotal] = await Promise.all([
       this.prisma.transfers.aggregate({
-        where: transferWhere,
+        where: baseWhere,
         _sum: { transfer_fee: true },
         _count: { _all: true },
       }),
-      this.prisma.transfers.findMany({
-        where: transferWhere,
-        include: {
-          players: {
-            select: {
-              id: true,
-              first_name: true,
-              last_name: true,
-              age: true,
-              ovr: true,
-              photo_url: true,
-              player_positions: {
-                where: { is_preferred: true },
-                take: 1,
-                include: { positions: { select: { code: true } } },
-              },
+      typeFilter === 'ALL'
+        ? Promise.resolve<number | null>(null)
+        : this.prisma.transfers.count({ where: filteredWhere }),
+    ]);
+
+    const total = filteredTotal ?? agg._count._all;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+
+    const rows = await this.prisma.transfers.findMany({
+      where: filteredWhere,
+      include: {
+        players: {
+          select: {
+            id: true,
+            first_name: true,
+            last_name: true,
+            age: true,
+            ovr: true,
+            photo_url: true,
+            player_positions: {
+              where: { is_preferred: true },
+              take: 1,
+              include: { positions: { select: { code: true } } },
             },
           },
-          clubs_transfers_from_club_idToclubs: {
-            select: { id: true, name: true, short_name: true, logo_url: true },
-          },
-          clubs_transfers_to_club_idToclubs: {
-            select: { id: true, name: true, short_name: true, logo_url: true },
-          },
         },
-        orderBy: [{ season_day: 'desc' }, { transfer_date: 'desc' }, { id: 'desc' }],
-        take: 250,
-      }),
-    ]);
+        clubs_transfers_from_club_idToclubs: {
+          select: { id: true, name: true, short_name: true, logo_url: true },
+        },
+        clubs_transfers_to_club_idToclubs: {
+          select: { id: true, name: true, short_name: true, logo_url: true },
+        },
+      },
+      orderBy,
+      skip: (safePage - 1) * limit,
+      take: limit,
+    });
 
     const items = rows.map((tr) => {
       const fee = Number(tr.transfer_fee) || 0;
@@ -1330,14 +1374,31 @@ export class CompetitionsService implements OnModuleInit {
       seasonNumber: ctx.seasonNumber,
       totalFee: Number(agg._sum.transfer_fee) || 0,
       count: agg._count._all,
+      pagination: {
+        page: safePage,
+        limit,
+        total,
+        totalPages,
+      },
       items,
     };
   }
 
   /**
-   * Danh sách biến động HLV trưởng (bổ nhiệm, sa thải, rời ghế) của các CLB trong giải ở mùa hiện tại.
+   * Danh sách biến động HLV trưởng (bổ nhiệm, sa thải, rời ghế) của các CLB trong giải ở mùa hiện tại (hỗ trợ phân trang & lọc).
    */
-  async getCompetitionManagers(competitionId: bigint, countryId?: string, groupId?: string) {
+  async getCompetitionManagers(
+    competitionId: bigint,
+    countryId?: string,
+    groupId?: string,
+    options?: { page?: number; limit?: number; eventType?: string },
+  ) {
+    const rawPage = Number(options?.page);
+    const rawLimit = Number(options?.limit);
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+    const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(100, Math.floor(rawLimit)) : 20;
+    const eventFilter = String(options?.eventType || 'ALL').toUpperCase();
+
     const ctx = await this.resolveLeagueSeasonContext(competitionId, countryId, groupId);
     if (!ctx || ctx.clubIds.length === 0) {
       return {
@@ -1345,6 +1406,7 @@ export class CompetitionsService implements OnModuleInit {
         seasonId: ctx?.seasonId?.toString() ?? null,
         seasonNumber: ctx?.seasonNumber ?? 1,
         summary: { appointed: 0, sacked: 0, departed: 0 },
+        pagination: { page, limit, total: 0, totalPages: 1 },
         events: [],
       };
     }
@@ -1381,7 +1443,6 @@ export class CompetitionsService implements OnModuleInit {
           },
         },
         orderBy: { id: 'desc' },
-        take: 300,
       }),
       this.prisma.staff_offers.findMany({
         where: {
@@ -1512,14 +1573,30 @@ export class CompetitionsService implements OnModuleInit {
       return b.eventPriority - a.eventPriority;
     });
 
-    const events = rawEvents.map(({ contractId: _cId, eventPriority: _ep, ...rest }) => rest);
+    const filteredEvents =
+      eventFilter === 'APPOINTED' || eventFilter === 'SACKED' || eventFilter === 'DEPARTED'
+        ? rawEvents.filter((e) => e.eventType === eventFilter)
+        : rawEvents;
+
+    const total = filteredEvents.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const pagedEvents = filteredEvents
+      .slice((safePage - 1) * limit, safePage * limit)
+      .map(({ contractId: _cId, eventPriority: _ep, ...rest }) => rest);
 
     return {
       competitionId: competitionId.toString(),
       seasonId: ctx.seasonId.toString(),
       seasonNumber: ctx.seasonNumber,
       summary: { appointed, sacked, departed },
-      events,
+      pagination: {
+        page: safePage,
+        limit,
+        total,
+        totalPages,
+      },
+      events: pagedEvents,
     };
   }
 
@@ -4938,6 +5015,19 @@ export class CompetitionsService implements OnModuleInit {
         );
       } catch (err) {
         this.logger.warn('[processSeasonTransition] Lỗi tự động trao cúp mùa giải:', err);
+      }
+
+      // 6.55. Khâu Cập nhật Độ nổi tiếng (Reputation) cuối mùa cho CLB, Cầu thủ và Staff
+      let reputationResult: any = { clubsUpdated: 0, playersUpdated: 0, staffUpdated: 0 };
+      try {
+        reputationResult = await this.getReputationService().applyEndOfSeasonReputation(
+          worldId,
+          completedSeason.id,
+          completedSeason.season_number,
+          { playersAlreadyAged: dto.agePlayers !== false },
+        );
+      } catch (err) {
+        this.logger.warn('[processSeasonTransition] Lỗi cập nhật reputation cuối mùa:', err);
       }
 
       // 6.6. Reset growth only for this world's players; other worlds may still be mid-season.
