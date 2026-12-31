@@ -1146,6 +1146,383 @@ export class CompetitionsService implements OnModuleInit {
     };
   }
 
+  private async resolveLeagueSeasonContext(
+    competitionId: bigint,
+    countryId?: string,
+    groupId?: string,
+  ) {
+    const comp = await this.prisma.competitions.findUnique({ where: { id: competitionId } });
+    if (!comp) return null;
+
+    const isDomestic = comp.scope === 'DOMESTIC';
+    const isContinental = comp.scope === 'CONTINENTAL' || comp.scope === 'REGIONAL';
+    let confedId: bigint | null = null;
+    if (isContinental && countryId) {
+      const country = await this.prisma.countries.findUnique({
+        where: { id: BigInt(countryId) },
+        select: { confederation_id: true },
+      });
+      confedId = country?.confederation_id ?? null;
+    }
+
+    const compSeason = await this.prisma.competition_seasons.findFirst({
+      where: {
+        competition_id: competitionId,
+        ...(countryId && isDomestic ? { country_id: BigInt(countryId) } : {}),
+        ...(confedId ? { confederation_id: confedId } : {}),
+      },
+      orderBy: { id: 'desc' },
+      include: {
+        seasons: { select: { id: true, world_id: true, season_number: true, name: true } },
+        competition_stages: {
+          orderBy: { order_no: 'asc' },
+          take: 1,
+          include: {
+            stage_teams: {
+              where: {
+                status: 'ACTIVE',
+                ...(groupId ? { group_id: BigInt(groupId) } : {}),
+              },
+              select: { club_id: true },
+            },
+          },
+        },
+      },
+    });
+    if (!compSeason) return null;
+
+    let clubIds = (compSeason.competition_stages?.[0]?.stage_teams || [])
+      .map((st) => st.club_id)
+      .filter((id): id is bigint => id != null);
+
+    if (clubIds.length === 0 && isDomestic && countryId) {
+      const clubs = await this.prisma.clubs.findMany({
+        where: {
+          world_id: compSeason.seasons.world_id,
+          country_id: BigInt(countryId),
+          current_competition_id: competitionId,
+        },
+        select: { id: true },
+      });
+      clubIds = clubs.map((c) => c.id);
+    }
+
+    return {
+      comp,
+      seasonId: compSeason.season_id,
+      seasonNumber: compSeason.seasons?.season_number ?? 1,
+      seasonName: compSeason.seasons?.name || `Season ${compSeason.seasons?.season_number ?? 1}`,
+      clubIds,
+    };
+  }
+
+  /**
+   * Danh sách các thương vụ chuyển nhượng cầu thủ của các CLB trong giải ở mùa hiện tại.
+   */
+  async getCompetitionTransfers(competitionId: bigint, countryId?: string, groupId?: string) {
+    const ctx = await this.resolveLeagueSeasonContext(competitionId, countryId, groupId);
+    if (!ctx || ctx.clubIds.length === 0) {
+      return {
+        competitionId: competitionId.toString(),
+        seasonId: ctx?.seasonId?.toString() ?? null,
+        seasonNumber: ctx?.seasonNumber ?? 1,
+        totalFee: 0,
+        count: 0,
+        items: [],
+      };
+    }
+
+    const clubIdSet = new Set(ctx.clubIds.map((id) => id.toString()));
+    const transferWhere = {
+      season_id: ctx.seasonId,
+      OR: [
+        { from_club_id: { in: ctx.clubIds } },
+        { to_club_id: { in: ctx.clubIds } },
+      ],
+    };
+
+    const [agg, rows] = await Promise.all([
+      this.prisma.transfers.aggregate({
+        where: transferWhere,
+        _sum: { transfer_fee: true },
+        _count: { _all: true },
+      }),
+      this.prisma.transfers.findMany({
+        where: transferWhere,
+        include: {
+          players: {
+            select: {
+              id: true,
+              first_name: true,
+              last_name: true,
+              age: true,
+              ovr: true,
+              photo_url: true,
+              player_positions: {
+                where: { is_preferred: true },
+                take: 1,
+                include: { positions: { select: { code: true } } },
+              },
+            },
+          },
+          clubs_transfers_from_club_idToclubs: {
+            select: { id: true, name: true, short_name: true, logo_url: true },
+          },
+          clubs_transfers_to_club_idToclubs: {
+            select: { id: true, name: true, short_name: true, logo_url: true },
+          },
+        },
+        orderBy: [{ season_day: 'desc' }, { transfer_date: 'desc' }, { id: 'desc' }],
+        take: 250,
+      }),
+    ]);
+
+    const items = rows.map((tr) => {
+      const fee = Number(tr.transfer_fee) || 0;
+      const fromInLeague = tr.from_club_id != null && clubIdSet.has(tr.from_club_id.toString());
+      const toInLeague = tr.to_club_id != null && clubIdSet.has(tr.to_club_id.toString());
+      const direction: 'IN' | 'OUT' | 'INTERNAL' =
+        fromInLeague && toInLeague ? 'INTERNAL' : toInLeague ? 'IN' : 'OUT';
+      const playerName = tr.players
+        ? `${tr.players.first_name || ''} ${tr.players.last_name || ''}`.trim() || 'Player'
+        : 'Player';
+
+      return {
+        id: tr.id.toString(),
+        seasonDay: tr.season_day ?? 1,
+        transferDate: tr.transfer_date ? tr.transfer_date.toISOString() : null,
+        isLoan: Boolean(tr.is_loan),
+        isFree: !tr.is_loan && fee <= 0,
+        transferFee: fee,
+        direction,
+        player: tr.players
+          ? {
+              id: tr.players.id.toString(),
+              name: playerName,
+              age: tr.players.age,
+              ovr: tr.players.ovr,
+              position: tr.players.player_positions?.[0]?.positions?.code || null,
+              photo_url: tr.players.photo_url,
+            }
+          : null,
+        fromClub: tr.clubs_transfers_from_club_idToclubs
+          ? {
+              id: tr.clubs_transfers_from_club_idToclubs.id.toString(),
+              name: tr.clubs_transfers_from_club_idToclubs.name,
+              short_name: tr.clubs_transfers_from_club_idToclubs.short_name,
+              logo_url: tr.clubs_transfers_from_club_idToclubs.logo_url,
+            }
+          : null,
+        toClub: tr.clubs_transfers_to_club_idToclubs
+          ? {
+              id: tr.clubs_transfers_to_club_idToclubs.id.toString(),
+              name: tr.clubs_transfers_to_club_idToclubs.name,
+              short_name: tr.clubs_transfers_to_club_idToclubs.short_name,
+              logo_url: tr.clubs_transfers_to_club_idToclubs.logo_url,
+            }
+          : null,
+      };
+    });
+
+    return {
+      competitionId: competitionId.toString(),
+      seasonId: ctx.seasonId.toString(),
+      seasonNumber: ctx.seasonNumber,
+      totalFee: Number(agg._sum.transfer_fee) || 0,
+      count: agg._count._all,
+      items,
+    };
+  }
+
+  /**
+   * Danh sách biến động HLV trưởng (bổ nhiệm, sa thải, rời ghế) của các CLB trong giải ở mùa hiện tại.
+   */
+  async getCompetitionManagers(competitionId: bigint, countryId?: string, groupId?: string) {
+    const ctx = await this.resolveLeagueSeasonContext(competitionId, countryId, groupId);
+    if (!ctx || ctx.clubIds.length === 0) {
+      return {
+        competitionId: competitionId.toString(),
+        seasonId: ctx?.seasonId?.toString() ?? null,
+        seasonNumber: ctx?.seasonNumber ?? 1,
+        summary: { appointed: 0, sacked: 0, departed: 0 },
+        events: [],
+      };
+    }
+
+    // Note: `staff_contracts.start_season_id` stores `season_number` across the codebase (not PK `seasons.id`).
+    const seasonNumberBigInt = BigInt(ctx.seasonNumber);
+
+    const [contracts, acceptedOffers] = await Promise.all([
+      this.prisma.staff_contracts.findMany({
+        where: {
+          club_id: { in: ctx.clubIds },
+          role: 'HEAD_COACH',
+          squad_type: 'FIRST_TEAM',
+          OR: [
+            { start_season_id: seasonNumberBigInt },
+            { departure_season_number: ctx.seasonNumber },
+          ],
+        },
+        include: {
+          staff: {
+            select: {
+              id: true,
+              name: true,
+              age: true,
+              reputation: true,
+              coaching_license: true,
+              tactical_style: true,
+              photo_url: true,
+              countries: { select: { name: true, code: true, flag_url: true } },
+            },
+          },
+          clubs: {
+            select: { id: true, name: true, short_name: true, logo_url: true },
+          },
+        },
+        orderBy: { id: 'desc' },
+        take: 300,
+      }),
+      this.prisma.staff_offers.findMany({
+        where: {
+          status: 'ACCEPTED',
+          role_offered: 'HEAD_COACH',
+          season_number: ctx.seasonNumber,
+          club_id: { in: ctx.clubIds },
+        },
+        orderBy: { id: 'asc' },
+        select: {
+          staff_id: true,
+          club_id: true,
+          compensation_fee: true,
+          clubs_staff_offers_current_club_idToclubs: {
+            select: { id: true, name: true, short_name: true, logo_url: true },
+          },
+        },
+      }),
+    ]);
+
+    const poachByStaffAndNewClub = new Map<string, { compensationFee: number; fromClub: any }>();
+    for (const offer of acceptedOffers) {
+      const key = `${offer.staff_id}:${offer.club_id}`;
+      poachByStaffAndNewClub.set(key, {
+        compensationFee: Number(offer.compensation_fee) || 0,
+        fromClub: offer.clubs_staff_offers_current_club_idToclubs
+          ? {
+              id: offer.clubs_staff_offers_current_club_idToclubs.id.toString(),
+              name: offer.clubs_staff_offers_current_club_idToclubs.name,
+              short_name: offer.clubs_staff_offers_current_club_idToclubs.short_name,
+              logo_url: offer.clubs_staff_offers_current_club_idToclubs.logo_url,
+            }
+          : null,
+      });
+    }
+
+    type ManagerEventType = 'APPOINTED' | 'SACKED' | 'DEPARTED';
+    const rawEvents: Array<{
+      id: string;
+      contractId: bigint;
+      eventPriority: number;
+      eventType: ManagerEventType;
+      seasonDay: number;
+      status: string;
+      salary: number;
+      compensationFee: number;
+      staff: any;
+      club: any;
+      fromClub: any;
+    }> = [];
+
+    let appointed = 0;
+    let sacked = 0;
+    let departed = 0;
+
+    for (const c of contracts) {
+      const staffBrief = c.staff
+        ? {
+            id: c.staff.id.toString(),
+            name: c.staff.name,
+            age: c.staff.age,
+            reputation: c.staff.reputation,
+            coachingLicense: c.staff.coaching_license,
+            tacticalStyle: c.staff.tactical_style,
+            photo_url: c.staff.photo_url,
+            country: c.staff.countries
+              ? {
+                  name: c.staff.countries.name,
+                  code: c.staff.countries.code,
+                  flag_url: c.staff.countries.flag_url,
+                }
+              : null,
+          }
+        : null;
+      const clubBrief = c.clubs
+        ? {
+            id: c.clubs.id.toString(),
+            name: c.clubs.name,
+            short_name: c.clubs.short_name,
+            logo_url: c.clubs.logo_url,
+          }
+        : null;
+
+      // 1. Bổ nhiệm / ký mới trong mùa hiện tại
+      if (c.start_season_id === seasonNumberBigInt) {
+        const poach = poachByStaffAndNewClub.get(`${c.staff_id}:${c.club_id}`);
+        appointed++;
+        rawEvents.push({
+          id: `app-${c.id.toString()}`,
+          contractId: c.id,
+          eventPriority: 1,
+          eventType: 'APPOINTED',
+          seasonDay: c.start_season_day ?? 1,
+          status: c.status,
+          salary: Number(c.salary) || 0,
+          compensationFee: poach?.compensationFee ?? 0,
+          staff: staffBrief,
+          club: clubBrief,
+          fromClub: poach?.fromClub ?? null,
+        });
+      }
+
+      // 2. Sa thải / rời ghế trong mùa hiện tại
+      if (c.departure_season_number === ctx.seasonNumber && c.status !== 'ACTIVE') {
+        const upperStatus = String(c.status || '').toUpperCase();
+        const isSacked = upperStatus === 'TERMINATED' || upperStatus === 'SACKED';
+        if (isSacked) sacked++;
+        else departed++;
+        rawEvents.push({
+          id: `dep-${c.id.toString()}`,
+          contractId: c.id,
+          eventPriority: 2,
+          eventType: isSacked ? 'SACKED' : 'DEPARTED',
+          seasonDay: c.departure_season_day ?? 1,
+          status: upperStatus,
+          salary: Number(c.salary) || 0,
+          compensationFee: 0,
+          staff: staffBrief,
+          club: clubBrief,
+          fromClub: null,
+        });
+      }
+    }
+
+    rawEvents.sort((a, b) => {
+      if (b.seasonDay !== a.seasonDay) return b.seasonDay - a.seasonDay;
+      if (b.contractId !== a.contractId) return b.contractId > a.contractId ? 1 : -1;
+      return b.eventPriority - a.eventPriority;
+    });
+
+    const events = rawEvents.map(({ contractId: _cId, eventPriority: _ep, ...rest }) => rest);
+
+    return {
+      competitionId: competitionId.toString(),
+      seasonId: ctx.seasonId.toString(),
+      seasonNumber: ctx.seasonNumber,
+      summary: { appointed, sacked, departed },
+      events,
+    };
+  }
+
   async getTopScorers(competitionId: bigint, limit: number = 10, countryId?: string, groupId?: string) {
     return this.getPlayerLeaderboard(competitionId, limit, countryId, groupId, 'goals');
   }
@@ -3090,6 +3467,193 @@ export class CompetitionsService implements OnModuleInit {
   }
 
   /**
+   * Tính toán số suất dự Cúp Châu Lục (C1/C2/C3) theo mã liên đoàn và thứ hạng quốc gia trong liên đoàn.
+   */
+  private computeContinentalSlotsByRank(confedCode: string, rank: number): {
+    c1: number;
+    c2: number;
+    c3: number;
+    isQualifyingC3: boolean;
+  } {
+    const safeRank = Math.max(1, Math.trunc(Number(rank) || 1));
+
+    // LIÊN ĐOÀN 16 QUỐC GIA (AMERICAS: 16 QG, CAF: 16 QG): 4 nhóm hạt giống
+    // 32 C1, 32 C2, 32 C3 vào thẳng Vòng Bảng (0 sơ loại)
+    if (confedCode === 'AMERICAS' || confedCode === 'CONMEBOL' || confedCode === 'CAF') {
+      if (safeRank <= 4) return { c1: 3, c2: 2, c3: 2, isQualifyingC3: false };
+      if (safeRank <= 8) return { c1: 2, c2: 2, c3: 2, isQualifyingC3: false };
+      if (safeRank <= 12) return { c1: 2, c2: 2, c3: 2, isQualifyingC3: false };
+      return { c1: 1, c2: 2, c3: 2, isQualifyingC3: false };
+    }
+
+    // LIÊN ĐOÀN 32 QUỐC GIA (UEFA: 32 QG, AFC: 32 QG)
+    if (safeRank <= 4) return { c1: 3, c2: 2, c3: 1, isQualifyingC3: false };
+    if (safeRank <= 10) return { c1: 2, c2: 2, c3: 1, isQualifyingC3: false };
+    if (safeRank <= 18) return { c1: 1, c2: 1, c3: 1, isQualifyingC3: false };
+    if (safeRank <= 22) return { c1: 0, c2: 1, c3: 1, isQualifyingC3: false };
+    return { c1: 0, c2: 0, c3: 1, isQualifyingC3: false };
+  }
+
+  /**
+   * Lấy danh sách các liên đoàn châu lục cấp 1 (UEFA, AMERICAS, AFC, CAF) và
+   * bảng xếp hạng Hệ số Quốc gia (`LEAGUE_COEFFICIENT`) kèm số suất dự C1/C2/C3 của liên đoàn đang xem.
+   */
+  async getConfederationRankings(countryId?: string, confederationId?: string, worldId?: bigint) {
+    let resolvedWorldId = worldId;
+    if (!resolvedWorldId) {
+      const timeline = await this.prisma.server_timeline.findFirst({
+        orderBy: { world_id: 'asc' },
+        select: { world_id: true },
+      });
+      resolvedWorldId = timeline?.world_id ?? 1n;
+    }
+
+    const topConfeds = await this.prisma.confederations.findMany({
+      where: { parent_id: null },
+      orderBy: [{ reputation: 'desc' }, { id: 'asc' }],
+    });
+
+    const allConfedIds = topConfeds.map((c) => c.id);
+    const confedCountries = await this.prisma.countries.findMany({
+      where: { confederation_id: { in: allConfedIds } },
+      select: { id: true, code: true, name: true, flag_url: true, confederation_id: true },
+      orderBy: { id: 'asc' },
+    });
+
+    // Latest LEAGUE_COEFFICIENT snapshot date for this world (avoids scanning full multi-season history)
+    const latestRankingDateRow = await this.prisma.country_rankings.findFirst({
+      where: {
+        world_id: resolvedWorldId,
+        ranking_type: 'LEAGUE_COEFFICIENT',
+      },
+      orderBy: [{ ranking_date: 'desc' }, { id: 'desc' }],
+      select: { ranking_date: true },
+    });
+
+    const rankingRows = latestRankingDateRow
+      ? await this.prisma.country_rankings.findMany({
+          where: {
+            world_id: resolvedWorldId,
+            ranking_type: 'LEAGUE_COEFFICIENT',
+            ranking_date: latestRankingDateRow.ranking_date,
+          },
+          orderBy: [{ id: 'desc' }],
+          select: { country_id: true, rank: true, previous_rank: true, points: true },
+        })
+      : [];
+    const latestRankingByCountry = new Map<string, { rank: number; previousRank: number | null; points: number }>();
+    for (const row of rankingRows) {
+      const key = row.country_id.toString();
+      if (!latestRankingByCountry.has(key)) {
+        latestRankingByCountry.set(key, {
+          rank: Number(row.rank) || 0,
+          previousRank: row.previous_rank != null && Number(row.previous_rank) > 0 ? Number(row.previous_rank) : null,
+          points: Number(row.points) || 0,
+        });
+      }
+    }
+
+    // Group countries by confederation and pick a top representative country per confederation
+    const countriesByConfed = new Map<string, typeof confedCountries>();
+    for (const country of confedCountries) {
+      if (!country.confederation_id) continue;
+      const key = country.confederation_id.toString();
+      const list = countriesByConfed.get(key) || [];
+      list.push(country);
+      countriesByConfed.set(key, list);
+    }
+
+    const confederationsList = topConfeds
+      .filter((c) => (countriesByConfed.get(c.id.toString())?.length ?? 0) > 0)
+      .map((c) => {
+        const list = [...(countriesByConfed.get(c.id.toString()) || [])];
+        list.sort((a, b) => {
+          const ra = latestRankingByCountry.get(a.id.toString());
+          const rb = latestRankingByCountry.get(b.id.toString());
+          const pa = ra?.points ?? -1;
+          const pb = rb?.points ?? -1;
+          if (pb !== pa) return pb - pa;
+          const rka = ra?.rank || 9999;
+          const rkb = rb?.rank || 9999;
+          if (rka !== rkb) return rka - rkb;
+          return a.name.localeCompare(b.name);
+        });
+        return {
+          id: c.id.toString(),
+          code: c.code,
+          name: c.name,
+          short_name: c.short_name || c.code,
+          continent: c.continent || '',
+          countryCount: list.length,
+          representativeCountryId: list[0]?.id.toString() || '1',
+        };
+      });
+
+    // Determine active confederation
+    let activeConfedId: string | null = confederationId || null;
+    if (!activeConfedId && countryId) {
+      const viewingCountry = await this.prisma.countries.findUnique({
+        where: { id: BigInt(countryId) },
+        select: { confederation_id: true },
+      });
+      activeConfedId = viewingCountry?.confederation_id?.toString() ?? null;
+    }
+    const activeConfed =
+      confederationsList.find((c) => c.id === activeConfedId) || confederationsList[0] || null;
+
+    if (!activeConfed) {
+      return {
+        confederation: null,
+        confederations: [],
+        rankings: [],
+      };
+    }
+
+    const activeCountries = [...(countriesByConfed.get(activeConfed.id) || [])];
+    activeCountries.sort((a, b) => {
+      const ra = latestRankingByCountry.get(a.id.toString());
+      const rb = latestRankingByCountry.get(b.id.toString());
+      const pa = ra?.points ?? -1;
+      const pb = rb?.points ?? -1;
+      if (pb !== pa) return pb - pa;
+      const rka = ra?.rank || 9999;
+      const rkb = rb?.rank || 9999;
+      if (rka !== rkb) return rka - rkb;
+      return a.name.localeCompare(b.name);
+    });
+
+    const rankings = activeCountries.map((country, idx) => {
+      const confedRank = idx + 1;
+      const rankingRow = latestRankingByCountry.get(country.id.toString());
+      const slots = this.computeContinentalSlotsByRank(activeConfed.code, confedRank);
+      return {
+        confedRank,
+        worldRank: rankingRow?.rank || null,
+        previousRank: rankingRow?.previousRank ?? null,
+        country: {
+          id: country.id.toString(),
+          code: country.code,
+          name: country.name,
+          flag_url: country.flag_url,
+        },
+        points: rankingRow?.points ?? 0,
+        slots: {
+          c1: slots.c1,
+          c2: slots.c2,
+          c3: slots.c3,
+          total: slots.c1 + slots.c2 + slots.c3,
+        },
+      };
+    });
+
+    return {
+      confederation: activeConfed,
+      confederations: confederationsList,
+      rankings,
+    };
+  }
+
+  /**
    * Tính toán số suất tham dự Cúp Châu Lục (C1, C2, C3) cho từng quốc gia
    * dựa trên thứ hạng Hệ số giải VĐQG (LEAGUE_COEFFICIENT) trong liên đoàn châu lục.
    */
@@ -3119,36 +3683,8 @@ export class CompetitionsService implements OnModuleInit {
     const confed = country?.confederations_countries_confederation_idToconfederations;
     const confedCode = confed?.code || 'UEFA';
     const rank = country?.country_rankings?.[0]?.rank || 1;
-
-    // LIÊN ĐOÀN 16 QUỐC GIA (AMERICAS: 16 QG, CAF: 16 QG): 4 nhóm hạt giống
-    // 32 C1, 32 C2, 32 C3 vào thẳng Vòng Bảng (0 sơ loại)
-    if (confedCode === 'AMERICAS' || confedCode === 'CONMEBOL' || confedCode === 'CAF') {
-      if (rank <= 4) return { c1: 3, c2: 2, c3: 2, isQualifyingC3: false, rank, confedCode };
-      if (rank <= 8) return { c1: 2, c2: 2, c3: 2, isQualifyingC3: false, rank, confedCode };
-      if (rank <= 12) return { c1: 2, c2: 2, c3: 2, isQualifyingC3: false, rank, confedCode };
-      return { c1: 1, c2: 2, c3: 2, isQualifyingC3: false, rank, confedCode };
-    }
-
-    // LIÊN ĐOÀN 32 QUỐC GIA (UEFA: 32 QG, AFC: 32 QG)
-    // 32 C1, 32 C2, 32 C3 vào thẳng Vòng Bảng (0 sơ loại)
-    // Nhóm 1: Top 1-4 (Có đủ 3 C1, 2 C2, 1 C3)
-    if (rank <= 4) {
-      return { c1: 3, c2: 2, c3: 1, isQualifyingC3: false, rank, confedCode };
-    }
-    // Nhóm 2: Top 5-10 (Có đủ 2 C1, 2 C2, 1 C3)
-    if (rank <= 10) {
-      return { c1: 2, c2: 2, c3: 1, isQualifyingC3: false, rank, confedCode };
-    }
-    // Nhóm 3: Top 11-18 (Có đủ 1 C1, 1 C2, 1 C3)
-    if (rank <= 18) {
-      return { c1: 1, c2: 1, c3: 1, isQualifyingC3: false, rank, confedCode };
-    }
-    // Nhóm 4: Top 19-22 (Có 0 C1, 1 C2, 1 C3)
-    if (rank <= 22) {
-      return { c1: 0, c2: 1, c3: 1, isQualifyingC3: false, rank, confedCode };
-    }
-    // Nhóm 5: Top 23-32 (Nhà vô địch VĐQG vào thẳng Cúp C3)
-    return { c1: 0, c2: 0, c3: 1, isQualifyingC3: false, rank, confedCode };
+    const slots = this.computeContinentalSlotsByRank(confedCode, rank);
+    return { ...slots, rank, confedCode };
   }
 
   // =========================================================================

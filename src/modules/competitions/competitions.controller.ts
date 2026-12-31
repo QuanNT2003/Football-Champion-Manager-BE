@@ -55,6 +55,19 @@ export class CompetitionsController {
     return this.competitionsService.getCompetitionsMenu(validatedCountryId);
   }
 
+  @Get('confederation-rankings')
+  @ApiOperation({ summary: 'Lấy bảng xếp hạng hệ số quốc gia theo châu lục và số suất dự Cúp Châu Lục (C1/C2/C3)' })
+  @ApiQuery({ name: 'countryId', required: false })
+  @ApiQuery({ name: 'confederationId', required: false })
+  async getConfederationRankings(
+    @Query('countryId') countryId?: string,
+    @Query('confederationId') confederationId?: string,
+  ) {
+    const validatedCountryId = parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString();
+    const validatedConfedId = parseOptionalPositiveBigInt(confederationId, 'ID liên đoàn')?.toString();
+    return this.competitionsService.getConfederationRankings(validatedCountryId, validatedConfedId);
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Lấy thông tin chi tiết giải đấu' })
   async getCompetitionById(@Param('id') id: string) {
@@ -201,6 +214,38 @@ export class CompetitionsController {
     return this.competitionsService.getCompetitionHistory(
       parsePositiveBigInt(id, 'ID giải đấu'),
       parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+    );
+  }
+
+  @Get(':id/transfers')
+  @ApiOperation({ summary: 'Lấy danh sách các thương vụ chuyển nhượng cầu thủ của các CLB trong giải ở mùa hiện tại' })
+  @ApiQuery({ name: 'countryId', required: false })
+  @ApiQuery({ name: 'groupId', required: false })
+  async getCompetitionTransfers(
+    @Param('id') id: string,
+    @Query('countryId') countryId?: string,
+    @Query('groupId') groupId?: string,
+  ) {
+    return this.competitionsService.getCompetitionTransfers(
+      parsePositiveBigInt(id, 'ID giải đấu'),
+      parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+      parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
+    );
+  }
+
+  @Get(':id/managers')
+  @ApiOperation({ summary: 'Lấy danh sách biến động HLV trưởng (bổ nhiệm, sa thải, rời ghế) của các CLB trong giải ở mùa hiện tại' })
+  @ApiQuery({ name: 'countryId', required: false })
+  @ApiQuery({ name: 'groupId', required: false })
+  async getCompetitionManagers(
+    @Param('id') id: string,
+    @Query('countryId') countryId?: string,
+    @Query('groupId') groupId?: string,
+  ) {
+    return this.competitionsService.getCompetitionManagers(
+      parsePositiveBigInt(id, 'ID giải đấu'),
+      parseOptionalPositiveBigInt(countryId, 'ID quốc gia')?.toString(),
+      parseOptionalPositiveBigInt(groupId, 'ID bảng đấu')?.toString(),
     );
   }
 
