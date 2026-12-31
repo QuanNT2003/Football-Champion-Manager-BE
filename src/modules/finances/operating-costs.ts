@@ -2,6 +2,7 @@ import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { cashCents } from './finance-report';
 import { realFinanceWeek } from './real-finance-week';
+import { computeFinancialDirectorEffects } from '@/common/director-effects';
 
 export const MAINTENANCE_PER_LEVEL = 50000;
 export const STADIUM_MAINTENANCE_PER_SEAT = 10;
@@ -15,7 +16,7 @@ interface OperatingAccount {
 
 export async function loadOperatingCosts(tx: Prisma.TransactionClient, scope: { worldId: bigint } | { clubId: bigint }) {
   const filter = 'worldId' in scope ? Prisma.sql`c.world_id = ${scope.worldId}` : Prisma.sql`fa.club_id = ${scope.clubId}`;
-  return tx.$queryRaw<OperatingAccount[]>(Prisma.sql`
+  const accounts = await tx.$queryRaw<OperatingAccount[]>(Prisma.sql`
     SELECT fa.id AS account_id, fa.club_id,
       CAST(ROUND(COALESCE((
         SELECT SUM(pc.salary) FROM player_contracts pc
@@ -41,6 +42,49 @@ export async function loadOperatingCosts(tx: Prisma.TransactionClient, scope: { 
     WHERE ${filter} AND fa.id = (SELECT MIN(canonical.id) FROM financial_accounts canonical WHERE canonical.club_id = fa.club_id)
     ORDER BY fa.id
   `);
+
+  if (!accounts.length || typeof tx.staff_contracts?.findMany !== 'function') {
+    return accounts;
+  }
+
+  const clubIds = accounts.map(a => a.club_id);
+  const directorContracts = await tx.staff_contracts.findMany({
+    where: { club_id: { in: clubIds }, role: 'FINANCIAL_DIRECTOR', status: 'ACTIVE' },
+    include: {
+      staff: {
+        select: {
+          ovr: true,
+          staff_attributes: { select: { man_management: true, determination: true, adaptability: true } },
+        },
+      },
+    },
+    orderBy: { id: 'desc' },
+  });
+
+  if (!directorContracts.length) return accounts;
+
+  const discountByClub = new Map<string, number>();
+  for (const dc of directorContracts) {
+    const key = dc.club_id.toString();
+    if (discountByClub.has(key)) continue;
+    const { maintenanceDiscountRate } = computeFinancialDirectorEffects(dc.staff ?? null);
+    if (maintenanceDiscountRate > 0) {
+      discountByClub.set(key, maintenanceDiscountRate);
+    }
+  }
+
+  if (!discountByClub.size) return accounts;
+
+  return accounts.map(account => {
+    const discount = discountByClub.get(account.club_id.toString()) ?? 0;
+    if (discount <= 0) return account;
+    const factor = 1 - discount;
+    return {
+      ...account,
+      maintenance: Math.round(Number(account.maintenance) * factor * 100) / 100,
+      stadium_maintenance: Math.round(Number(account.stadium_maintenance) * factor * 100) / 100,
+    };
+  });
 }
 
 async function postCashEntries(tx: Prisma.TransactionClient, entries: Prisma.financial_transactionsCreateManyInput[]) {

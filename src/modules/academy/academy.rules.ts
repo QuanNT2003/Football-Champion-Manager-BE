@@ -2,6 +2,7 @@ import { Prisma, players_preferred_foot } from '@prisma/client';
 import { NameGenerator } from '../../common/utils/name-generator';
 import { AvatarGenerator } from '../../common/utils/avatar-generator';
 import { defaultStyleForPosition, PlayStyle, PLAYER_TACTIC_HABITS as habitKeys, PlayerTacticsCreateData } from '../../common/player-play-styles';
+import { YouthDirectorEffects } from '../../common/director-effects';
 
 /** All contracts use season_number in end_season_id so multi-world season PKs never shorten contracts. */
 export function academyContractExpirationWhere(
@@ -15,14 +16,18 @@ export function academyContractExpirationWhere(
   };
 }
 
-export function academyRules(level: number) {
+export function academyRules(level: number, youthDirector?: YouthDirectorEffects | null) {
   const academyLevel = Math.max(1, Math.min(10, Math.trunc(level) || 1));
+  const eliteBonus = youthDirector?.active ? youthDirector.eliteProbabilityBonus : 0;
+  const maxOvrBonus = youthDirector?.active ? youthDirector.maxOvrBonus : 0;
+  const minPotentialBonus = youthDirector?.active ? youthDirector.minPotentialBonus : 0;
   return {
     level: academyLevel,
     candidateCount: 5 + Math.floor(academyLevel / 2),
-    eliteProbability: academyLevel * 0.03,
+    eliteProbability: Math.min(0.4, academyLevel * 0.03 + eliteBonus),
     minOvr: 20 + academyLevel * 2,
-    maxOvr: 34 + academyLevel * 2,
+    maxOvr: 34 + academyLevel * 2 + maxOvrBonus,
+    minPotentialBonus,
   };
 }
 
@@ -58,14 +63,15 @@ export function generateCandidate(
   position: { id: bigint; code: string },
   playStyles: PlayStyle[],
   random: () => number = Math.random,
+  youthDirector?: YouthDirectorEffects | null,
 ) {
-  const rules = academyRules(level);
+  const rules = academyRules(level, youthDirector);
   const integer = (min: number, max: number) => min + Math.floor(random() * (max - min + 1));
   const age = integer(14, 16);
-  // Each candidate gets an independent roll; 30% is a probability, not a quota per intake.
+  // Each candidate gets an independent roll; eliteProbability is a probability, not a quota per intake.
   const potential = random() < rules.eliteProbability
     ? integer(80, 99)
-    : integer(45 + rules.level * 2, 79);
+    : integer(Math.min(78, 45 + rules.level * 2 + rules.minPotentialBonus), 79);
   const ovr = Math.min(potential, integer(rules.minOvr, rules.maxOvr) + (age - 14) * 2);
   const seed = integer(1, 0x7fffffff);
   const name = NameGenerator.generatePlayerName(Number(nationalityId), seed);

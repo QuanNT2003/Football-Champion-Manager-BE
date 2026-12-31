@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { calculateDynamicOvr } from '../players/players.service';
 import { getAiProfileConfig } from '../competitions/ai-club-maintenance.rules';
+import { computeYouthDirectorEffects } from '@/common/director-effects';
 import { ScheduleTrainingDto } from './dto';
 import {
   agePenalty, categoryCoachAttribute, coachTrainingSquad, drillAttributes, DRILL_GAIN_WEIGHTS, FITNESS_PER_DRILL, groupCoaches,
@@ -83,7 +84,7 @@ export class TrainingService {
   }
 
   private async environment(db: Db, clubId: bigint, squadType: TrainingSquad) {
-    const [facility, contracts, tactic] = await Promise.all([
+    const [facility, contracts, tactic, youthDirectorContract] = await Promise.all([
       db.facilities.findFirst({
         where: { club_id: clubId, facility_types: { code: 'TRAINING_GROUND' } }, include: { facility_levels: true },
       }),
@@ -95,15 +96,26 @@ export class TrainingService {
         where: { club_id: clubId, squad_type: { in: squadType === 'FIRST_TEAM' ? ['FIRST_TEAM'] : ['YOUTH_U19', 'YOUTH_U21'] } },
         orderBy: [{ squad_type: 'desc' }, { id: 'desc' }],
       }),
+      squadType === 'YOUTH' && typeof db.staff_contracts?.findFirst === 'function'
+        ? db.staff_contracts.findFirst({
+            where: { club_id: clubId, role: 'YOUTH_DIRECTOR', status: 'ACTIVE' },
+            include: { staff: { select: { staff_attributes: { select: { youth_dev: true, judge_potential: true } } } } },
+            orderBy: { id: 'desc' },
+          })
+        : Promise.resolve(null),
     ]);
     const level = Math.max(1, facility?.facility_levels.level ?? 1);
     const teamContracts = contracts.filter(contract => coachTrainingSquad(contract) === squadType);
     const head = teamContracts.find(contract => contract.role === (squadType === 'YOUTH' ? 'HEAD_COACH_YOUTH' : 'HEAD_COACH'))
       ?? teamContracts.find(contract => contract.role === 'HEAD_COACH');
+    const youthDirectorBonus = squadType === 'YOUTH'
+      ? computeYouthDirectorEffects(youthDirectorContract?.staff?.staff_attributes ?? null).youthTrainingChanceBonus
+      : 0;
     return {
       level, levelBonus: (level - 1) * 5, coaches: groupCoaches(teamContracts, squadType),
       headCoach: head ? { id: head.staff_id.toString(), name: head.staff.name } : null,
       style: recommendedStyle(tactic, head?.staff.tactical_style),
+      youthDirectorBonus,
     };
   }
 
@@ -269,7 +281,7 @@ export class TrainingService {
         const penalty = agePenalty(player.age, player.squad_type);
         const mentality = trainingMentality(player.age, player.player_mentality);
         const drills = plan.map(drill => {
-          const chance = trainingChance(environment.level, drill.coach.skill, penalty, mentality.totalBonus);
+          const chance = trainingChance(environment.level, drill.coach.skill, penalty, mentality.totalBonus + environment.youthDirectorBonus);
           const gains: ReturnType<typeof rollDrill> = [];
           if (ovr < player.potential) {
             // Roll on a copy, then accept individual gains only while below the potential ceiling.

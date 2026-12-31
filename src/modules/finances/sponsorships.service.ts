@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { MAX_SPONSORSHIPS, rollSponsorshipAmount, selectSponsors, sponsorshipProfile } from './sponsorship.rules';
+import { computeFinancialDirectorEffects } from '@/common/director-effects';
 
 @Injectable()
 export class SponsorshipsService {
@@ -34,16 +35,33 @@ export class SponsorshipsService {
         data: { status: 'EXPIRED' },
       });
     }
-    const facility = await tx.facilities.findFirst({
-      where: { club_id: clubId, facility_types: { code: 'COMMERCIAL_OFFICE' }, status: { in: ['OPERATIONAL', 'ACTIVE', 'UPGRADING'] } },
-      include: { facility_levels: true },
-    });
+    const [facility, directorContract] = await Promise.all([
+      tx.facilities.findFirst({
+        where: { club_id: clubId, facility_types: { code: 'COMMERCIAL_OFFICE' }, status: { in: ['OPERATIONAL', 'ACTIVE', 'UPGRADING'] } },
+        include: { facility_levels: true },
+      }),
+      typeof tx.staff_contracts?.findFirst === 'function'
+        ? tx.staff_contracts.findFirst({
+            where: { club_id: clubId, role: 'FINANCIAL_DIRECTOR', status: 'ACTIVE' },
+            include: {
+              staff: {
+                select: {
+                  ovr: true,
+                  staff_attributes: { select: { man_management: true, determination: true, adaptability: true } },
+                },
+              },
+            },
+            orderBy: { id: 'desc' },
+          })
+        : Promise.resolve(null),
+    ]);
     const financeLevel = facility?.facility_levels.level ?? 0;
-    return { club, season, financeLevel };
+    const financialDirector = computeFinancialDirectorEffects(directorContract?.staff ?? null);
+    return { club, season, financeLevel, financialDirector };
   }
 
   private async summary(tx: Prisma.TransactionClient, context: Awaited<ReturnType<SponsorshipsService['context']>>) {
-    const { club, season, financeLevel } = context;
+    const { club, season, financeLevel, financialDirector } = context;
     const rows = await tx.club_sponsorships.findMany({
       where: { club_id: club.id, season_id: season.id }, include: { sponsors: true }, orderBy: [{ amount: 'desc' }, { id: 'asc' }],
     });
@@ -52,7 +70,7 @@ export class SponsorshipsService {
     const signedCount = rows.filter(row => row.status !== 'OFFERED').length;
     return {
       season_id: season.id, season_name: season.name, season_number: season.season_number, reputation: club.reputation,
-      finance_level: financeLevel, max_contracts: MAX_SPONSORSHIPS, signed_count: signedCount,
+      finance_level: financeLevel, financial_director: financialDirector, max_contracts: MAX_SPONSORSHIPS, signed_count: signedCount,
       available_slots: Math.max(0, MAX_SPONSORSHIPS - signedCount),
       total_income: contracts.reduce((sum, row) => sum + Number(row.amount), 0),
       offers: rows.filter(row => row.status === 'OFFERED').map(row => this.serialize(row)),
@@ -78,18 +96,18 @@ export class SponsorshipsService {
   async openOffers(userId: bigint, clubId: bigint) {
     return this.prisma.$transaction(async tx => {
       const context = await this.context(tx, userId, clubId);
-      const { club, season, financeLevel } = context;
+      const { club, season, financeLevel, financialDirector } = context;
       const existing = await tx.club_sponsorships.count({ where: { club_id: clubId, season_id: season.id } });
       if (existing < MAX_SPONSORSHIPS) {
         const currency = await tx.currencies.findUnique({ where: { code: 'CASH' } });
         if (!currency?.is_active || currency.type !== 'SOFT') throw new BadRequestException({ code: 'SPONSORSHIP_CASH_NOT_CONFIGURED', message: 'Chưa cấu hình tiền CASH' });
-        const profile = sponsorshipProfile(club.reputation, financeLevel);
+        const profile = sponsorshipProfile(club.reputation, financeLevel, financialDirector);
         const sponsors = selectSponsors(await tx.sponsors.findMany({ where: { club_sponsorships: { none: { club_id: clubId, season_id: season.id } } }, orderBy: { id: 'asc' } }), profile.offerCount - existing, profile.appeal);
         if (!sponsors.length) throw new BadRequestException({ code: 'SPONSORSHIP_NO_SPONSORS', message: 'Chưa có nhà tài trợ trong hệ thống' });
         await tx.club_sponsorships.createMany({ data: sponsors.map(sponsor => ({
           club_id: clubId, sponsor_id: sponsor.id, season_id: season.id,
           start_date: new Date(), end_date: season.end_date,
-          amount: rollSponsorshipAmount(profile.appeal), currency_id: currency.id, status: 'OFFERED',
+          amount: rollSponsorshipAmount(profile.appeal, Math.random, financialDirector.sponsorshipAmountMultiplier), currency_id: currency.id, status: 'OFFERED',
         })) });
       }
       return this.summary(tx, context);

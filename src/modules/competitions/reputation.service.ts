@@ -389,9 +389,8 @@ export class ReputationService {
             : null;
       if (!stage) continue;
 
-      const csKey = t.competition_season_id ?? t.competition_id;
       recordCupStage(
-        csKey,
+        t.competition_id,
         t.club_id,
         comp.competition_type,
         Number(comp.tier ?? 0),
@@ -437,7 +436,7 @@ export class ReputationService {
 
         if (m.home_club_id) {
           recordCupStage(
-            m.competition_season_id,
+            comp.id,
             m.home_club_id,
             comp.competition_type,
             Number(comp.tier ?? 0),
@@ -447,7 +446,7 @@ export class ReputationService {
         }
         if (m.away_club_id) {
           recordCupStage(
-            m.competition_season_id,
+            comp.id,
             m.away_club_id,
             comp.competition_type,
             Number(comp.tier ?? 0),
@@ -627,7 +626,8 @@ export class ReputationService {
         },
       });
 
-      const staffDeltaMap = new Map<string, { id: bigint; currentRep: number; delta: number }>();
+      // Deduplicate by (club_id, staff_id, isYouthStaff) keeping the highest absolute scaled delta so duplicate legacy contracts never double-credit
+      const bestPerClubStaff = new Map<string, { id: bigint; currentRep: number; delta: number }>();
       for (const sc of contracts) {
         if (!sc.staff || sc.staff.is_retired) continue;
         const cKey = sc.club_id.toString();
@@ -643,16 +643,25 @@ export class ReputationService {
         const scaled = scaleStaffEndOfSeasonDelta(clubDelta, String(sc.role ?? ''));
         if (scaled === 0) continue;
 
-        const sKey = sc.staff_id.toString();
-        const prev = staffDeltaMap.get(sKey);
-        if (prev) {
-          prev.delta += scaled;
-        } else {
-          staffDeltaMap.set(sKey, {
+        const dedupeKey = `${cKey}:${sc.staff_id}:${isYouthStaff ? 'Y' : 'S'}`;
+        const existing = bestPerClubStaff.get(dedupeKey);
+        if (!existing || Math.abs(scaled) > Math.abs(existing.delta)) {
+          bestPerClubStaff.set(dedupeKey, {
             id: sc.staff_id,
             currentRep: Number(sc.staff.reputation ?? 1000),
             delta: scaled,
           });
+        }
+      }
+
+      const staffDeltaMap = new Map<string, { id: bigint; currentRep: number; delta: number }>();
+      for (const entry of bestPerClubStaff.values()) {
+        const sKey = entry.id.toString();
+        const prev = staffDeltaMap.get(sKey);
+        if (prev) {
+          prev.delta += entry.delta;
+        } else {
+          staffDeltaMap.set(sKey, { ...entry });
         }
       }
 

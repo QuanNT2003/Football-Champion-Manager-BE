@@ -5,6 +5,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AcademyProfile, academyRules, generateCandidate } from './academy.rules';
+import { computeYouthDirectorEffects, YouthDirectorEffects } from '../../common/director-effects';
 import { playerTacticsForCreate, PlayerTacticsCreateData } from '../../common/player-play-styles';
 import { youthSquadLimit, youthTeamLimitError } from '../players/squad-limits';
 
@@ -127,6 +128,18 @@ export class AcademyService implements OnApplicationBootstrap {
     });
   }
 
+  private async getClubYouthDirectorEffects(tx: Tx, clubId: bigint): Promise<YouthDirectorEffects> {
+    if (typeof tx.staff_contracts?.findFirst !== 'function') {
+      return computeYouthDirectorEffects(null);
+    }
+    const directorContract = await tx.staff_contracts.findFirst({
+      where: { club_id: clubId, role: 'YOUTH_DIRECTOR', status: 'ACTIVE' },
+      include: { staff: { select: { staff_attributes: { select: { youth_dev: true, judge_potential: true } } } } },
+      orderBy: { id: 'desc' },
+    });
+    return computeYouthDirectorEffects(directorContract?.staff?.staff_attributes ?? null);
+  }
+
   private async materializePool(tx: Tx, intake: Awaited<ReturnType<AcademyService['ensureIntake']>>, countryId: bigint, seasonNumber: number) {
     if (intake.academy_level_snapshot === null) {
       throw new BadRequestException('Lứa tuyển sinh cũ chưa có dữ liệu ứng viên. Cần chuyển đổi dữ liệu trước khi chiêu mộ.');
@@ -134,13 +147,16 @@ export class AcademyService implements OnApplicationBootstrap {
     if (intake.status !== 'PENDING') return;
     const count = await tx.youth_intake_candidates.count({ where: { youth_intake_id: intake.id } });
     if (count === 0) {
-      const positions = await tx.positions.findMany({ orderBy: { id: 'asc' }, select: { id: true, code: true } });
-      const playStyles = await tx.play_styles.findMany({ orderBy: { id: 'asc' } });
+      const [positions, playStyles, youthDirector] = await Promise.all([
+        tx.positions.findMany({ orderBy: { id: 'asc' }, select: { id: true, code: true } }),
+        tx.play_styles.findMany({ orderBy: { id: 'asc' } }),
+        this.getClubYouthDirectorEffects(tx, intake.club_id),
+      ]);
       if (!positions.length) throw new BadRequestException('Chưa có danh mục vị trí cầu thủ');
       const candidates = Array.from({ length: intake.player_count }, () => {
         const position = positions[Math.floor(Math.random() * positions.length)];
         return {
-          ...generateCandidate(intake.academy_level_snapshot, countryId, seasonNumber, position, playStyles),
+          ...generateCandidate(intake.academy_level_snapshot, countryId, seasonNumber, position, playStyles, Math.random, youthDirector),
           youth_intake_id: intake.id,
         };
       });
@@ -182,14 +198,16 @@ export class AcademyService implements OnApplicationBootstrap {
         },
         orderBy: [{ ovr: 'desc' }, { id: 'asc' }],
       });
-      const academyLevel = academyRules(context.club.facilities[0]?.facility_levels.level ?? 1).level;
+      const youthDirector = await this.getClubYouthDirectorEffects(tx, clubId);
+      const academyLevel = academyRules(context.club.facilities[0]?.facility_levels.level ?? 1, youthDirector).level;
       const youthLimit = youthSquadLimit(academyLevel);
       const youthCount = roster.length;
       return {
         season: { id: context.season.id, name: context.season.name, number: context.season.season_number },
         academyLevel,
         intakeLevel: intake.academy_level_snapshot,
-        rules: intake.academy_level_snapshot === null ? null : academyRules(intake.academy_level_snapshot),
+        rules: intake.academy_level_snapshot === null ? null : academyRules(intake.academy_level_snapshot, youthDirector),
+        youthDirector,
         youthLimit,
         youthCount,
         isYouthFull: youthCount >= youthLimit,
