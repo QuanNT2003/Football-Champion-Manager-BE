@@ -12,8 +12,8 @@ const {
 } = require('../dist/modules/transfers/ai-transfer-offers.rules');
 const { AiTransferOffersService } = require('../dist/modules/transfers/ai-transfer-offers.service');
 
-test('AI_TRANSFER_OFFERS_CRON runs once daily at 00:30 UTC', () => {
-  assert.equal(AI_TRANSFER_OFFERS_CRON, '0 30 0 * * *');
+test('AI_TRANSFER_OFFERS_CRON runs twice daily at 11:30 and 23:30 UTC', () => {
+  assert.equal(AI_TRANSFER_OFFERS_CRON, '0 30 11,23 * * *');
 });
 
 test('calculateAiMentalityAdjustment reflects hidden attributes from player_mentality', () => {

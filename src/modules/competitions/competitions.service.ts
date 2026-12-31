@@ -1,5 +1,5 @@
 import { Prisma } from '@prisma/client';
-import { purgePreviousSeasonFinances } from '../finances/season-finances';
+import { paySeasonPrize, purgePreviousSeasonFinances } from '../finances/season-finances';
 import { competitionPlayerStatistics } from './competition-player-statistics';
 import { consolidatePlayerStatistics } from '../players/player-statistics';
 import { isFinishedMatch, singleMatchWinner, twoLegWinner } from '../matches/match-result.rules';
@@ -19,6 +19,15 @@ import {
   ContinentalSlotsInfo,
   selectDefaultRoundNo,
 } from './competition-standings-rules';
+import {
+  buildCompetitionPrizeRules,
+  CompetitionPrizeRowKey,
+  DbCompetitionPrizeLike,
+  DbCountryPrizeModifierLike,
+  loadCompetitionPrizeRulesFromDb,
+  resolvePrizeAmountForRank,
+  resolvePrizeAmountForStage,
+} from './competition-prize-rules';
 import { AcademyService } from '../academy/academy.service';
 import { BadRequestException, ConflictException, Injectable, NotFoundException, OnModuleInit, Optional, Logger } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -1118,11 +1127,22 @@ export class CompetitionsService implements OnModuleInit {
 
     const { seasons, mostTitles } = buildCompetitionHistorySummary(Array.from(seasonMap.values()));
 
+    const prizeRules = await loadCompetitionPrizeRulesFromDb(this.prisma, {
+      competitionId: comp.id,
+      competitionType: comp.competition_type,
+      scope: comp.scope,
+      participantType: comp.participant_type,
+      tier: comp.tier,
+      teamCount: comp.total_teams,
+      countryId: isDomestic && countryId ? BigInt(countryId) : null,
+    });
+
     return {
       competitionId: competitionId.toString(),
       competitionName: comp.name,
       seasons,
       mostTitles,
+      prizeRules,
     };
   }
 
@@ -3502,14 +3522,45 @@ export class CompetitionsService implements OnModuleInit {
       (await this.prisma.currencies.findFirst({ where: { is_active: true }, orderBy: { id: 'asc' } }));
     const currencyId = defaultCurrency?.id || 1n;
 
-    // Định mức tiền thưởng (CASH) theo thứ hạng giải đấu
-    const prizeScaleByTier: Record<number, { first: number; second: number; top4: number; rest: number }> = {
-      1: { first: 20000000, second: 12000000, top4: 8000000, rest: 2000000 },
-      2: { first: 10000000, second: 6000000, top4: 4000000, rest: 1000000 },
-      3: { first: 5000000, second: 3000000, top4: 2000000, rest: 500000 },
-      4: { first: 2500000, second: 1500000, top4: 1000000, rest: 300000 },
-      5: { first: 1000000, second: 600000, top4: 400000, rest: 100000 },
-    };
+    // Preload `competition_prizes` & `country_prize_modifiers` templates for all domestic competitions
+    const domesticCompIds = Array.from(new Set<bigint>(domesticCompSeasons.map((cs) => cs.competition_id)));
+    const dbPrizesByCompId = new Map<string, DbCompetitionPrizeLike[]>();
+    const dbModifiersByCompId = new Map<string, DbCountryPrizeModifierLike[]>();
+
+    if (domesticCompIds.length > 0 && typeof this.prisma.competition_prizes?.findMany === 'function') {
+      try {
+        const templatePrizes = await this.prisma.competition_prizes.findMany({
+          where: { competition_id: { in: domesticCompIds }, competition_season_id: null },
+          select: { competition_id: true, prize_type: true, amount: true, rank_from: true, rank_to: true },
+        });
+        for (const p of templatePrizes) {
+          if (p.competition_id == null) continue;
+          const key = p.competition_id.toString();
+          const list = dbPrizesByCompId.get(key) || [];
+          list.push(p);
+          dbPrizesByCompId.set(key, list);
+        }
+      } catch {
+        // Fallback to defaults if competition_id column is not yet migrated
+      }
+    }
+
+    if (domesticCompIds.length > 0 && typeof this.prisma.country_prize_modifiers?.findMany === 'function') {
+      try {
+        const modifiers = await this.prisma.country_prize_modifiers.findMany({
+          where: { competition_id: { in: domesticCompIds } },
+          select: { competition_id: true, min_rank: true, max_rank: true, multiplier: true },
+        });
+        for (const mod of modifiers) {
+          const key = mod.competition_id.toString();
+          const list = dbModifiersByCompId.get(key) || [];
+          list.push(mod);
+          dbModifiersByCompId.set(key, list);
+        }
+      } catch {
+        // Fallback to defaults
+      }
+    }
 
     const countryIds = Array.from(new Set<bigint>(
       domesticCompSeasons.map((cs) => cs.country_id).filter((id): id is bigint => id !== null && id !== undefined),
@@ -3547,27 +3598,25 @@ export class CompetitionsService implements OnModuleInit {
           : stage?.stage_standings?.length > 0
             ? [stage.stage_standings]
             : [];
-      const scale = prizeScaleByTier[tier] || prizeScaleByTier[1];
-
       const countryRank = cs.country_id ? countryRankById.get(cs.country_id) || 20 : 20;
-      const countryMultiplier = countryRank <= 4 ? 2.0
-        : countryRank <= 10 ? 1.5
-          : countryRank <= 18 ? 1.2
-            : countryRank <= 25 ? 1.0
-              : 0.8;
+      const prizeRules = buildCompetitionPrizeRules({
+        competitionId: cs.competition_id,
+        competitionType: cs.competitions?.competition_type,
+        scope: cs.competitions?.scope,
+        participantType: cs.competitions?.participant_type,
+        tier,
+        teamCount: cs.competitions?.total_teams || 16,
+        countryRank,
+        dbPrizes: dbPrizesByCompId.get(cs.competition_id.toString()),
+        dbModifiers: dbModifiersByCompId.get(cs.competition_id.toString()),
+      });
 
       for (const standings of groupTables) {
         for (let i = 0; i < standings.length; i++) {
           const s = standings[i];
           if (!s.club_id) continue;
           const rank = i + 1;
-          let basePrize = scale.rest;
-          if (rank === 1) basePrize = scale.first;
-          else if (rank === 2) basePrize = scale.second;
-          else if (rank <= 4) basePrize = scale.top4;
-
-          // Tiền thưởng thực tế = Định mức gốc x Hệ số quốc gia
-          const prizeAmount = Math.round(basePrize * countryMultiplier);
+          const prizeAmount = resolvePrizeAmountForRank(prizeRules, rank);
           if (prizeAmount > 0) {
             prizePlans.push({
               clubId: s.club_id,
@@ -3768,17 +3817,174 @@ export class CompetitionsService implements OnModuleInit {
       }
     }
 
-    // Chi trả tiền thưởng Cúp Châu Lục CỐ ĐỊNH 100% (C1, C2, C3 - không nhân hệ số quốc gia)
+    // Chi trả tiền thưởng Cúp Châu Lục CỐ ĐỊNH 100% (C1, C2, C3 - đọc từ competition_prizes)
     const contPrizeResult = await this.continentalCoefficientService.distributeContinentalFixedPrizes(completedSeason);
     totalPrizesDistributed += contPrizeResult.totalContinentalPrizes;
     clubsRewardedCount += contPrizeResult.clubsRewardedCount;
+
+    // Chi trả tiền thưởng Cúp Quốc Gia, Siêu Cúp & Cúp Trẻ U21 (đọc từ competition_prizes & country_prize_modifiers)
+    const cupPrizeResult = await this.distributeDomesticAndYouthCupPrizes(completedSeason, currencyId);
+    totalPrizesDistributed += cupPrizeResult.totalCupPrizes;
+    clubsRewardedCount += cupPrizeResult.clubsRewardedCount;
 
     return {
       totalPrizesDistributed,
       clubsRewardedCount,
       objectivesProcessedCount,
       continentalPrizesDistributed: contPrizeResult.totalContinentalPrizes,
+      domesticAndYouthCupPrizesDistributed: cupPrizeResult.totalCupPrizes,
     };
+  }
+
+  /**
+   * Trao tiền thưởng cuối mùa cho Cúp Quốc Gia (`DOMESTIC_CUP`), Siêu Cúp Quốc Gia (`DOMESTIC_SUPER_CUP`),
+   * và các Cúp Trẻ U21 (`DOMESTIC_YOUTH_CUP`, `INVITATIONAL_YOUTH_CUP`) theo vòng cao nhất đạt được.
+   */
+  private async distributeDomesticAndYouthCupPrizes(
+    completedSeason: any,
+    currencyId: bigint,
+  ): Promise<{ totalCupPrizes: number; clubsRewardedCount: number }> {
+    let totalCupPrizes = 0;
+    let clubsRewardedCount = 0;
+
+    if (typeof this.prisma.competition_seasons?.findMany !== 'function') {
+      return { totalCupPrizes, clubsRewardedCount };
+    }
+
+    const cupCompSeasons = await this.prisma.competition_seasons.findMany({
+      where: {
+        season_id: completedSeason.id,
+        competitions: {
+          competition_type: {
+            in: ['DOMESTIC_CUP', 'DOMESTIC_SUPER_CUP', 'DOMESTIC_YOUTH_CUP', 'INVITATIONAL_YOUTH_CUP'],
+          },
+        },
+      },
+      include: {
+        competitions: true,
+        competition_stages: { select: { id: true, stage_type: true, name: true } },
+      },
+    });
+
+    const classifyCupRound = (roundNameRaw?: string | null): { rank: number; key: CompetitionPrizeRowKey; label: string } | null => {
+      const name = (roundNameRaw || '').toLowerCase();
+      if (isStrictFinalRoundOrStage(roundNameRaw)) return { rank: 2, key: 'RUNNER_UP', label: 'Á Quân' };
+      if (name.includes('semi') || name.includes('bán kết')) return { rank: 4, key: 'SEMI_FINAL', label: 'Bán Kết' };
+      if (name.includes('quarter') || name.includes('tứ kết')) return { rank: 8, key: 'QUARTER_FINAL', label: 'Tứ Kết' };
+      if (name.includes('16') || name.includes('1/8') || name.includes('vòng 1/8')) return { rank: 16, key: 'ROUND_16', label: 'Vòng 1/8' };
+      return null;
+    };
+
+    for (const cs of cupCompSeasons) {
+      const comp = cs.competitions;
+      if (!comp) continue;
+
+      const prizeRules = await loadCompetitionPrizeRulesFromDb(this.prisma, {
+        competitionId: cs.competition_id,
+        competitionType: comp.competition_type,
+        scope: comp.scope,
+        participantType: comp.participant_type,
+        tier: comp.tier,
+        teamCount: comp.total_teams,
+        competitionSeasonId: cs.id,
+        countryId: cs.country_id ?? null,
+        worldId: completedSeason.world_id ?? null,
+      });
+      if (!prizeRules.hasPrizePool) continue;
+
+      const bestTierByClub = new Map<string, { clubId: bigint; rank: number; prize: number; label: string }>();
+      const upgradeClubTier = (clubId: bigint, rank: number, prize: number, label: string) => {
+        if (prize <= 0) return;
+        const key = clubId.toString();
+        const prev = bestTierByClub.get(key);
+        if (!prev || rank < prev.rank) {
+          bestTierByClub.set(key, { clubId, rank, prize, label });
+        }
+      };
+
+      const knockoutStageIds = (cs.competition_stages || [])
+        .filter((st: any) => st.stage_type === 'KNOCKOUT')
+        .map((st: any) => st.id);
+
+      const matchesWhere: any = {
+        competition_season_id: cs.id,
+        status: { in: ['FINISHED', 'COMPLETED'] },
+        home_score: { not: null },
+        away_score: { not: null },
+      };
+      if (knockoutStageIds.length > 0 && comp.competition_type !== 'DOMESTIC_SUPER_CUP') {
+        matchesWhere.stage_id = { in: knockoutStageIds };
+      }
+
+      const matches = await this.prisma.matches.findMany({
+        where: matchesWhere,
+        include: { stage_rounds: { select: { name: true, round_no: true } } },
+      });
+
+      const championPrize = resolvePrizeAmountForStage(prizeRules, 'CHAMPION');
+      const runnerUpPrize = resolvePrizeAmountForStage(prizeRules, 'RUNNER_UP');
+
+      for (const m of matches) {
+        const rName = m.stage_rounds?.name || '';
+        const isFinal =
+          comp.competition_type === 'DOMESTIC_SUPER_CUP' || isStrictFinalRoundOrStage(rName);
+
+        if (isFinal) {
+          const winnerId = singleMatchWinner(m as any);
+          if (m.home_club_id) {
+            const isWinner = winnerId === m.home_club_id;
+            upgradeClubTier(
+              m.home_club_id,
+              isWinner ? 1 : 2,
+              isWinner ? championPrize : runnerUpPrize,
+              isWinner ? 'Vô Địch' : 'Á Quân',
+            );
+          }
+          if (m.away_club_id) {
+            const isWinner = winnerId === m.away_club_id;
+            upgradeClubTier(
+              m.away_club_id,
+              isWinner ? 1 : 2,
+              isWinner ? championPrize : runnerUpPrize,
+              isWinner ? 'Vô Địch' : 'Á Quân',
+            );
+          }
+        } else {
+          const tierInfo = classifyCupRound(rName);
+          if (!tierInfo) continue;
+          const stagePrize = resolvePrizeAmountForStage(prizeRules, tierInfo.key);
+          if (m.home_club_id) upgradeClubTier(m.home_club_id, tierInfo.rank, stagePrize, tierInfo.label);
+          if (m.away_club_id) upgradeClubTier(m.away_club_id, tierInfo.rank, stagePrize, tierInfo.label);
+        }
+      }
+
+      const category =
+        comp.competition_type === 'DOMESTIC_CUP'
+          ? 'NATIONAL_CUP_PRIZE'
+          : comp.competition_type === 'DOMESTIC_SUPER_CUP'
+          ? 'SUPER_CUP_PRIZE'
+          : 'YOUTH_CUP_PRIZE';
+
+      for (const entry of bestTierByClub.values()) {
+        const paid = await paySeasonPrize(this.prisma, {
+          clubId: entry.clubId,
+          seasonId: completedSeason.id,
+          seasonDay: completedSeason.total_days || 36,
+          competitionSeasonId: cs.id,
+          amount: entry.prize,
+          rank: entry.rank,
+          currencyId,
+          category,
+          description: `Tiền thưởng ${cs.name} (${entry.label}) - Mùa ${completedSeason.season_number}`,
+        });
+        if (paid) {
+          totalCupPrizes += entry.prize;
+          clubsRewardedCount++;
+        }
+      }
+    }
+
+    return { totalCupPrizes, clubsRewardedCount };
   }
 
   // =========================================================================

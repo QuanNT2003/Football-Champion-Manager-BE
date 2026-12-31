@@ -7,8 +7,8 @@ import {
 } from '../competitions/ai-club-maintenance.rules';
 import { isYouthSquadType } from '../players/squad-limits';
 
-/** Runs once daily at 00:30 UTC (after 00:00 advanceDay/settleDay, 00:10 rankings, 00:20 AI staff lifecycle). */
-export const AI_TRANSFER_OFFERS_CRON = '0 30 0 * * *';
+/** Runs twice daily at 11:30 and 23:30 UTC (mid-day response + pre-midnight pass before 00:00 advanceDay closes transfer windows). */
+export const AI_TRANSFER_OFFERS_CRON = '0 30 11,23 * * *';
 
 export interface AiPlayerMentalityInput {
   professionalism?: number | null;

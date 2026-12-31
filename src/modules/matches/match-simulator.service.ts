@@ -13,6 +13,11 @@ import { updateMatchRankingPoints } from './match-ranking';
 import { engineTraits } from '@/common/player-play-styles';
 import { PLAYER_FIT_MODEL, positionAbilityAt } from './player-suitability';
 import { MATCH_EXECUTION_MODEL_V2 } from './match-engine-v2-6-policy';
+import {
+  loadCompetitionPrizeRulesFromDb,
+  MATCHDAY_TICKET_PRICE_CASH,
+  resolveMatchBonusAmounts,
+} from '../competitions/competition-prize-rules';
 
 const MATCH_TRANSACTION_TIMEOUT_MS = 30_000;
 
@@ -45,7 +50,7 @@ export class MatchSimulatorService {
       competition_seasons: { include: { competitions: true } }, competition_stages: true,
       stage_rounds: { include: { knockout_round_rules: true } }, stadiums: true,
       clubs_matches_home_club_idToclubs: { include: { stadiums: true, financial_accounts: true } },
-      clubs_matches_away_club_idToclubs: true,
+      clubs_matches_away_club_idToclubs: { include: { financial_accounts: true } },
     } });
     if (!match) throw new NotFoundException('Trận đấu không tồn tại');
     if (isFinishedMatch(match)) return { message: 'Trận đấu này đã kết thúc', matchId: matchId.toString(), alreadyFinished: true };
@@ -112,7 +117,7 @@ export class MatchSimulatorService {
     const capacity = stadium?.capacity || 25000;
     const avgReputation = (homeClub.reputation + awayClub.reputation) / 20000;
     const attendance = Math.floor(capacity * Math.min(.98, Math.max(.4, .5 + avgReputation * .4)));
-    const ticketRevenue = attendance * 25;
+    const ticketRevenue = attendance * MATCHDAY_TICKET_PRICE_CASH;
     await tx.matches.update({ where: { id: matchId }, data: {
       home_score: result.homeScore, away_score: result.awayScore,
       home_regular_score: result.homeRegularScore, away_regular_score: result.awayRegularScore,
@@ -142,6 +147,63 @@ export class MatchSimulatorService {
         content: `Trận ${homeClub.name} - ${awayClub.name}: ${attendance.toLocaleString('vi-VN')} khán giả, doanh thu bán vé ${ticketRevenue.toLocaleString('vi-VN')} CASH đã được cộng vào ngân sách CLB.`,
         published_at: new Date(),
       } });
+    }
+    const compSeason = match.competition_seasons;
+    const comp = compSeason?.competitions;
+    if (match.match_type !== 'FRIENDLY' && comp && comp.participant_type !== 'NATIONAL_TEAM') {
+      const prizeRules = await loadCompetitionPrizeRulesFromDb(tx, {
+        competitionId: comp.id,
+        competitionType: comp.competition_type,
+        scope: comp.scope,
+        participantType: comp.participant_type,
+        tier: comp.tier,
+        teamCount: comp.total_teams,
+        competitionSeasonId: compSeason?.id ?? null,
+        countryId: compSeason?.country_id ?? null,
+        worldId: homeClub.world_id,
+      });
+      const { winBonus, drawBonus } = resolveMatchBonusAmounts(prizeRules);
+      const bonusPayouts: Array<{ club: typeof homeClub | typeof awayClub; amount: number; label: string }> = [];
+
+      if (result.winnerClubId) {
+        if (winBonus > 0) {
+          const winnerClub = result.winnerClubId === homeClub.id.toString() ? homeClub : awayClub;
+          bonusPayouts.push({ club: winnerClub, amount: winBonus, label: 'Thưởng thắng trận' });
+        }
+      } else if (result.homeScore > result.awayScore) {
+        if (winBonus > 0) bonusPayouts.push({ club: homeClub, amount: winBonus, label: 'Thưởng thắng trận' });
+      } else if (result.awayScore > result.homeScore) {
+        if (winBonus > 0) bonusPayouts.push({ club: awayClub, amount: winBonus, label: 'Thưởng thắng trận' });
+      } else if (drawBonus > 0) {
+        bonusPayouts.push({ club: homeClub, amount: drawBonus, label: 'Thưởng hòa trận' });
+        bonusPayouts.push({ club: awayClub, amount: drawBonus, label: 'Thưởng hòa trận' });
+      }
+
+      for (const payout of bonusPayouts) {
+        const clubAccount = payout.club.financial_accounts?.[0];
+        if (!clubAccount || payout.amount <= 0) continue;
+        await tx.financial_accounts.update({
+          where: { id: clubAccount.id },
+          data: { balance_cash: { increment: payout.amount } },
+        });
+        await tx.financial_transactions.create({
+          data: {
+            club_id: payout.club.id,
+            financial_account_id: clubAccount.id,
+            type: 'PRIZE_MONEY',
+            category: 'MATCH_PRIZE_BONUS',
+            amount: payout.amount,
+            currency_type: 'CASH',
+            reference_type: 'MATCH',
+            reference_id: matchId,
+            description: `${payout.label} (${compSeason?.name || comp.name}): ${homeClub.name} ${result.homeScore}-${result.awayScore} ${awayClub.name}`,
+            season_id: match.season_id,
+            season_day: match.season_day ?? 1,
+            transaction_date: new Date(),
+            idempotency_key: `MATCH_PRIZE_${matchId}_${payout.club.id}`,
+          },
+        });
+      }
     }
     this.logger.log(`Match ${matchId}: ${homeClub.name} ${result.homeScore}-${result.awayScore} ${awayClub.name} (${result.resultType})`);
     const byId = new Map([...input.home.players, ...input.away.players].map(p => [p.id, p]));

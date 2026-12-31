@@ -330,6 +330,7 @@ model clubs {
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
 model competition_prizes {
   id                    BigInt               @id @default(autoincrement()) @db.UnsignedBigInt
+  competition_id        BigInt?              @db.UnsignedBigInt
   competition_season_id BigInt?              @db.UnsignedBigInt
   stage_id              BigInt?              @db.UnsignedBigInt
   prize_type            String               @default("") @db.VarChar(50)
@@ -337,10 +338,12 @@ model competition_prizes {
   currency_id           BigInt               @db.UnsignedBigInt
   rank_from             Int                  @default(0)
   rank_to               Int                  @default(0)
+  competitions          competitions?        @relation(fields: [competition_id], references: [id], onDelete: Cascade, map: "fk_competition_prizes_competition_id")
   competition_seasons   competition_seasons? @relation(fields: [competition_season_id], references: [id], onDelete: Cascade, map: "fk_competition_prizes_competition_season_id")
   currencies            currencies           @relation(fields: [currency_id], references: [id], onDelete: Cascade, map: "fk_competition_prizes_currency_id")
   competition_stages    competition_stages?  @relation(fields: [stage_id], references: [id], onDelete: Cascade, map: "fk_competition_prizes_stage_id")
 
+  @@index([competition_id], map: "idx_competition_prizes_competition_id")
   @@index([competition_season_id], map: "idx_competition_prizes_competition_season_id")
   @@index([currency_id], map: "idx_competition_prizes_currency_id")
   @@index([stage_id], map: "idx_competition_prizes_stage_id")
@@ -466,6 +469,7 @@ model competitions {
   trophy_url                                                                                          String?                           @db.VarChar(255)
   club_trophies                                                                                       club_trophies[]
   clubs                                                                                               clubs[]
+  competition_prizes                                                                                  competition_prizes[]
   competition_qualification_rules_competition_qualification_rules_competition_idTocompetitions        competition_qualification_rules[] @relation("competition_qualification_rules_competition_idTocompetitions")
   competition_qualification_rules_competition_qualification_rules_target_competition_idTocompetitions competition_qualification_rules[] @relation("competition_qualification_rules_target_competition_idTocompetitions")
   competition_ranking_rules                                                                           competition_ranking_rules[]

@@ -3,16 +3,16 @@ import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import { singleMatchWinner } from '../matches/match-result.rules';
 import { isStrictFinalRoundOrStage } from './season-trophies.service';
+import {
+  CONTINENTAL_FIXED_PRIZE_CONFIG,
+  CompetitionPrizeRowKey,
+  ContinentalPrizeConfig,
+  loadCompetitionPrizeRulesFromDb,
+  resolveCountryPrizeMultiplier,
+  resolvePrizeAmountForStage,
+} from './competition-prize-rules';
 
-export interface ContinentalPrizeConfig {
-  champion: number;
-  runnerUp: number;
-  semiFinal: number;
-  quarterFinal: number;
-  round16: number;
-  groupWin: number;
-  groupDraw: number;
-}
+export type { ContinentalPrizeConfig };
 
 @Injectable()
 export class ContinentalCoefficientService {
@@ -24,38 +24,7 @@ export class ContinentalCoefficientService {
    * Bảng định mức tiền thưởng Cúp Châu Lục CỐ ĐỊNH (Không phụ thuộc vào rank của quốc gia)
    */
   getContinentalFixedPrizeConfig(): Record<string, ContinentalPrizeConfig> {
-    return {
-      // Cúp C1: Champions League (comp.id: 8)
-      '8': {
-        champion: 50000000,
-        runnerUp: 30000000,
-        semiFinal: 15000000,
-        quarterFinal: 8000000,
-        round16: 5000000,
-        groupWin: 2000000,
-        groupDraw: 1000000,
-      },
-      // Cúp C2: Cup 2 (comp.id: 9) - bằng 60% C1
-      '9': {
-        champion: 30000000,
-        runnerUp: 18000000,
-        semiFinal: 9000000,
-        quarterFinal: 5000000,
-        round16: 3000000,
-        groupWin: 1200000,
-        groupDraw: 600000,
-      },
-      // Cúp C3: Cup 3 (comp.id: 10) - bằng 40% C1
-      '10': {
-        champion: 20000000,
-        runnerUp: 12000000,
-        semiFinal: 6000000,
-        quarterFinal: 3500000,
-        round16: 2000000,
-        groupWin: 800000,
-        groupDraw: 400000,
-      },
-    };
+    return CONTINENTAL_FIXED_PRIZE_CONFIG;
   }
 
   /**
@@ -349,7 +318,7 @@ export class ContinentalCoefficientService {
   /**
    * Tra cứu hệ số nhân tiền thưởng giải VĐQG mùa mới (Prize Multiplier) dựa trên thứ hạng quốc gia
    */
-  async getCountryPrizeMultiplier(countryId: bigint, worldId: bigint): Promise<number> {
+  async getCountryPrizeMultiplier(countryId: bigint, worldId: bigint, competitionId: bigint = 1n): Promise<number> {
     const latestRank = await this.prisma.country_rankings.findFirst({
       where: {
         country_id: countryId,
@@ -360,18 +329,19 @@ export class ContinentalCoefficientService {
       select: { rank: true },
     });
 
-    const rank = latestRank?.rank || 20;
+    let dbModifiers: Array<{ min_rank: number; max_rank: number; multiplier: any }> = [];
+    if (typeof this.prisma.country_prize_modifiers?.findMany === 'function') {
+      try {
+        dbModifiers = await this.prisma.country_prize_modifiers.findMany({
+          where: { competition_id: competitionId },
+          select: { min_rank: true, max_rank: true, multiplier: true },
+        });
+      } catch {
+        dbModifiers = [];
+      }
+    }
 
-    // Nhóm 1: Top 1-4 (Anh, TBN, Ý, Đức...) -> Thưởng x2.0
-    if (rank <= 4) return 2.0;
-    // Nhóm 2: Hạng 5-10 (Pháp, Hà Lan...) -> Thưởng x1.5
-    if (rank <= 10) return 1.5;
-    // Nhóm 3: Hạng 11-18 -> Thưởng x1.2
-    if (rank <= 18) return 1.2;
-    // Nhóm 4: Hạng 19-25 -> Chuẩn cơ sở x1.0
-    if (rank <= 25) return 1.0;
-    // Nhóm 5: Hạng 26+ -> Giải cấp thấp x0.8
-    return 0.8;
+    return resolveCountryPrizeMultiplier(latestRank?.rank ?? null, dbModifiers);
   }
 
   /**
@@ -407,18 +377,25 @@ export class ContinentalCoefficientService {
       },
     });
 
-    const classifyKnockoutRoundTier = (roundNameRaw?: string | null): { rank: number; prizeKey: keyof ContinentalPrizeConfig } => {
+    const classifyKnockoutRoundTier = (roundNameRaw?: string | null): { rank: number; prizeKey: CompetitionPrizeRowKey } => {
       const name = (roundNameRaw || '').toLowerCase();
-      if (isStrictFinalRoundOrStage(roundNameRaw)) return { rank: 2, prizeKey: 'runnerUp' };
-      if (name.includes('semi') || name.includes('bán kết')) return { rank: 4, prizeKey: 'semiFinal' };
-      if (name.includes('quarter') || name.includes('tứ kết')) return { rank: 8, prizeKey: 'quarterFinal' };
-      if (name.includes('16') || name.includes('1/8') || name.includes('vòng 1/8')) return { rank: 16, prizeKey: 'round16' };
-      return { rank: 16, prizeKey: 'round16' };
+      if (isStrictFinalRoundOrStage(roundNameRaw)) return { rank: 2, prizeKey: 'RUNNER_UP' };
+      if (name.includes('semi') || name.includes('bán kết')) return { rank: 4, prizeKey: 'SEMI_FINAL' };
+      if (name.includes('quarter') || name.includes('tứ kết')) return { rank: 8, prizeKey: 'QUARTER_FINAL' };
+      if (name.includes('16') || name.includes('1/8') || name.includes('vòng 1/8')) return { rank: 16, prizeKey: 'ROUND_16' };
+      return { rank: 16, prizeKey: 'ROUND_16' };
     };
 
     for (const cs of continentalCompSeasons) {
-      const compIdStr = cs.competition_id.toString();
-      const cfg = prizeConfigs[compIdStr] || prizeConfigs['8'];
+      const prizeRules = await loadCompetitionPrizeRulesFromDb(this.prisma, {
+        competitionId: cs.competition_id,
+        competitionType: cs.competitions?.competition_type,
+        scope: cs.competitions?.scope,
+        participantType: cs.competitions?.participant_type,
+        tier: cs.competitions?.tier,
+        teamCount: cs.competitions?.total_teams,
+        competitionSeasonId: cs.id,
+      });
 
       // Map<clubIdStr, { clubId, rank, prize, label }> — chỉ giữ thành tích cao nhất (rank nhỏ nhất) mỗi CLB
       const bestTierByClub = new Map<string, { clubId: bigint; rank: number; prize: number; label: string }>();
@@ -431,10 +408,11 @@ export class ContinentalCoefficientService {
       };
 
       // 1. Ghi nhận tất cả CLB tham dự vòng bảng ở mức cơ sở (vòng bảng)
+      const groupBasePrize = resolvePrizeAmountForStage(prizeRules, 'GROUP_STAGE');
       for (const stage of cs.competition_stages || []) {
         for (const s of stage.stage_standings || []) {
-          if (s.club_id) {
-            upgradeClubTier(s.club_id, 32, cfg.groupWin, 'Vòng Bảng');
+          if (s.club_id && groupBasePrize > 0) {
+            upgradeClubTier(s.club_id, 32, groupBasePrize, 'Vòng Bảng');
           }
         }
       }
@@ -461,12 +439,14 @@ export class ContinentalCoefficientService {
           const tier = classifyKnockoutRoundTier(rName);
           if (isStrictFinalRoundOrStage(rName)) {
             const winnerId = singleMatchWinner(m);
+            const championPrize = resolvePrizeAmountForStage(prizeRules, 'CHAMPION');
+            const runnerUpPrize = resolvePrizeAmountForStage(prizeRules, 'RUNNER_UP');
             if (m.home_club_id) {
               const isWinner = winnerId === m.home_club_id;
               upgradeClubTier(
                 m.home_club_id,
                 isWinner ? 1 : 2,
-                isWinner ? cfg.champion : cfg.runnerUp,
+                isWinner ? championPrize : runnerUpPrize,
                 isWinner ? 'Vô Địch' : 'Á Quân',
               );
             }
@@ -475,15 +455,16 @@ export class ContinentalCoefficientService {
               upgradeClubTier(
                 m.away_club_id,
                 isWinner ? 1 : 2,
-                isWinner ? cfg.champion : cfg.runnerUp,
+                isWinner ? championPrize : runnerUpPrize,
                 isWinner ? 'Vô Địch' : 'Á Quân',
               );
             }
           } else {
             const roundLabel =
               tier.rank === 4 ? 'Bán Kết' : tier.rank === 8 ? 'Tứ Kết' : 'Vòng 1/8';
-            if (m.home_club_id) upgradeClubTier(m.home_club_id, tier.rank, cfg[tier.prizeKey], roundLabel);
-            if (m.away_club_id) upgradeClubTier(m.away_club_id, tier.rank, cfg[tier.prizeKey], roundLabel);
+            const stagePrize = resolvePrizeAmountForStage(prizeRules, tier.prizeKey);
+            if (m.home_club_id) upgradeClubTier(m.home_club_id, tier.rank, stagePrize, roundLabel);
+            if (m.away_club_id) upgradeClubTier(m.away_club_id, tier.rank, stagePrize, roundLabel);
           }
         }
       }
