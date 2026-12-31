@@ -15,6 +15,7 @@ import {
   evaluateStaffWageFromDb,
 } from '@/common/wage-valuation';
 import { parseOptionalPositiveBigInt, parsePositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
+import { expandPositionFilterCodes } from '@/common/position-filter';
 
 import { getAiTierConfig, MAX_MARKET_PLAYER_AGE, MAX_MARKET_STAFF_AGE } from '../competitions/ai-club-maintenance.rules';
 import { GetMarketFilterDto } from './dto';
@@ -166,28 +167,113 @@ export class TransfersService {
     const l = Math.min(100, Math.max(1, Math.trunc(Number(params.limit) || 20)));
     const skip = (p - 1) * l;
 
-    // Only search the manager's world, not every world's player pool.
     // Only search active (non-retired) players in the manager's world.
+    // Note: RetirementService always sets `players.is_retired = true` alongside RETIRED contracts,
+    // so avoiding a correlated `player_contracts: { none: { status: 'RETIRED' } }` subquery prevents
+    // scanning millions of contract rows on every market page load.
     const where: any = {
       world_id: club.world_id,
       is_retired: false,
-      AND: [
-        { age: { lte: MAX_MARKET_PLAYER_AGE } },
-        { player_contracts: { none: { status: 'RETIRED' } } },
-      ],
     };
 
-    // 1. Lọc theo Tình trạng (status)
+    const emptyMarketResponse = () => ({
+      total: 0,
+      page: p,
+      limit: l,
+      totalPages: 0,
+      items: [],
+    });
+
+    const MAX_MARKET_IN_CLAUSE = 5_000;
+    const worldActivePlayerScope = {
+      players: {
+        world_id: club.world_id,
+        is_retired: false,
+      },
+    };
+
+    // 1. Lọc theo Tình trạng (status) — pre-resolve listed IDs scoped to `club.world_id` via
+    //    `idx_player_status_transfer` with a strict IN-clause cap so MySQL never hits ER_PS_MANY_PARAM.
     if (params.status === 'FREE') {
       where.current_club_id = null;
-    } else if (params.status === 'LOAN') {
-      where.player_status = { is_loan_listed: true };
-    } else if (params.status === 'TRANSFER') {
-      where.player_status = { is_transfer_listed: true };
-    } else {
-      // Mặc định 'ALL': cầu thủ niêm yết bán, mượn hoặc tự do
-      if (params.isLoan === true) {
+    } else if (params.status === 'LOAN' || (!params.status && params.isLoan === true) || (params.status === 'ALL' && params.isLoan === true)) {
+      const loanRows = await this.prisma.player_status.findMany({
+        where: {
+          ...worldActivePlayerScope,
+          OR: [
+            { is_transfer_listed: true, is_loan_listed: true },
+            { is_transfer_listed: false, is_loan_listed: true },
+          ],
+        },
+        select: { player_id: true },
+        take: MAX_MARKET_IN_CLAUSE + 1,
+      });
+      if (loanRows.length === 0) return emptyMarketResponse();
+      if (loanRows.length <= MAX_MARKET_IN_CLAUSE) {
+        where.id = { in: loanRows.map((r) => r.player_id) };
+      } else {
         where.player_status = { is_loan_listed: true };
+      }
+    } else if (params.status === 'TRANSFER') {
+      const listedRows = await this.prisma.player_status.findMany({
+        where: {
+          ...worldActivePlayerScope,
+          is_transfer_listed: true,
+        },
+        select: { player_id: true },
+        take: MAX_MARKET_IN_CLAUSE + 1,
+      });
+      if (listedRows.length === 0) return emptyMarketResponse();
+      if (listedRows.length <= MAX_MARKET_IN_CLAUSE) {
+        where.id = { in: listedRows.map((r) => r.player_id) };
+      } else {
+        where.player_status = { is_transfer_listed: true };
+      }
+    } else {
+      // Mặc định 'ALL': cầu thủ niêm yết bán, mượn hoặc tự do trong world (chạy song song 2 index scan có giới hạn)
+      const [listedRows, freeAgentRows] = await Promise.all([
+        this.prisma.player_status.findMany({
+          where: {
+            ...worldActivePlayerScope,
+            OR: [
+              { is_transfer_listed: true },
+              { is_transfer_listed: false, is_loan_listed: true },
+            ],
+          },
+          select: { player_id: true },
+          take: MAX_MARKET_IN_CLAUSE + 1,
+        }),
+        this.prisma.players.findMany({
+          where: {
+            world_id: club.world_id,
+            current_club_id: null,
+            is_retired: false,
+          },
+          select: { id: true },
+          take: MAX_MARKET_IN_CLAUSE + 1,
+        }),
+      ]);
+
+      if (listedRows.length === 0 && freeAgentRows.length === 0) return emptyMarketResponse();
+
+      const listedBounded = listedRows.length <= MAX_MARKET_IN_CLAUSE;
+      const freeBounded = freeAgentRows.length <= MAX_MARKET_IN_CLAUSE;
+
+      if (listedBounded && freeBounded) {
+        const candidateIds = Array.from(
+          new Set<bigint>([
+            ...listedRows.map((r) => r.player_id),
+            ...freeAgentRows.map((r) => r.id),
+          ]),
+        );
+        where.id = { in: candidateIds };
+      } else if (listedBounded && listedRows.length > 0) {
+        where.OR = [
+          { id: { in: listedRows.map((r) => r.player_id) } },
+          { current_club_id: null },
+        ];
+      } else if (listedRows.length === 0) {
+        where.current_club_id = null;
       } else {
         where.OR = [
           { player_status: { is_transfer_listed: true } },
@@ -197,15 +283,16 @@ export class TransfersService {
       }
     }
 
-    // 2. Lọc theo Tuổi (Age)
+    // 2. Lọc theo Tuổi (Age) — gộp luôn trần MAX_MARKET_PLAYER_AGE
     const hasMinAge = params.minAge != null && !isNaN(Number(params.minAge));
     const hasMaxAge = params.maxAge != null && !isNaN(Number(params.maxAge));
-    if (hasMinAge || hasMaxAge) {
-      where.age = {
-        ...(hasMinAge ? { gte: Number(params.minAge) } : {}),
-        ...(hasMaxAge ? { lte: Number(params.maxAge) } : {}),
-      };
-    }
+    const effectiveMaxAge = hasMaxAge
+      ? Math.min(Number(params.maxAge), MAX_MARKET_PLAYER_AGE)
+      : MAX_MARKET_PLAYER_AGE;
+    where.age = {
+      ...(hasMinAge ? { gte: Number(params.minAge) } : {}),
+      lte: effectiveMaxAge,
+    };
 
     // 3. Lọc theo Giá (Price)
     const hasMinPrice = params.minPrice != null && !isNaN(Number(params.minPrice));
@@ -238,8 +325,11 @@ export class TransfersService {
     }
 
     // 5.5. Lọc theo Phong cách thi đấu (Playing Style: primary_style_id hoặc secondary_style_id)
-    const parsedStyleId = params.styleId != null ? Math.trunc(Number(params.styleId)) : NaN;
-    if (Number.isInteger(parsedStyleId) && parsedStyleId > 0) {
+    if (params.styleId != null) {
+      const parsedStyleId = Math.trunc(Number(params.styleId));
+      if (!Number.isInteger(parsedStyleId) || parsedStyleId < 1 || parsedStyleId > 2_147_483_647) {
+        return emptyMarketResponse();
+      }
       where.player_tactics = {
         is: {
           OR: [
@@ -289,24 +379,23 @@ export class TransfersService {
       ];
     }
 
-    // 8. Lọc theo Vị trí
+    // 8. Lọc theo Vị trí chính (is_preferred = true; hỗ trợ chọn nhiều vị trí phân tách bằng dấu phẩy, vd: 'ST,LW,RW')
     if (params.position && params.position !== 'ALL') {
-      let positionCodes: string[] = [params.position];
-      if (params.position === 'DEF') positionCodes = ['CB', 'LB', 'RB', 'LWB', 'RWB', 'SW'];
-      else if (params.position === 'MID') positionCodes = ['CM', 'CDM', 'CAM', 'LM', 'RM'];
-      else if (params.position === 'ATT' || params.position === 'FWD') positionCodes = ['ST', 'CF', 'LW', 'RW'];
+      const positionCodes = expandPositionFilterCodes(params.position);
+      if (positionCodes.length > 0) {
+        const posRecords = await this.prisma.positions.findMany({
+          where: { code: { in: positionCodes } },
+          select: { id: true },
+        });
+        const positionIds = posRecords.map((p) => p.id);
 
-      const posRecords = await this.prisma.positions.findMany({
-        where: { code: { in: positionCodes } },
-        select: { id: true },
-      });
-      const positionIds = posRecords.map((p) => p.id);
-
-      where.player_positions = {
-        some: {
-          position_id: { in: positionIds },
-        },
-      };
+        where.player_positions = {
+          some: {
+            position_id: { in: positionIds },
+            is_preferred: true,
+          },
+        };
+      }
     }
 
     const [total, list] = await Promise.all([

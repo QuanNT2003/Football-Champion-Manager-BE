@@ -3,6 +3,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { parsePositiveBigInt } from '../../common/pipes/parse-bigint.pipe';
+import { extractIndividualPositionCodes } from '../../common/position-filter';
 import { coachPositionPresets } from '../tactics/coach-tactic-preset';
 import { normalizeFilters, preferenceScope, recruitmentNeeds, REPORT_ACCESS_MS, scoutQuality, scoutingRules, searchScope } from './scouting.rules';
 
@@ -99,7 +100,18 @@ export class ScoutingService implements OnApplicationBootstrap {
       if (filters.minOvr > rules.maxOvr) throw new BadRequestException('OVR yêu cầu vượt khả năng trung tâm tuyển trạch');
       if (filters.nationalityId && !await tx.countries.findUnique({ where: { id: BigInt(filters.nationalityId) } })) throw new BadRequestException('Quốc tịch không tồn tại');
       if (filters.styleId && !await tx.play_styles.findUnique({ where: { id: filters.styleId }, select: { id: true } })) throw new BadRequestException('Phong cách cầu thủ không tồn tại');
-      if (filters.position && filters.position !== 'ALL' && !['DEF', 'MID', 'ATT', 'FWD'].includes(filters.position) && !await tx.positions.findUnique({ where: { code: filters.position } })) throw new BadRequestException('Vị trí không tồn tại');
+      if (filters.position && filters.position !== 'ALL') {
+        const uniqueTokens = extractIndividualPositionCodes(filters.position);
+        if (uniqueTokens.length > 0) {
+          const foundPositions = await tx.positions.findMany({
+            where: { code: { in: uniqueTokens } },
+            select: { code: true },
+          });
+          if (foundPositions.length !== uniqueTokens.length) {
+            throw new BadRequestException('Vị trí không tồn tại');
+          }
+        }
+      }
       const assignment = await tx.scouting_assignments.create({ data: {
         club_id: club.id, staff_id: BigInt(scout.id), target_country_id: filters.nationalityId ? BigInt(filters.nationalityId) : null,
         target_position_id: null, filters: filters as unknown as Prisma.InputJsonValue, level_snapshot: rules.level,

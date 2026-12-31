@@ -1,5 +1,5 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsOptional, IsString, IsBoolean, IsNumber, IsIn } from 'class-validator';
+import { IsOptional, IsString, IsBoolean, IsNumber, IsIn, IsInt, Min, Max } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class GetMarketFilterDto {
@@ -85,6 +85,8 @@ export class GetMarketFilterDto {
   @ApiPropertyOptional({ description: 'Playing style ID (play_styles.id)' })
   @IsOptional()
   @Type(() => Number)
-  @IsNumber()
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
   styleId?: number;
 }

@@ -2,6 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PLAYER_ATTR_COL_MAP } from '../transfers/transfers.service';
 import { parsePositiveBigInt } from '../../common/pipes/parse-bigint.pipe';
+import { expandPositionFilterCodes } from '../../common/position-filter';
 
 export const REPORT_ACCESS_MS = 72 * 60 * 60 * 1000;
 export interface ScoutingFilters {
@@ -82,13 +83,12 @@ export function searchScope(worldId: bigint, clubId: bigint, filters: ScoutingFi
   if (filters.status === 'TRANSFER') AND.push({ player_status: { is_transfer_listed: true } });
   if (filters.status === 'UNLISTED') AND.push({ current_club_id: { not: null }, NOT: { OR: [{ player_status: { is_transfer_listed: true } }, { player_status: { is_loan_listed: true } }] } });
   if (filters.search) AND.push({ OR: [{ first_name: { contains: filters.search } }, { last_name: { contains: filters.search } }, { countries_players_nationality_idTocountries: { name: { contains: filters.search } } }] });
-  const groups = {
-    DEF: ['CB', 'LB', 'RB', 'LWB', 'RWB', 'SW'],
-    MID: ['CM', 'CDM', 'DM', 'CAM', 'AM', 'LAM', 'RAM', 'LM', 'RM'],
-    ATT: ['ST', 'CF', 'SS', 'LW', 'RW'],
-    FWD: ['ST', 'CF', 'SS', 'LW', 'RW'],
-  };
-  if (filters.position && filters.position !== 'ALL') AND.push({ player_positions: { some: { positions: { code: { in: groups[filters.position] ?? [filters.position] } } } } });
+  if (filters.position && filters.position !== 'ALL') {
+    const expanded = expandPositionFilterCodes(filters.position);
+    if (expanded.length > 0) {
+      AND.push({ player_positions: { some: { is_preferred: true, positions: { code: { in: expanded } } } } });
+    }
+  }
   return { world_id: worldId, is_retired: false, ...(filters.nationalityId ? { nationality_id: BigInt(filters.nationalityId) } : {}), AND };
 }
 
