@@ -578,7 +578,7 @@ export class ClubsService {
     });
 
     const comp = leagueStanding?.competition_stages?.competition_seasons?.competitions;
-    const compName = comp?.name || 'Giải Hạng Nhì (Tier 3)';
+    const compName = leagueStanding?.competition_stages?.competition_seasons?.name || comp?.name || 'Giải Hạng Nhì (Tier 3)';
     const compTier = comp?.tier ?? 3;
 
     // 3. Next Match
@@ -658,13 +658,14 @@ export class ClubsService {
     });
 
     const competitionsList = allStandings.map((s, idx) => {
-      const c = s.competition_stages?.competition_seasons?.competitions;
+      const cs = s.competition_stages?.competition_seasons;
+      const c = cs?.competitions;
       const stageName = s.competition_stages?.name || 'Knockout';
       const isLeague = c?.competition_type === 'DOMESTIC_LEAGUE';
       const isCup = c?.competition_type === 'DOMESTIC_CUP';
       return {
         id: c?.id?.toString() || (idx + 1).toString(),
-        name: c?.name || (isLeague ? compName : 'Cúp Quốc Gia'),
+        name: cs?.name || c?.name || (isLeague ? compName : 'Cúp Quốc Gia'),
         competition_type: c?.competition_type,
         tier: c?.tier,
         type: isLeague ? 'LEAGUE' : isCup ? 'CUP' : 'CONTINENTAL',
@@ -737,7 +738,7 @@ export class ClubsService {
         },
         next_match: nextMatch ? {
           id: nextMatch.id.toString(),
-          competition_name: nextMatch.competition_seasons?.competitions?.name || compName,
+          competition_name: nextMatch.competition_seasons?.name || nextMatch.competition_seasons?.competitions?.name || compName,
           season_day: nextMatch.season_day,
           match_date: nextMatch.match_date,
           kickoff_time: kickoffFormatted,
@@ -771,7 +772,7 @@ export class ClubsService {
         last_match: lastMatch ? {
           id: lastMatch.id.toString(),
           scorers: matchScorers(lastMatch.match_events),
-          competition_name: lastMatch.competition_seasons?.competitions?.name || 'VĐQG',
+          competition_name: lastMatch.competition_seasons?.name || lastMatch.competition_seasons?.competitions?.name || 'VĐQG',
           home_club_id: lastMatch.home_club_id ? lastMatch.home_club_id.toString() : undefined,
           home_club_name: lastMatch.clubs_matches_home_club_idToclubs?.name || '',
           away_club_id: lastMatch.away_club_id ? lastMatch.away_club_id.toString() : undefined,
