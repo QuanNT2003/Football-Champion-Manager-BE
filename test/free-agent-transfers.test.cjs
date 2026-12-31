@@ -4,9 +4,16 @@ require('reflect-metadata');
 require('tsconfig-paths').register({ baseUrl: './dist', paths: { '@/*': ['*'] } });
 const { Prisma } = require('@prisma/client');
 const { TransfersService } = require('../dist/modules/transfers/transfers.service');
-const { FreeAgentTransfersService } = require('../dist/modules/transfers/free-agent-transfers.service');
+const {
+  FREE_AGENT_SETTLE_CRON,
+  FreeAgentTransfersService,
+} = require('../dist/modules/transfers/free-agent-transfers.service');
 const { GameWorldService } = require('../dist/modules/game-world/game-world.service');
 const D = value => new Prisma.Decimal(value);
+
+test('FREE_AGENT_SETTLE_CRON runs daily at 23:30 UTC end of day', () => {
+  assert.equal(FREE_AGENT_SETTLE_CRON, '0 30 23 * * *');
+});
 
 function fixture() {
   let state = {

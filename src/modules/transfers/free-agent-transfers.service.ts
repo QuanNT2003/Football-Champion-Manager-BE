@@ -1,5 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
+import { PrismaService } from '@/prisma/prisma.service';
+import { GAME_TIME_ZONE } from '@/common/match-schedule';
 import { TransfersService } from './transfers.service';
 import {
   getClubSquadCapacity,
@@ -16,15 +19,73 @@ import {
   MAX_MARKET_STAFF_AGE,
 } from '../competitions/ai-club-maintenance.rules';
 
+/** Runs once daily at end of day (23:30 UTC), matching the pre-midnight player offer evaluation pass. */
+export const FREE_AGENT_SETTLE_CRON = '0 30 23 * * *';
+
 const MAX_SETTLE_WAGE = 100_000_000;
 const isSingleSeatStaffRole = (role: string) => role.startsWith('HEAD_') || role.endsWith('_DIRECTOR');
 
 @Injectable()
 export class FreeAgentTransfersService {
-  constructor(private readonly transfers?: TransfersService) {}
+  private readonly logger = new Logger(FreeAgentTransfersService.name);
+  private running = false;
 
-  /** Run inside the day-advance transaction, before changing the timeline.
-   * The caller holds the season row lock, so a day is settled only once.
+  constructor(
+    @Optional() private readonly transfers?: TransfersService,
+    @Optional() private readonly prisma?: PrismaService,
+  ) {}
+
+  /**
+   * End-of-day cron (23:30 UTC) settling pending Free Agent player & staff auctions across all active worlds
+   * before 00:00 UTC `advanceDay` closes the transfer window.
+   */
+  @Cron(FREE_AGENT_SETTLE_CRON, {
+    name: 'daily-free-agent-settle',
+    timeZone: GAME_TIME_ZONE,
+  })
+  async runEndOfDayCron() {
+    if (this.running || !this.prisma) return;
+    this.running = true;
+
+    try {
+      const timelines = await this.prisma.server_timeline.findMany({
+        where: { is_paused: false },
+        select: { world_id: true, season_id: true },
+      });
+      if (timelines.length === 0) return;
+
+      const activeSeasons = await this.prisma.seasons.findMany({
+        where: {
+          id: { in: timelines.map((t) => t.season_id) },
+          status: 'ACTIVE',
+        },
+        select: { id: true },
+      });
+      const activeSeasonIds = new Set(activeSeasons.map((s) => s.id.toString()));
+
+      for (const timeline of timelines) {
+        if (!activeSeasonIds.has(timeline.season_id.toString())) continue;
+        try {
+          await this.prisma.$transaction(
+            async (tx) => {
+              await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${timeline.season_id} FOR UPDATE`;
+              await this.settleDay(tx, timeline.world_id);
+            },
+            { timeout: 120000, isolationLevel: 'ReadCommitted' },
+          );
+        } catch (error) {
+          this.logger.error(`Không thể chốt đấu giá Free Agent ở thế giới ${timeline.world_id}`, error);
+        }
+      }
+    } catch (error) {
+      this.logger.error('Lỗi cron chốt đấu giá Free Agent cuối ngày', error);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /** Settles pending Free Agent player & staff offers for a world.
+   * Safe & idempotent: called by the 23:30 UTC end-of-day cron and also as a final safety sweep inside `advanceDay`.
    */
   async settleDay(tx: Prisma.TransactionClient, worldId: bigint) {
     const timeline = await tx.server_timeline.findUnique({ where: { world_id: worldId } });
