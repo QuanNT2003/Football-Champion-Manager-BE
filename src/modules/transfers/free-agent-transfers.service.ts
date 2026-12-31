@@ -20,7 +20,7 @@ import {
 } from '../competitions/ai-club-maintenance.rules';
 
 /** Runs once daily at end of day (23:30 UTC), matching the pre-midnight player offer evaluation pass. */
-export const FREE_AGENT_SETTLE_CRON = '0 30 23 * * *';
+export const FREE_AGENT_SETTLE_CRON = '0 30 11,23 * * *';
 
 const MAX_SETTLE_WAGE = 100_000_000;
 const isSingleSeatStaffRole = (role: string) => role.startsWith('HEAD_') || role.endsWith('_DIRECTOR');
