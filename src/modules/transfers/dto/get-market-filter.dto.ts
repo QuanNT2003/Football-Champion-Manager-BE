@@ -81,4 +81,10 @@ export class GetMarketFilterDto {
   @IsOptional()
   @IsString()
   position?: string;
+
+  @ApiPropertyOptional({ description: 'Playing style ID (play_styles.id)' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  styleId?: number;
 }

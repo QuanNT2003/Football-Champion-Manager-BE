@@ -91,6 +91,7 @@ export class TransfersController {
   @ApiQuery({ name: 'attributes', required: false, description: 'JSON string of { attributeId: minValue }' })
   @ApiQuery({ name: 'search', required: false })
   @ApiQuery({ name: 'position', required: false })
+  @ApiQuery({ name: 'styleId', required: false })
   async getMarket(
     @CurrentUser() user: AuthUser,
     @Query('page') page: number = 1,
@@ -107,6 +108,7 @@ export class TransfersController {
     @Query('attributes') attributes?: string,
     @Query('search') search?: string,
     @Query('position') position?: string,
+    @Query('styleId') styleId?: any,
   ) {
     const authClubId = requireAuthClubId(user, 'xem thị trường chuyển nhượng');
 
@@ -125,6 +127,7 @@ export class TransfersController {
       attributes,
       search: search && search.trim() ? search.trim() : undefined,
       position: position && position !== 'ALL' ? position : undefined,
+      styleId: parseOptionalNumber(styleId),
     }, authClubId);
   }
 

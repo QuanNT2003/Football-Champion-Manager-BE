@@ -96,7 +96,7 @@ export class TransfersService {
   constructor(private readonly prisma: PrismaService) {}
 
   async getFilterOptions() {
-    const [countries, attributes, staffAttributes, formations] = await Promise.all([
+    const [countries, attributes, staffAttributes, formations, playStyles] = await Promise.all([
       this.prisma.countries.findMany({
         select: { id: true, code: true, name: true, flag_url: true },
         orderBy: { name: 'asc' },
@@ -113,6 +113,12 @@ export class TransfersService {
         select: { id: true, code: true, name: true },
         orderBy: { name: 'asc' },
       }),
+      typeof (this.prisma as any).play_styles?.findMany === 'function'
+        ? this.prisma.play_styles.findMany({
+            select: { id: true, code: true, name: true, name_vi: true },
+            orderBy: { id: 'asc' },
+          })
+        : Promise.resolve([]),
     ]);
 
     return {
@@ -139,6 +145,12 @@ export class TransfersService {
         id: f.id.toString(),
         code: f.code,
         name: f.name,
+      })),
+      playStyles: playStyles.map((ps) => ({
+        id: Number(ps.id),
+        code: ps.code,
+        name: ps.name,
+        name_vi: ps.name_vi,
       })),
     };
   }
@@ -222,6 +234,19 @@ export class TransfersService {
       where.ovr = {
         gte: minOvr,
         lte: maxOvr,
+      };
+    }
+
+    // 5.5. Lọc theo Phong cách thi đấu (Playing Style: primary_style_id hoặc secondary_style_id)
+    const parsedStyleId = params.styleId != null ? Math.trunc(Number(params.styleId)) : NaN;
+    if (Number.isInteger(parsedStyleId) && parsedStyleId > 0) {
+      where.player_tactics = {
+        is: {
+          OR: [
+            { primary_style_id: parsedStyleId },
+            { secondary_style_id: parsedStyleId },
+          ],
+        },
       };
     }
 
