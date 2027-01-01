@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {
   computeYouthDirectorEffects,
   computeFinancialDirectorEffects,
+  computeMedicalDepartmentEffects,
   YOUTH_DIRECTOR_MAX_ELITE_PROB_BONUS,
   YOUTH_DIRECTOR_MAX_MIN_POTENTIAL_BONUS,
   YOUTH_DIRECTOR_MAX_OVR_BONUS,
@@ -10,7 +11,11 @@ const {
   FINANCIAL_DIRECTOR_MAX_APPEAL_BONUS,
   FINANCIAL_DIRECTOR_MAX_SPONSOR_MULTIPLIER_BONUS,
   FINANCIAL_DIRECTOR_MAX_MAINTENANCE_DISCOUNT,
+  MEDICAL_MAX_EXTRA_CONDITION,
+  MEDICAL_MAX_EXTRA_FITNESS,
+  MEDICAL_MAX_EXTRA_HEAL_CHANCE,
 } = require('../dist/common/director-effects');
+const { coachingEffects } = require('../dist/modules/matches/match-engine');
 const { academyRules } = require('../dist/modules/academy/academy.rules');
 const { sponsorshipProfile, rollSponsorshipAmount, MAX_SPONSOR_AMOUNT } = require('../dist/modules/finances/sponsorship.rules');
 const { loadOperatingCosts } = require('../dist/modules/finances/operating-costs');
@@ -82,4 +87,45 @@ test('Financial Director boosts sponsorship appeal/amount modestly and discounts
   assert.equal(costs[0].maintenance, 170000);
   assert.equal(costs[0].stadium_maintenance, 85000);
   assert.equal(costs[0].player_wages, 500000);
+});
+
+test('Medical Department (PHYSIO_DIRECTOR + PHYSIO) boosts daily recovery and match injury prevention/rehab', () => {
+  const none = computeMedicalDepartmentEffects(null, null);
+  assert.equal(none.active, false);
+  assert.equal(none.extraConditionRecovery, 0);
+  assert.equal(none.extraFitnessRecovery, 0);
+  assert.equal(none.extraInjuryHealChance, 0);
+
+  const maxAttrs = { physiotherapy: 100, injury_prevent: 100, rehabilitation: 100, sports_science: 100 };
+  const bothMax = computeMedicalDepartmentEffects(maxAttrs, maxAttrs);
+  assert.equal(bothMax.active, true);
+  assert.equal(bothMax.extraConditionRecovery, MEDICAL_MAX_EXTRA_CONDITION);
+  assert.equal(bothMax.extraFitnessRecovery, MEDICAL_MAX_EXTRA_FITNESS);
+  assert.equal(bothMax.extraInjuryHealChance, MEDICAL_MAX_EXTRA_HEAL_CHANCE);
+
+  // Director alone contributes more than physio alone, and both together is highest
+  const dirOnly = computeMedicalDepartmentEffects(maxAttrs, null);
+  const physioOnly = computeMedicalDepartmentEffects(null, maxAttrs);
+  assert.ok(dirOnly.combinedScore > physioOnly.combinedScore);
+  assert.ok(bothMax.combinedScore > dirOnly.combinedScore);
+
+  // Match engine coachingEffects gives medical staff primary weight for injuryPrevention & rehabilitation
+  const baseTeam = {
+    squadType: 'FIRST_TEAM',
+    coaches: [
+      { id: '1', role: 'HEAD_COACH', squadType: 'FIRST_TEAM', attributes: { injury_prevent: 30, physiotherapy: 30, rehabilitation: 30, sports_science: 30 } },
+    ],
+  };
+  const medicalTeam = {
+    squadType: 'FIRST_TEAM',
+    coaches: [
+      ...baseTeam.coaches,
+      { id: '2', role: 'PHYSIO_DIRECTOR', squadType: 'FIRST_TEAM', attributes: { injury_prevent: 90, physiotherapy: 90, rehabilitation: 90, sports_science: 90 } },
+      { id: '3', role: 'PHYSIO', squadType: 'FIRST_TEAM', attributes: { injury_prevent: 85, physiotherapy: 85, rehabilitation: 85, sports_science: 85 } },
+    ],
+  };
+  const noMed = coachingEffects(baseTeam);
+  const withMed = coachingEffects(medicalTeam);
+  assert.ok(withMed.injuryPrevention > noMed.injuryPrevention + 45);
+  assert.ok(withMed.rehabilitation > noMed.rehabilitation + 45);
 });

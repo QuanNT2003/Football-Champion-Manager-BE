@@ -83,7 +83,7 @@ export class MatchSimulatorService {
     for (const [club, ready] of [[homeClub, prepared.home], [awayClub, prepared.away]] as const) {
       const staff = await tx.staff_contracts.findMany({ where: {
         club_id: club.id, status: 'ACTIVE', staff: { id: { gt: 0n } },
-        role: { in: ['HEAD_COACH', 'ASSISTANT_COACH', 'HEAD_COACH_YOUTH', 'ASSISTANT_COACH_YOUTH', 'FITNESS_COACH', 'GOALKEEPING_COACH', 'PHYSIO'] },
+        role: { in: ['HEAD_COACH', 'ASSISTANT_COACH', 'HEAD_COACH_YOUTH', 'ASSISTANT_COACH_YOUTH', 'FITNESS_COACH', 'GOALKEEPING_COACH', 'PHYSIO', 'PHYSIO_DIRECTOR'] },
       }, include: { staff: { include: { staff_attributes: true } } }, orderBy: { id: 'asc' } });
       const snapshot = ready.tactic;
       const instructions = snapshot.position_instructions as Record<string, string[]> | undefined;

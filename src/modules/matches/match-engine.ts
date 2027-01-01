@@ -162,14 +162,28 @@ export function coachingEffects(team: EngineTeam): CoachingEffects {
     const s = specialists.length ? Math.max(...specialists.map(score)) : (h * .65 + a * .35);
     return h * .55 + a * .30 + s * .15;
   };
+  const medicalSkill = (keys: string[]) => {
+    const score = (coach: EngineCoach) => average(keys.map(k => value(coach?.attributes, k, 35)));
+    const h = head ? score(head) : 35;
+    const a = assistants.length ? average(assistants.map(score)) : 35;
+    const directors = team.coaches.filter(c => c.role === 'PHYSIO_DIRECTOR');
+    const physios = relevant.filter(c => c.role === 'PHYSIO');
+    const fallbackPhysios = physios.length ? physios : team.coaches.filter(c => c.role === 'PHYSIO');
+    const d = directors.length ? Math.max(...directors.map(score)) : null;
+    const p = fallbackPhysios.length ? Math.max(...fallbackPhysios.map(score)) : null;
+    if (d !== null && p !== null) return d * .45 + p * .40 + h * .15;
+    if (d !== null) return d * .65 + h * .25 + a * .10;
+    if (p !== null) return p * .65 + h * .25 + a * .10;
+    return h * .55 + a * .30 + 35 * .15;
+  };
   return {
     attack: skill(['attacking', 'technical']), defense: skill(['defending', 'tactical']),
     control: skill(['tactical', 'tac_knowledge', 'technical']), goalkeeping: skill(['gk_stopping', 'technical'], 'GOALKEEPING_COACH'),
     motivation: skill(['motivating', 'man_management', 'determination']),
     fitness: skill(['fitness', 'sports_science'], 'FITNESS_COACH'), discipline: skill(['discipline', 'man_management']),
     decisions: skill(['judge_ability', 'tac_knowledge', 'adaptability']),
-    injuryPrevention: skill(['injury_prevent', 'physiotherapy', 'sports_science'], 'PHYSIO'),
-    rehabilitation: skill(['rehabilitation', 'physiotherapy'], 'PHYSIO'),
+    injuryPrevention: medicalSkill(['injury_prevent', 'physiotherapy', 'sports_science']),
+    rehabilitation: medicalSkill(['rehabilitation', 'physiotherapy']),
     headCoachId: head?.id || null, assistantIds: assistants.map(c => c.id),
   };
 }

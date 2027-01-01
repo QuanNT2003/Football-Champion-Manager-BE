@@ -1,10 +1,12 @@
 import { ConflictException, Injectable, Logger, OnApplicationBootstrap, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { CompetitionsService } from '../competitions/competitions.service';
 import { AiClubMaintenanceService } from '../competitions/ai-club-maintenance.service';
 import { AiPlayerRecruitmentService } from '../competitions/ai-player-recruitment.service';
 import { GAME_TIME_ZONE } from '@/common/match-schedule';
+import { computeMedicalDepartmentEffects, computeMedicalStaffScore } from '@/common/director-effects';
 import { settleDailyFinances } from '../finances/operating-costs';
 import { FreeAgentTransfersService } from '../transfers/free-agent-transfers.service';
 import { StaffLicenseService } from '../staff-licenses/staff-license.service';
@@ -329,6 +331,13 @@ export class GameWorldService implements OnApplicationBootstrap {
           AND ps.is_injured = 0
       `;
 
+      // Bonus hồi phục thể lực & rút ngắn chấn thương từ đội ngũ Y tế (PHYSIO_DIRECTOR + PHYSIO)
+      try {
+        await this.applyDailyMedicalStaffBonus(worldId);
+      } catch (medErr) {
+        this.logger.warn('Không thể áp dụng bonus hồi phục y tế hằng ngày:', medErr);
+      }
+
       try {
         await this.staffLicenses.processDue(worldId);
       } catch (error) {
@@ -348,6 +357,133 @@ export class GameWorldService implements OnApplicationBootstrap {
       };
     } finally {
       this.advancingWorlds.delete(worldKey);
+    }
+  }
+
+  /**
+   * Áp dụng bonus hồi phục hằng ngày từ bộ phận Y tế (PHYSIO_DIRECTOR & PHYSIO):
+   * - Tăng thêm tối đa +3 condition và +2 fitness mỗi ngày cho cầu thủ khỏe mạnh.
+   * - Xác suất tối đa 15%/ngày rút thêm 1 ngày chấn thương cho cầu thủ đang nằm viện (days_remaining > 1).
+   */
+  private async applyDailyMedicalStaffBonus(worldId: bigint) {
+    if (typeof this.prisma.staff_contracts?.findMany !== 'function') return;
+
+    const medicalContracts = await this.prisma.staff_contracts.findMany({
+      where: {
+        status: 'ACTIVE',
+        role: { in: ['PHYSIO_DIRECTOR', 'PHYSIO'] },
+        clubs: { world_id: worldId },
+      },
+      select: {
+        club_id: true,
+        role: true,
+        staff: {
+          select: {
+            staff_attributes: {
+              select: {
+                physiotherapy: true,
+                injury_prevent: true,
+                rehabilitation: true,
+                sports_science: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!medicalContracts.length) return;
+
+    const bestByClub = new Map<
+      string,
+      {
+        clubId: bigint;
+        directorAttrs: any | null;
+        directorScore: number;
+        physioAttrs: any | null;
+        physioScore: number;
+      }
+    >();
+
+    for (const mc of medicalContracts) {
+      const attrs = mc.staff?.staff_attributes;
+      if (!attrs) continue;
+      const key = mc.club_id.toString();
+      const entry = bestByClub.get(key) ?? {
+        clubId: mc.club_id,
+        directorAttrs: null,
+        directorScore: 0,
+        physioAttrs: null,
+        physioScore: 0,
+      };
+      const score = computeMedicalStaffScore(attrs);
+      if (mc.role === 'PHYSIO_DIRECTOR' && score >= entry.directorScore) {
+        entry.directorAttrs = attrs;
+        entry.directorScore = score;
+      } else if (mc.role === 'PHYSIO' && score >= entry.physioScore) {
+        entry.physioAttrs = attrs;
+        entry.physioScore = score;
+      }
+      bestByClub.set(key, entry);
+    }
+
+    const recoveryBuckets = new Map<string, { extraCond: number; extraFit: number; clubIds: bigint[] }>();
+    const healChanceBuckets = new Map<number, bigint[]>();
+
+    for (const entry of bestByClub.values()) {
+      const effects = computeMedicalDepartmentEffects(entry.directorAttrs, entry.physioAttrs);
+      if (!effects.active) continue;
+
+      if (effects.extraConditionRecovery > 0 || effects.extraFitnessRecovery > 0) {
+        const bKey = `${effects.extraConditionRecovery}:${effects.extraFitnessRecovery}`;
+        const bucket = recoveryBuckets.get(bKey) ?? {
+          extraCond: effects.extraConditionRecovery,
+          extraFit: effects.extraFitnessRecovery,
+          clubIds: [],
+        };
+        bucket.clubIds.push(entry.clubId);
+        recoveryBuckets.set(bKey, bucket);
+      }
+
+      if (effects.extraInjuryHealChance > 0) {
+        // Quantize to 2 decimals (0.01..0.15) to keep SQL bucket count tiny
+        const chanceBucket = Math.round(effects.extraInjuryHealChance * 100) / 100;
+        const list = healChanceBuckets.get(chanceBucket) ?? [];
+        list.push(entry.clubId);
+        healChanceBuckets.set(chanceBucket, list);
+      }
+    }
+
+    const CHUNK = 500;
+    for (const bucket of recoveryBuckets.values()) {
+      for (let i = 0; i < bucket.clubIds.length; i += CHUNK) {
+        const ids = bucket.clubIds.slice(i, i + CHUNK);
+        await this.prisma.$executeRaw(Prisma.sql`
+          UPDATE player_status ps
+          INNER JOIN players p ON p.id = ps.player_id
+          SET ps.\`condition\` = LEAST(100, ps.\`condition\` + ${bucket.extraCond}),
+              ps.fitness = LEAST(100, ps.fitness + ${bucket.extraFit})
+          WHERE p.world_id = ${worldId}
+            AND p.current_club_id IN (${Prisma.join(ids)})
+            AND ps.is_injured = 0
+        `);
+      }
+    }
+
+    for (const [chance, clubIds] of healChanceBuckets.entries()) {
+      for (let i = 0; i < clubIds.length; i += CHUNK) {
+        const ids = clubIds.slice(i, i + CHUNK);
+        await this.prisma.$executeRaw(Prisma.sql`
+          UPDATE injuries inj
+          INNER JOIN players p ON p.id = inj.player_id
+          SET inj.days_remaining = GREATEST(1, inj.days_remaining - 1)
+          WHERE p.world_id = ${worldId}
+            AND p.current_club_id IN (${Prisma.join(ids)})
+            AND inj.days_remaining > 1
+            AND inj.status IN ('ACTIVE', 'RECOVERING')
+            AND RAND() < ${chance}
+        `);
+      }
     }
   }
 }

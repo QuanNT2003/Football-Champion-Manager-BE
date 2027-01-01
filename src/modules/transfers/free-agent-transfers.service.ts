@@ -66,13 +66,7 @@ export class FreeAgentTransfersService {
       for (const timeline of timelines) {
         if (!activeSeasonIds.has(timeline.season_id.toString())) continue;
         try {
-          await this.prisma.$transaction(
-            async (tx) => {
-              await tx.$queryRaw`SELECT id FROM seasons WHERE id = ${timeline.season_id} FOR UPDATE`;
-              await this.settleDay(tx, timeline.world_id);
-            },
-            { timeout: 120000, isolationLevel: 'ReadCommitted' },
-          );
+          await this.settleWorldInShortTransactions(timeline.world_id);
         } catch (error) {
           this.logger.error(`Không thể chốt đấu giá Free Agent ở thế giới ${timeline.world_id}`, error);
         }
@@ -84,23 +78,88 @@ export class FreeAgentTransfersService {
     }
   }
 
-  /** Settles pending Free Agent player & staff offers for a world.
-   * Safe & idempotent: called by the 23:30 UTC end-of-day cron and also as a final safety sweep inside `advanceDay`.
+  /**
+   * End-of-day cron settlement: runs each Free Agent player & staff in its own short transaction
+   * (15s timeout, row-level lock on player/staff + club only) so hundreds of bids never hit the
+   * 120s interactive transaction limit (P2028) or hold a world-wide seasons lock blocking matches.
    */
-  async settleDay(tx: Prisma.TransactionClient, worldId: bigint) {
+  private async settleWorldInShortTransactions(worldId: bigint) {
+    const db = this.prisma as unknown as Prisma.TransactionClient;
+    const ctx = await this.prepareSettlementContext(db, worldId);
+    if (!ctx) return;
+
+    await this.rejectStaleFreeAgentOffers(db, worldId, ctx.timeline.is_transfer_window_open);
+
+    const players = ctx.timeline.is_transfer_window_open
+      ? await this.prisma.players.findMany({
+          where: {
+            world_id: worldId,
+            current_club_id: null,
+            transfer_offers: { some: { status: 'PENDING', to_club_id: null, is_loan: false } },
+          },
+          select: { id: true },
+          orderBy: { id: 'asc' },
+        })
+      : [];
+
+    for (const { id } of players) {
+      try {
+        await this.prisma.$transaction(
+          async (tx) => {
+            await this.settleSinglePlayer(tx, worldId, id, ctx);
+          },
+          { timeout: 15000, isolationLevel: 'ReadCommitted' },
+        );
+      } catch (err) {
+        this.logger.warn(`Không thể chốt đấu giá Free Agent cầu thủ ${id} (world ${worldId}):`, err);
+      }
+    }
+
+    const staffMembers = await this.prisma.staff.findMany({
+      where: {
+        world_id: worldId,
+        staff_contracts: { none: { status: 'ACTIVE' } },
+        staff_offers: { some: { status: 'PENDING', current_club_id: null } },
+      },
+      select: { id: true },
+      orderBy: { id: 'asc' },
+    });
+
+    for (const { id } of staffMembers) {
+      try {
+        await this.prisma.$transaction(
+          async (tx) => {
+            await this.settleSingleStaff(tx, worldId, id, ctx);
+          },
+          { timeout: 15000, isolationLevel: 'ReadCommitted' },
+        );
+      } catch (err) {
+        this.logger.warn(`Không thể chốt đấu giá Free Agent nhân sự ${id} (world ${worldId}):`, err);
+      }
+    }
+  }
+
+  private async prepareSettlementContext(tx: Prisma.TransactionClient, worldId: bigint) {
     const timeline = await tx.server_timeline.findUnique({ where: { world_id: worldId } });
-    if (!timeline || timeline.is_paused) return;
+    if (!timeline || timeline.is_paused) return null;
 
     const currency = await tx.currencies.findFirst({ where: { is_active: true, code: 'CASH' } });
     if (!currency) throw new Error('Không tìm thấy tiền tệ CASH cho hợp đồng tự do');
     const startDate = new Date(timeline.real_date);
     const seasonDays = Math.max(1, Number((timeline as any).total_season_days) || 36);
     const remainingDays = Math.max(0, seasonDays - timeline.season_day);
-    const endDate = (years: number) => new Date(startDate.getTime()
-      + (remainingDays + years * seasonDays) * 86400000);
+    const endDate = (years: number) =>
+      new Date(startDate.getTime() + (remainingDays + years * seasonDays) * 86400000);
 
-    // Auto-reject stale PENDING free-agent player offers whose target already signed elsewhere or retired
-    if (timeline.is_transfer_window_open && typeof tx.transfer_offers?.updateMany === 'function') {
+    return { timeline, currency, startDate, seasonDays, endDate };
+  }
+
+  private async rejectStaleFreeAgentOffers(
+    tx: Prisma.TransactionClient,
+    worldId: bigint,
+    isTransferWindowOpen: boolean,
+  ) {
+    if (isTransferWindowOpen && typeof tx.transfer_offers?.updateMany === 'function') {
       await tx.transfer_offers.updateMany({
         where: {
           status: 'PENDING',
@@ -120,8 +179,36 @@ export class FreeAgentTransfersService {
       });
     }
 
+    if (typeof tx.staff_offers?.updateMany === 'function') {
+      await tx.staff_offers.updateMany({
+        where: {
+          status: 'PENDING',
+          current_club_id: null,
+          clubs_staff_offers_club_idToclubs: { world_id: worldId },
+          staff: {
+            OR: [
+              { is_retired: true },
+              { age: { gt: MAX_MARKET_STAFF_AGE } },
+              { staff_contracts: { some: { status: { in: ['ACTIVE', 'RETIRED'] } } } },
+            ],
+          },
+        },
+        data: { status: 'REJECTED', updated_at: new Date() },
+      });
+    }
+  }
+
+  /** Settles pending Free Agent player & staff offers for a world.
+   * Safe & idempotent: called by the 23:30 UTC end-of-day cron and also as a final safety sweep inside `advanceDay`.
+   */
+  async settleDay(tx: Prisma.TransactionClient, worldId: bigint) {
+    const ctx = await this.prepareSettlementContext(tx, worldId);
+    if (!ctx) return;
+
+    await this.rejectStaleFreeAgentOffers(tx, worldId, ctx.timeline.is_transfer_window_open);
+
     // Free-agent players still settle only while the player transfer window is open.
-    const players = timeline.is_transfer_window_open
+    const players = ctx.timeline.is_transfer_window_open
       ? await tx.players.findMany({
           where: {
             world_id: worldId, current_club_id: null,
@@ -131,9 +218,31 @@ export class FreeAgentTransfersService {
         })
       : [];
     for (const { id } of players) {
+      await this.settleSinglePlayer(tx, worldId, id, ctx);
+    }
+
+    const staffMembers = await tx.staff.findMany({
+      where: {
+        world_id: worldId, staff_contracts: { none: { status: 'ACTIVE' } },
+        staff_offers: { some: { status: 'PENDING', current_club_id: null } },
+      },
+      select: { id: true }, orderBy: { id: 'asc' },
+    });
+    for (const { id } of staffMembers) {
+      await this.settleSingleStaff(tx, worldId, id, ctx);
+    }
+  }
+
+  private async settleSinglePlayer(
+    tx: Prisma.TransactionClient,
+    worldId: bigint,
+    id: bigint,
+    ctx: NonNullable<Awaited<ReturnType<FreeAgentTransfersService['prepareSettlementContext']>>>,
+  ) {
+    const { timeline, currency, startDate, seasonDays, endDate } = ctx;
       await tx.$queryRaw`SELECT id FROM players WHERE id = ${id} FOR UPDATE`;
       const player = await tx.players.findUnique({ where: { id } });
-      if (!player || player.current_club_id !== null) continue;
+      if (!player || player.current_club_id !== null) return;
       const playerRetiredFlag = Boolean((player as any).is_retired);
       const playerRetiredByAge = typeof (player as any).age === 'number' && Number((player as any).age) > MAX_MARKET_PLAYER_AGE;
       const retiredPlayerContract = !playerRetiredFlag && !playerRetiredByAge
@@ -144,9 +253,9 @@ export class FreeAgentTransfersService {
           where: { player_id: id, status: 'PENDING', to_club_id: null, is_loan: false },
           data: { status: 'REJECTED' },
         });
-        continue;
+        return;
       }
-      if (await tx.player_contracts.findFirst({ where: { player_id: id, status: 'ACTIVE' } })) continue;
+      if (await tx.player_contracts.findFirst({ where: { player_id: id, status: 'ACTIVE' } })) return;
       const playerWage = await evaluatePlayerWageFromDb(tx, id, { isFreeAgent: true });
       const offers = await tx.transfer_offers.findMany({
         where: {
@@ -257,36 +366,15 @@ export class FreeAgentTransfersService {
           data: { status: 'REJECTED' },
         });
       }
-    }
+  }
 
-    // Auto-reject stale PENDING free-agent staff offers whose target already signed elsewhere or retired
-    // so neither human clubs nor daily AI coverage checks get permanently deadlocked on stale offers.
-    if (typeof tx.staff_offers?.updateMany === 'function') {
-      await tx.staff_offers.updateMany({
-        where: {
-          status: 'PENDING',
-          current_club_id: null,
-          clubs_staff_offers_club_idToclubs: { world_id: worldId },
-          staff: {
-            OR: [
-              { is_retired: true },
-              { age: { gt: MAX_MARKET_STAFF_AGE } },
-              { staff_contracts: { some: { status: { in: ['ACTIVE', 'RETIRED'] } } } },
-            ],
-          },
-        },
-        data: { status: 'REJECTED', updated_at: new Date() },
-      });
-    }
-
-    const staffMembers = await tx.staff.findMany({
-      where: {
-        world_id: worldId, staff_contracts: { none: { status: 'ACTIVE' } },
-        staff_offers: { some: { status: 'PENDING', current_club_id: null } },
-      },
-      select: { id: true }, orderBy: { id: 'asc' },
-    });
-    for (const { id } of staffMembers) {
+  private async settleSingleStaff(
+    tx: Prisma.TransactionClient,
+    worldId: bigint,
+    id: bigint,
+    ctx: NonNullable<Awaited<ReturnType<FreeAgentTransfersService['prepareSettlementContext']>>>,
+  ) {
+    const { timeline, currency, startDate, seasonDays, endDate } = ctx;
       await tx.$queryRaw`SELECT id FROM staff WHERE id = ${id} FOR UPDATE`;
       const staffMember = typeof tx.staff?.findUnique === 'function'
         ? await tx.staff.findUnique({ where: { id } })
@@ -301,9 +389,9 @@ export class FreeAgentTransfersService {
           where: { staff_id: id, status: 'PENDING', current_club_id: null },
           data: { status: 'REJECTED', updated_at: new Date() },
         });
-        continue;
+        return;
       }
-      if (await tx.staff_contracts.findFirst({ where: { staff_id: id, status: 'ACTIVE' } })) continue;
+      if (await tx.staff_contracts.findFirst({ where: { staff_id: id, status: 'ACTIVE' } })) return;
       const staffWage = await evaluateStaffWageFromDb(tx, id, { isFreeAgent: true });
       const offers = await tx.staff_offers.findMany({
         where: {
@@ -449,6 +537,5 @@ export class FreeAgentTransfersService {
           data: { status: 'REJECTED', updated_at: new Date() },
         });
       }
-    }
   }
 }

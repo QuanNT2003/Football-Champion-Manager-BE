@@ -28,7 +28,8 @@ export function publicEngineLineup(input: EngineTeam, result: EngineTeamResult) 
   return {
     clubId: input.id, squadType: input.squadType, tactic: input.tactic,
     coaches: input.coaches.filter(c => c.id === result.coaching.headCoachId || result.coaching.assistantIds.includes(c.id) ||
-      ['FITNESS_COACH', 'GOALKEEPING_COACH', 'PHYSIO'].includes(c.role) && c.squadType === input.squadType)
+      (['FITNESS_COACH', 'GOALKEEPING_COACH', 'PHYSIO'].includes(c.role) && c.squadType === input.squadType) ||
+    c.role === 'PHYSIO_DIRECTOR')
       .map(c => ({ id: c.id, name: c.name, role: c.role })),
     players: result.players.map(p => ({
       id: p.player.id, name: p.player.name, shirtNumber: p.player.shirtNumber, position: p.finalPosition,
