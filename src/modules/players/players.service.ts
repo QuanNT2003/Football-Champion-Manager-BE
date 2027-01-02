@@ -59,7 +59,30 @@ export function calculateDynamicOvr(
 
 @Injectable()
 export class PlayersService {
+  private positionWeightsCache: Array<{
+    code: string;
+    position_attributes: Array<{
+      attribute_id: bigint;
+      multiplier: any;
+      attributes: { code: string };
+    }>;
+  }> | null = null;
+
   constructor(private readonly prisma: PrismaService) {}
+
+  private async getPositionWeightsCatalogue() {
+    if (!this.positionWeightsCache) {
+      this.positionWeightsCache = await this.prisma.positions.findMany({
+        select: {
+          code: true,
+          position_attributes: {
+            select: { attribute_id: true, multiplier: true, attributes: { select: { code: true } } },
+          },
+        },
+      });
+    }
+    return this.positionWeightsCache;
+  }
 
   async getPlayStyles(positionId?: string) {
     if (positionId !== undefined && !/^[1-9]\d*$/.test(positionId)) throw new BadRequestException('ID vị trí không hợp lệ');
@@ -795,15 +818,30 @@ export class PlayersService {
       },
     });
 
-    const contexts = new Map(await Promise.all([...new Set(squad.map(p => matchSquadType(p.squad_type)))].map(async type =>
-      [type, await nextClubMatch(this.prisma, clubId, type)] as const,
-    )));
+    const [allPositions, contexts] = await Promise.all([
+      this.getPositionWeightsCatalogue(),
+      Promise.all([...new Set(squad.map(p => matchSquadType(p.squad_type)))].map(async type =>
+        [type, await nextClubMatch(this.prisma, clubId, type)] as const,
+      )).then(entries => new Map(entries)),
+    ]);
     const yellowCards = await loadYellowCards(this.prisma, squad.map(p => p.id), yellowCardMatchScopes([...contexts.values()]));
     return squad.map((p) => {
 
       const primaryPos = p.player_positions.find((pos) => pos.is_preferred) || p.player_positions[0];
+      const primaryCode = primaryPos?.positions?.code?.trim().toUpperCase() || null;
       const posAttrs = primaryPos?.positions?.position_attributes || [];
       const ovr = p.ovr != null && p.ovr > 0 ? p.ovr : calculateDynamicOvr(p.player_attributes, posAttrs);
+      const positionOvrMap: Record<string, number> = {};
+      if (p.player_attributes) {
+        for (const posDef of allPositions) {
+          const normalizedCode = posDef.code?.trim().toUpperCase();
+          if (!normalizedCode) continue;
+          positionOvrMap[normalizedCode] =
+            normalizedCode === primaryCode
+              ? ovr
+              : calculateDynamicOvr(p.player_attributes, posDef.position_attributes || []);
+        }
+      }
 
       return {
         id: p.id.toString(),
@@ -820,6 +858,18 @@ export class PlayersService {
           code: primaryPos.positions.code,
           name: primaryPos.positions.name,
         } : null,
+        player_positions: p.player_positions
+          .filter((pp) => pp.positions?.code)
+          .map((pp) => ({
+            position_code: pp.positions.code,
+            is_preferred: Boolean(pp.is_preferred),
+            ability: pp.ability ?? (pp.is_preferred ? 100 : 75),
+            position: {
+              code: pp.positions.code,
+              name: pp.positions.name,
+            },
+          })),
+        position_ovr_map: positionOvrMap,
         nationality: p.countries_players_nationality_idTocountries?.name,
         nationalityFlag: p.countries_players_nationality_idTocountries?.flag_url,
         status: {

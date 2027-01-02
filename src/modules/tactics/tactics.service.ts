@@ -47,8 +47,22 @@ export class TacticsService {
       age: p.age,
       preferred_foot: p.preferred_foot,
       position: naturalPos || defaultPos || 'MID',
+      overall_rating: p.ovr ?? undefined,
+      ovr: p.ovr ?? undefined,
+      player_positions: (p.player_positions || [])
+        .filter((pp: any) => pp.positions?.code)
+        .map((pp: any) => ({
+          position_code: pp.positions.code,
+          is_preferred: Boolean(pp.is_preferred),
+          ability: pp.ability ?? (pp.is_preferred ? 100 : 75),
+          position: { code: pp.positions.code, name: pp.positions.name },
+        })),
       squad_type: p.squad_type || 'FIRST_TEAM',
-      status: { ...playerAvailability(p, nextMatch, yellowCards), condition: p.player_status?.condition },
+      status: {
+        ...playerAvailability(p, nextMatch, yellowCards),
+        condition: p.player_status?.condition,
+        fitness: p.player_status?.fitness,
+      },
     };
   }
 
@@ -151,6 +165,7 @@ export class TacticsService {
                 squad_number: true,
                 photo_url: true,
                 age: true,
+                ovr: true,
                 preferred_foot: true,
                 squad_type: true,
                 player_positions: {
@@ -309,6 +324,7 @@ export class TacticsService {
                       squad_number: true,
                       photo_url: true,
                       age: true,
+                      ovr: true,
                       preferred_foot: true,
                       squad_type: true,
                       player_positions: {
