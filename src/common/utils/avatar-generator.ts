@@ -80,6 +80,20 @@ export class AvatarGenerator {
     return this.generatePlayerAvatar(countryId, seed);
   }
 
+  public static readonly CLUB_LOGO_COUNT = 64;
+
+  /**
+   * Sinh đường dẫn logo mặc định cho CLB từ bộ 64 huy hiệu chuẩn
+   * @param seed ID CLB hoặc số nguyên để deterministic (nếu bỏ trống sẽ random)
+   * @returns Đường dẫn ảnh (ví dụ: '/facepack/clubs/club_logo_01.png')
+   */
+  public static generateClubLogo(seed?: number): string {
+    const rng = this.getNextRandom(seed);
+    const logoNum = Math.floor(rng() * this.CLUB_LOGO_COUNT) + 1;
+    const padded = String(logoNum).padStart(2, '0');
+    return `/facepack/clubs/club_logo_${padded}.png`;
+  }
+
   /**
    * Lấy danh sách thông tin facepack theo từng quốc gia
    */
