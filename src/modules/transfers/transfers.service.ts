@@ -1,5 +1,6 @@
-import { Injectable, BadRequestException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
+import { Injectable, BadRequestException, ForbiddenException, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
+import { PlayerValuationService } from '../players/player-valuation.service';
 import { staff_contracts_role, staff_contracts_squad_type, staff_role_attributes_staff_type, staff_staff_type } from '@prisma/client';
 import { calculateDynamicOvr } from '../players/players.service';
 import {
@@ -95,7 +96,10 @@ export const STAFF_ATTR_COL_MAP: Record<string, string> = {
 export class TransfersService {
   private readonly logger = new Logger(TransfersService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly playerValuationService?: PlayerValuationService,
+  ) {}
 
   async getFilterOptions() {
     const [countries, attributes, staffAttributes, formations, playStyles] = await Promise.all([
@@ -1377,6 +1381,14 @@ export class TransfersService {
         data: { status: 'REJECTED' },
       });
     });
+
+    if (!isLoan && this.playerValuationService) {
+      try {
+        await this.playerValuationService.revaluePlayer(offer.player_id, { mode: 'EVENT' });
+      } catch (err) {
+        this.logger.warn(`[acceptTransferOffer] Không thể định giá lại cầu thủ #${offer.player_id} sau chuyển nhượng:`, err);
+      }
+    }
 
     return {
       message: isLoan

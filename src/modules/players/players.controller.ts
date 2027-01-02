@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Get,
   Param,
+  Post,
   Put,
   Query,
   Request,
@@ -11,7 +12,9 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { PlayersService } from './players.service';
+import { PlayerValuationService } from './player-valuation.service';
 import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
+import { AdminAuthGuard } from '@/common/guards/admin-auth.guard';
 import { OptionalJwtAuthGuard } from '@/common/guards/optional-jwt-auth.guard';
 import { CurrentUser, AuthUser } from '@/common/decorators/current-user.decorator';
 import { parseOptionalPositiveBigInt, parsePositiveBigInt } from '@/common/pipes/parse-bigint.pipe';
@@ -23,7 +26,50 @@ import { UpdateListingDto, QueryPlayerDto, MoveSquadDto } from './dto';
 @ApiTags('Cầu Thủ & Đội Hình')
 @Controller('players')
 export class PlayersController {
-  constructor(private readonly playersService: PlayersService, private readonly playerEditService: PlayerEditService) {}
+  constructor(
+    private readonly playersService: PlayersService,
+    private readonly playerEditService: PlayerEditService,
+    private readonly playerValuationService: PlayerValuationService,
+  ) {}
+
+  @Post('valuation/recalculate')
+  @UseGuards(AdminAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '[ADMIN] Định giá lại market_value cho 1 cầu thủ hoặc toàn world (chỉ cầu thủ chưa giải nghệ)' })
+  @ApiQuery({ name: 'worldId', required: false, example: '1' })
+  @ApiQuery({ name: 'playerId', required: false })
+  @ApiQuery({ name: 'mode', required: false, enum: ['PERIODIC', 'SEASON_END', 'EVENT'] })
+  @ApiQuery({ name: 'dryRun', required: false, example: 'false' })
+  async recalculateValuation(
+    @Query('worldId') worldId?: string,
+    @Query('playerId') playerId?: string,
+    @Query('mode') mode?: 'PERIODIC' | 'SEASON_END' | 'EVENT',
+    @Query('dryRun') dryRun?: string,
+  ) {
+    const isDryRun = dryRun === 'true' || dryRun === '1';
+    const safeMode = mode === 'SEASON_END' || mode === 'EVENT' ? mode : 'PERIODIC';
+    if (playerId) {
+      return this.playerValuationService.revaluePlayer(
+        parsePositiveBigInt(playerId, 'ID cầu thủ'),
+        { mode: safeMode, dryRun: isDryRun },
+      );
+    }
+    const parsedWorldId = parseOptionalPositiveBigInt(worldId, 'ID thế giới') ?? 1n;
+    return this.playerValuationService.revalueWorldPlayers(parsedWorldId, {
+      mode: safeMode,
+      dryRun: isDryRun,
+    });
+  }
+
+  @Get(':id/valuation-breakdown')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Xem chi tiết 5 trụ cột định giá thị trường của cầu thủ' })
+  getValuationBreakdown(@Param('id') id: string) {
+    return this.playerValuationService.getPlayerValuationBreakdown(
+      parsePositiveBigInt(id, 'ID cầu thủ'),
+    );
+  }
 
   @Get(':id/edit-options')
   @UseGuards(JwtAuthGuard)

@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
+import { PlayersModule } from '../players/players.module';
 import { MatchesService } from './matches.service';
 import { MatchesController } from './matches.controller';
 import { MatchSimulatorService } from './match-simulator.service';
@@ -11,7 +12,7 @@ import { SeasonTrophiesService } from '../competitions/season-trophies.service';
 import { ReputationService } from '../competitions/reputation.service';
 
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, PlayersModule],
   controllers: [MatchesController],
   providers: [
     MatchesService,

@@ -10,6 +10,7 @@ import {
 import { isStrictFinalRoundOrStage, SeasonTrophiesService } from './season-trophies.service';
 import { ReputationService } from './reputation.service';
 import { IndividualAwardsService } from '../awards/individual-awards.service';
+import { PlayerValuationService } from '../players/player-valuation.service';
 import { AiClubMaintenanceService } from './ai-club-maintenance.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
@@ -54,7 +55,12 @@ export class CompetitionsService implements OnModuleInit {
     @Optional() private readonly retirementService?: RetirementService,
     @Optional() private readonly reputationService?: ReputationService,
     @Optional() private readonly individualAwardsService?: IndividualAwardsService,
+    @Optional() private readonly playerValuationService?: PlayerValuationService,
   ) {}
+
+  private getPlayerValuationService(): PlayerValuationService {
+    return this.playerValuationService ?? new PlayerValuationService(this.prisma);
+  }
 
   private getIndividualAwardsService(): IndividualAwardsService {
     return this.individualAwardsService ?? new IndividualAwardsService(this.prisma);
@@ -4820,6 +4826,15 @@ export class CompetitionsService implements OnModuleInit {
         );
       } catch (err) {
         this.logger.warn('[processSeasonTransition] Lỗi cập nhật reputation cuối mùa:', err);
+      }
+
+      // 6.58. Khâu Định giá lại cầu thủ (Market Value) cuối mùa cho các cầu thủ chưa giải nghệ
+      try {
+        await this.getPlayerValuationService().revalueWorldPlayers(worldId, {
+          mode: 'SEASON_END',
+        });
+      } catch (err) {
+        this.logger.warn('[processSeasonTransition] Lỗi định giá lại market_value cuối mùa:', err);
       }
 
       // 6.6. Reset growth only for this world's players; other worlds may still be mid-season.

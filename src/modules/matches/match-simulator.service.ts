@@ -3,7 +3,8 @@ import { randomInt } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { MatchLineupService } from './match-lineup.service';
-import { MatchResultService } from './match-result.service';
+import { MatchResultService, classifyInjurySeverity } from './match-result.service';
+import { PlayerValuationService } from '../players/player-valuation.service';
 import { ATTRIBUTE_KEYS, coachingEffects, EngineInput, EnginePlayer, EngineTeam, MATCH_CARD_RATE, simulateMatchEngine } from './match-engine';
 import { normalizeTeam } from './tactic-normalizer';
 import { TACTICAL_RULEBOOK_V2 as TACTICAL_RULEBOOK } from './tactical-rulebook-v2';
@@ -32,6 +33,7 @@ export class MatchSimulatorService {
     private readonly results: MatchResultService,
     @Optional() private readonly seasonTrophies?: SeasonTrophiesService,
     @Optional() private readonly reputationService?: ReputationService,
+    @Optional() private readonly playerValuationService?: PlayerValuationService,
   ) {}
 
   async simulateMatch(matchId: bigint) {
@@ -52,6 +54,16 @@ export class MatchSimulatorService {
           await this.reputationService.applyPostMatchReputation(matchId, (outcome as any)?.motmPlayerId ?? null);
         } catch (repErr) {
           this.logger.warn(`Match ${matchId}: không thể cập nhật reputation sau trận`, repErr);
+        }
+      }
+      const severeIds: string[] = (outcome as any)?.severeInjuredPlayerIds || [];
+      if (this.playerValuationService && severeIds.length > 0 && !(outcome as any)?.alreadyFinished) {
+        for (const pid of severeIds) {
+          try {
+            await this.playerValuationService.revaluePlayer(BigInt(pid), { mode: 'EVENT' });
+          } catch (valErr) {
+            this.logger.warn(`Match ${matchId}: không thể định giá lại cầu thủ chấn thương nặng #${pid}`, valErr);
+          }
         }
       }
       return outcome;
@@ -226,8 +238,12 @@ export class MatchSimulatorService {
     }
     this.logger.log(`Match ${matchId}: ${homeClub.name} ${result.homeScore}-${result.awayScore} ${awayClub.name} (${result.resultType})`);
     const byId = new Map([...input.home.players, ...input.away.players].map(p => [p.id, p]));
+    const severeInjuredPlayerIds = [...result.home.players, ...result.away.players]
+      .filter((p) => p.stats.injured && classifyInjurySeverity(p.stats.injuryDays) === 'SEVERE')
+      .map((p) => p.player.id);
     return {
       matchId: matchId.toString(), homeClub: homeClub.name, awayClub: awayClub.name,
+      severeInjuredPlayerIds,
       homeScore: result.homeScore, awayScore: result.awayScore, homeRegularScore: result.homeRegularScore, awayRegularScore: result.awayRegularScore,
       homeExtraScore: result.homeExtraScore, awayExtraScore: result.awayExtraScore,
       homePenaltyScore: result.homePenaltyScore, awayPenaltyScore: result.awayPenaltyScore,
