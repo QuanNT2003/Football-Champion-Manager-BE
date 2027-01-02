@@ -15,6 +15,7 @@ import { TrainingModule } from './modules/training/training.module';
 import { AcademyModule } from './modules/academy/academy.module';
 import { ScoutingModule } from './modules/scouting/scouting.module';
 import { ClubRankingsModule } from './modules/rankings/club-rankings.module';
+import { AwardsModule } from './modules/awards/awards.module';
 
 @Module({
   imports: [
@@ -44,6 +45,7 @@ import { ClubRankingsModule } from './modules/rankings/club-rankings.module';
     AcademyModule,
     ScoutingModule,
     ClubRankingsModule,
+    AwardsModule,
   ],
 })
 export class AppModule {}

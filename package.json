@@ -38,6 +38,7 @@
     "test:sponsorships": "npm run build && node --test test/sponsorships.test.cjs",
     "test:scouting": "npm run build && node --test test/scouting.test.cjs",
     "test:transfers": "npm run build && node --test test/free-agent-transfers.test.cjs",
+    "test:awards": "npm run build && node --test test/awards-scoring.rules.test.cjs test/individual-awards.service.test.cjs",
     "test:logger": "npm run build && node --test test/module-file-logger.test.cjs"
   },
   "dependencies": {

@@ -9,6 +9,7 @@ import {
 } from '@/common/match-schedule';
 import { isStrictFinalRoundOrStage, SeasonTrophiesService } from './season-trophies.service';
 import { ReputationService } from './reputation.service';
+import { IndividualAwardsService } from '../awards/individual-awards.service';
 import { AiClubMaintenanceService } from './ai-club-maintenance.service';
 import { AiStaffLifecycleService } from './ai-staff-lifecycle.service';
 import { AiPlayerRecruitmentService } from './ai-player-recruitment.service';
@@ -52,7 +53,12 @@ export class CompetitionsService implements OnModuleInit {
     @Optional() private readonly aiPlayerRecruitmentService?: AiPlayerRecruitmentService,
     @Optional() private readonly retirementService?: RetirementService,
     @Optional() private readonly reputationService?: ReputationService,
+    @Optional() private readonly individualAwardsService?: IndividualAwardsService,
   ) {}
+
+  private getIndividualAwardsService(): IndividualAwardsService {
+    return this.individualAwardsService ?? new IndividualAwardsService(this.prisma);
+  }
 
   private getReputationService(): ReputationService {
     return this.reputationService ?? new ReputationService(this.prisma);
@@ -4601,231 +4607,14 @@ export class CompetitionsService implements OnModuleInit {
   }
 
   // =========================================================================
-  // 5. KHÂU LỄ TRAO GIẢI VINH DANH DAY 39 & THỐNG KÊ CÁ NHÂN (MỤC 5)
+  // 5. KHÂU LỄ TRAO GIẢI VINH DANH & THỐNG KÊ CÁ NHÂN (MỤC 5)
   // =========================================================================
-  async processSeasonIndividualAwards(worldId: bigint, completedSeason: any) {
-    // 1. Đảm bảo category INDIVIDUAL_SEASON
-    let category = await this.prisma.award_categories.findUnique({
-      where: { code: 'INDIVIDUAL_SEASON' },
-    });
-    if (!category) {
-      category = await this.prisma.award_categories.create({
-        data: {
-          code: 'INDIVIDUAL_SEASON',
-          name: 'Giải Thưởng Cá Nhân Mùa Giải',
-          scope: 'SEASONAL',
-          description: 'Các danh hiệu cá nhân xuất sắc nhất mùa giải bóng đá',
-        },
-      });
-    }
-
-    // Danh sách 4 danh hiệu
-    const awardDefs = [
-      { code: 'GOLDEN_BOOT', name: 'Chiếc Giày Vàng (Vua Phá Lưới)', sortField: 'goals' },
-      { code: 'PLAYMAKER_AWARD', name: 'Vua Kiến Tạo (Chân Chuyền Xuất Sắc)', sortField: 'assists' },
-      { code: 'GOLDEN_GLOVE', name: 'Găng Tay Vàng (Thủ Môn Xuất Sắc Nhất)', sortField: 'clean_sheets' },
-      { code: 'PLAYER_OF_THE_SEASON', name: 'Cầu Thủ Xuất Sắc Nhất Mùa (Ballon d\'Or)', sortField: 'composite' },
-    ];
-
-    const awardsGiven: any[] = [];
-
-    // 2. Lấy thống kê của mùa giải completedSeason (chỉ cầu thủ thực sự ra sân trong world này)
-    const allStats = await this.prisma.player_statistics.findMany({
-      where: {
-        season_id: completedSeason.id,
-        appearances: { gt: 0 },
-        players: { world_id: worldId },
-      },
-      include: {
-        players: {
-          select: {
-            id: true,
-            first_name: true,
-            last_name: true,
-            player_positions: {
-              select: { is_preferred: true, positions: { select: { code: true } } },
-            },
-          },
-        },
-        clubs: { select: { id: true, name: true } },
-      },
-    });
-
-    if (allStats.length === 0) {
-      return { awardsGiven, message: 'Chưa có dữ liệu thống kê cầu thủ cho mùa này' };
-    }
-
-    // Gom dữ liệu tổng theo player_id (tính điểm trung bình có trọng số theo số trận ra sân)
-    const playerAggMap = new Map<string, {
-      playerId: bigint;
-      clubId: bigint | null;
-      playerName: string;
-      clubName: string;
-      isGoalkeeper: boolean;
-      goals: number;
-      assists: number;
-      cleanSheets: number;
-      appearances: number;
-      motm: number;
-      ratingWeightedSum: number;
-      avgRating: number;
-      compositeScore: number;
-    }>();
-
-    for (const stat of allStats) {
-      const pId = stat.player_id.toString();
-      const ratingNum = Number(stat.average_rating) || 0;
-      const apps = Math.max(0, Number(stat.appearances) || 0);
-      const posList = stat.players?.player_positions || [];
-      const primaryPos = posList.find((pp) => pp.is_preferred)?.positions?.code || posList[0]?.positions?.code || '';
-      const isGk = primaryPos.toUpperCase() === 'GK';
-
-      if (!playerAggMap.has(pId)) {
-        playerAggMap.set(pId, {
-          playerId: stat.player_id,
-          clubId: stat.club_id,
-          playerName: `${stat.players?.first_name || ''} ${stat.players?.last_name || ''}`.trim() || `Player #${pId}`,
-          clubName: stat.clubs?.name || 'Unknown',
-          isGoalkeeper: isGk,
-          goals: 0,
-          assists: 0,
-          cleanSheets: 0,
-          appearances: 0,
-          motm: 0,
-          ratingWeightedSum: 0,
-          avgRating: 0,
-          compositeScore: 0,
-        });
-      }
-      const agg = playerAggMap.get(pId)!;
-      agg.goals += stat.goals;
-      agg.assists += stat.assists;
-      agg.cleanSheets += stat.clean_sheets;
-      agg.appearances += apps;
-      agg.motm += stat.motm;
-      if (ratingNum > 0 && apps > 0) {
-        agg.ratingWeightedSum += ratingNum * apps;
-      }
-    }
-
-    playerAggMap.forEach((agg) => {
-      agg.avgRating = agg.appearances > 0 ? agg.ratingWeightedSum / agg.appearances : 0;
-      agg.compositeScore = Number(
-        (agg.avgRating * 10 + agg.motm * 5 + agg.goals * 2 + agg.assists).toFixed(2),
-      );
-    });
-
-    const playerList = Array.from(playerAggMap.values());
-
-    for (const def of awardDefs) {
-      let award = await this.prisma.awards.findUnique({
-        where: { code: def.code },
-      });
-      if (!award) {
-        award = await this.prisma.awards.create({
-          data: {
-            category_id: category.id,
-            code: def.code,
-            name: def.name,
-            frequency: 'SEASONAL',
-          },
-        });
-      }
-
-      // Tạo award_edition cho mùa giải này
-      let edition = await this.prisma.award_editions.findFirst({
-        where: { award_id: award.id, season_id: completedSeason.id },
-      });
-      if (!edition) {
-        edition = await this.prisma.award_editions.create({
-          data: {
-            award_id: award.id,
-            season_id: completedSeason.id,
-            period_start: completedSeason.start_date || new Date(),
-            period_end: new Date(),
-            status: 'AWARDED',
-          },
-        });
-      }
-
-      let sorted = [...playerList];
-      if (def.sortField === 'goals') {
-        sorted = sorted.filter((p) => p.goals > 0).sort((a, b) => b.goals - a.goals || b.avgRating - a.avgRating);
-      } else if (def.sortField === 'assists') {
-        sorted = sorted.filter((p) => p.assists > 0).sort((a, b) => b.assists - a.assists || b.avgRating - a.avgRating);
-      } else if (def.sortField === 'clean_sheets') {
-        sorted = sorted
-          .filter((p) => p.isGoalkeeper && p.cleanSheets > 0)
-          .sort((a, b) => b.cleanSheets - a.cleanSheets || b.avgRating - a.avgRating);
-      } else {
-        sorted = sorted.filter((p) => p.appearances > 0).sort((a, b) => b.compositeScore - a.compositeScore);
-      }
-
-      const top3 = sorted.slice(0, 3);
-      if (top3.length > 0) {
-        for (let r = 0; r < top3.length; r++) {
-          const candidate = top3[r];
-          const rank = r + 1;
-          const scoreVal =
-            def.sortField === 'goals'
-              ? candidate.goals
-              : def.sortField === 'assists'
-                ? candidate.assists
-                : def.sortField === 'clean_sheets'
-                  ? candidate.cleanSheets
-                  : candidate.compositeScore;
-
-          try {
-            await this.prisma.player_awards.create({
-              data: {
-                award_edition_id: edition.id,
-                player_id: candidate.playerId,
-                club_id: candidate.clubId,
-                rank,
-                score: scoreVal,
-                awarded_at: new Date(),
-              },
-            });
-
-            await this.prisma.award_nominees.create({
-              data: {
-                award_edition_id: edition.id,
-                player_id: candidate.playerId,
-                club_id: candidate.clubId,
-                rank,
-                score: scoreVal,
-              },
-            });
-          } catch (e) {
-            // Bỏ qua nếu đã ghi nhận
-          }
-        }
-
-        const winner = top3[0];
-        awardsGiven.push({
-          awardCode: def.code,
-          awardName: def.name,
-          winner: {
-            playerId: winner.playerId.toString(),
-            playerName: winner.playerName,
-            clubName: winner.clubName,
-            score:
-              def.sortField === 'goals'
-                ? `${winner.goals} Bàn thắng`
-                : def.sortField === 'assists'
-                  ? `${winner.assists} Kiến tạo`
-                  : def.sortField === 'clean_sheets'
-                    ? `${winner.cleanSheets} Trận sạch lưới`
-                    : `${winner.compositeScore} Điểm tổng hợp`,
-          },
-        });
-      }
-    }
-
-    return {
-      awardsGiven,
-      totalAwardsProcessed: awardsGiven.length,
-    };
+  async processSeasonIndividualAwards(
+    worldId: bigint,
+    completedSeason: any,
+    options?: { playersAlreadyAged?: boolean; replaceExisting?: boolean },
+  ) {
+    return this.getIndividualAwardsService().processSeasonAwards(worldId, completedSeason, options);
   }
 
   // =========================================================================
@@ -5000,13 +4789,8 @@ export class CompetitionsService implements OnModuleInit {
         }
       }
 
-      // 6. Khâu 5: Lễ trao giải cá nhân Day 39 & Vinh danh (Mục 5)
-      let awardResult: any = { awardsGiven: [], totalAwardsProcessed: 0 };
-      if (dto.processAwards !== false) {
-        awardResult = await this.processSeasonIndividualAwards(worldId, completedSeason);
-      }
-
-      // 6.5. Khâu Trao Cúp & Danh hiệu Tập thể cho các CLB (VĐQG, Cúp QG, Siêu Cúp, Cúp Châu Lục)
+      // 6. Khâu Trao Cúp & Danh hiệu Tập thể cho các CLB (VĐQG, Cúp QG, Siêu Cúp, Cúp Châu Lục)
+      // Chạy trước Lễ trao giải cá nhân để club_trophies được tính vào điểm Ballon d'Or / Yashin Trophy
       let trophyAwardsResult: any = { newlyAwardedCount: 0, totalCompetitionsProcessed: 0 };
       try {
         trophyAwardsResult = await this.seasonTrophiesService.awardSeasonTrophies(
@@ -5015,6 +4799,14 @@ export class CompetitionsService implements OnModuleInit {
         );
       } catch (err) {
         this.logger.warn('[processSeasonTransition] Lỗi tự động trao cúp mùa giải:', err);
+      }
+
+      // 6.5. Khâu 5: Lễ trao giải cá nhân (Global Top 3 + FIFPro World XI + Competition Top 1)
+      let awardResult: any = { awardsGiven: [], totalAwardsProcessed: 0 };
+      if (dto.processAwards !== false) {
+        awardResult = await this.processSeasonIndividualAwards(worldId, completedSeason, {
+          playersAlreadyAged: dto.agePlayers !== false,
+        });
       }
 
       // 6.55. Khâu Cập nhật Độ nổi tiếng (Reputation) cuối mùa cho CLB, Cầu thủ và Staff

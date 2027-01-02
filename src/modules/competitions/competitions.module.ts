@@ -13,9 +13,10 @@ import { RetirementService } from './retirement.service';
 import { AcademyModule } from '../academy/academy.module';
 import { TrainingModule } from '../training/training.module';
 import { TransfersModule } from '../transfers/transfers.module';
+import { AwardsModule } from '../awards/awards.module';
 
 @Module({
-  imports: [AcademyModule, TrainingModule, TransfersModule],
+  imports: [AcademyModule, TrainingModule, TransfersModule, AwardsModule],
   controllers: [CompetitionsController],
   providers: [
     CompetitionsService,
